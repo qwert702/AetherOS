@@ -39,6 +39,10 @@ pub struct Desktop {
     pub clipboard: String,
     /// 读取 cwd 时的错误；有值时状态栏显示它而不是条目数
     pub dir_error: Option<String>,
+    /// 当前绘制目标的像素尺寸。窗口按它做**可用区域夹取**：
+    /// 设置中心在 100% 下是 720×552，但 150% 下会变成 1080×828，
+    /// 不夹就会伸出屏幕右下角（侧栏最后一页与正文都被切掉）。
+    pub screen: (i32, i32),
 }
 
 /// 窗口内容类型。
@@ -297,6 +301,8 @@ pub enum ControlHit {
 #[derive(Clone, Copy)]
 pub struct PageCtx<'a> {
     pub mouse: (f32, f32),
+    /// 设置页纵向滚动偏移（Apple 设置正文可滚动；左栏固定）
+    pub settings_scroll: i32,
     pub tr: Option<&'a TextRenderer>,
     pub settings: crate::settings::Settings,
     pub dns: &'a crate::settings::DnsField,
@@ -353,6 +359,7 @@ pub fn test_ctx(tr: Option<&TextRenderer>) -> PageCtx<'_> {
     static UPD: OnceLock<crate::updateview::UpdateView> = OnceLock::new();
     PageCtx {
         mouse: (0.0, 0.0),
+        settings_scroll: 0,
         tr,
         settings: crate::settings::Settings::default(),
         audit_query: "",

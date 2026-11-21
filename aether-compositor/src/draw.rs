@@ -102,6 +102,12 @@ pub struct Renderer {
     pub settings: crate::settings::Settings,
     /// 设置窗口当前页（左栏选中项）
     pub settings_page: usize,
+    /// 设置正文滚动偏移（Apple 设置正文可滚动；左栏固定）
+    pub settings_scroll: i32,
+    /// 上一帧页索引：切页时把滚动归零，避免新页从半中间开始
+    pub settings_scroll_page: usize,
+    /// 设置正文内容总高（由本帧最后一个命中估算），滚轮夹取用
+    pub settings_content_h: i32,
     /// 「网络」页的 DNS 输入框状态（§2.4）。**不放进 `Settings`**：
     /// 那个结构会被序列化落盘，而这个只是编辑期的临时状态（含光标与未提交文本）。
     pub dns: crate::settings::DnsField,
@@ -245,6 +251,9 @@ impl Renderer {
             installed_apps: Vec::new(),
             settings: crate::settings::Settings::default(),
             settings_page: crate::settings::first_enabled_page(),
+            settings_scroll: 0,
+            settings_scroll_page: crate::settings::first_enabled_page(),
+            settings_content_h: 0,
             dns: Default::default(),
             pass_form: crate::settings::PassForm::default(),
             users: Vec::new(),
@@ -468,6 +477,11 @@ impl Renderer {
         }
         buf.copy_from_slice(&self.shadow_layer);
         mark!("bg_copy");
+        // 桌面图标在壁纸之上、**所有窗口之下**。此前它被画在窗口循环之后，
+        // 结果终端/设置图标穿透文件窗口的侧栏，像贴在屏幕玻璃上的贴纸。
+        // 点击派发本来就是窗口优先，所以移到这里不会让图标抢窗口的点击。
+        self.draw_desktop_icons(buf, w, h, ui, tr);
+        mark!("deskicons");
 
         if let Some(z) = ui.snap {
             rounded_rect(buf, w, h, z, radius::LG, color::accent(), 0.08);
@@ -489,6 +503,13 @@ impl Renderer {
         self.music_hits.clear();
         self.crumb_hits.clear();
         self.settings_hits.clear();
+        // 防御：任何一帧的裁剪都必须在帧首归零。裁剪是 thread_local 状态，
+        // 一旦某条提前 return 漏掉清理，下一帧整套窗口/Dock 就会被上一帧的设置视口裁掉。
+        set_clip(None);
+        if self.settings_scroll_page != self.settings_page {
+            self.settings_scroll = 0;
+            self.settings_scroll_page = self.settings_page;
+        }
         for (i, win) in desktop.wins.iter().enumerate() {
             // G3：窗口本帧被绘制 → 其矩形计入脏区（移动/缩放时旧位由事件循环补登）。
             self.mark_damage(win.rect, w, h);
@@ -503,6 +524,7 @@ impl Renderer {
                 buf, w, h, win, i == desktop.active,
                 PageCtx {
                     mouse: ui.mouse,
+                    settings_scroll: self.settings_scroll,
                     tr,
                     settings: self.settings,
                     dns: &self.dns,
@@ -530,6 +552,23 @@ impl Renderer {
                 &mut self.sidebar_hits, &mut self.crumb_hits, &mut self.music_hits,
                 self.settings_page, &mut self.settings_hits,
             );
+        }
+        // 设置正文总高：用本帧最后一条正文命中的底边估算（左栏命中排除）。
+        // 有了它，滚轮才知道什么时候到底；不要写死"每页 700px"这种会漂移的常量。
+        if let Some(win) = desktop
+            .wins
+            .iter()
+            .find(|x| matches!(&x.kind, WinKind::Settings))
+        {
+            let top = win.rect.y + metric::TITLE_H + 1;
+            let bottom = self
+                .settings_hits
+                .iter()
+                .filter(|(rr, _)| rr.x >= win.rect.x + 168)
+                .map(|(rr, _)| rr.y + rr.h)
+                .max()
+                .unwrap_or(top);
+            self.settings_content_h = (bottom + self.settings_scroll - top + 40).max(0);
         }
         // 循环外的浮层（AI 气泡、命令面板、提示条）不该继承窗口身份 ——
         // 它们**本来就该盖住**别的文字，判据按窗口分组时要跳过（附录 GI）。
@@ -562,9 +601,7 @@ impl Renderer {
             self.damage = Damage::full_screen(w, h);
         }
 
-        // 桌面图标（默认桌面无窗口，它们是主要入口）—— 画在壁纸之上、窗口之下
-        self.draw_desktop_icons(buf, w, h, ui, tr);
-        mark!("deskicons");
+        // 桌面图标（默认桌面无窗口，它们是主要入口）—— 已在窗口循环前绘制。
         self.draw_menubar(buf, w, h, ui, tr);
         mark!("menubar");
         // 控制中心（P4）：画在顶栏之上、其它窗口之下 —— 弹出面板的常规层级
@@ -671,28 +708,31 @@ impl Renderer {
 impl Renderer {
     fn draw_menubar(&mut self, buf: &mut [u32], w: usize, h: usize, ui: &UiState, tr: Option<&TextRenderer>) {
         let bar = Rect { x: 0, y: 0, w: w as i32, h: metric::MENUBAR_H };
-        fill_rect(buf, w, h, bar, color::inset(), 0.62);
-        fill_rect(buf, w, h, Rect { x: 0, y: metric::MENUBAR_H - 1, w: w as i32, h: 1 }, color::hairline(), 0.10);
+        // 真·毛玻璃：先模糊菜单栏背后的壁纸/窗口，再叠白色（深色为石墨）材质。
+        frost(buf, w, h, bar, 0.0, color::glass(), theme::material::bar());
+        fill_rect(buf, w, h, Rect { x: 0, y: metric::MENUBAR_H - 1, w: w as i32, h: 1 }, color::hairline(), 0.06);
 
         let Some(tr) = tr else { return };
 
-        // 品牌：三角徽标（P0：单色 accent，去"青→紫"渐变）
-        let (bx, by) = (12i32, 8i32);
-        let accent = color::accent();
-        for row in 0..16 {
-            let half = row / 2;
-            let rgb = accent;
-            for col in 0..(half + 1) {
-                let px = bx + half - col;
-                let py = by + 15 - row;
-                if px >= 0 && py >= 0 {
-                    blend_pixel(buf, py as usize * w + px as usize, rgb, 0.95);
-                }
-            }
-        }
-        let brand_x = 32.0;
+        // 品牌：小号 App 标记（蓝底白 A），Apple 菜单栏的左侧是应用身份而不是装饰三角。
+        let mark = Rect { x: 14, y: 7, w: 18, h: 18 };
+        gradient_tile(buf, w, mark, 5.0, [122, 186, 255], [0, 92, 214], 0.96);
+        rounded_outline(buf, w, h, mark, 5.0, color::HIGHLIGHT, 0.22);
+        let a_w = tr.measure_bold("A", font::LABEL);
+        tr.draw_bold(
+            buf,
+            w,
+            h,
+            mark.x as f32 + (mark.w as f32 - a_w) / 2.0,
+            tr.vcenter(mark.y as f32, mark.h as f32, font::LABEL),
+            "A",
+            font::LABEL,
+            color::HIGHLIGHT,
+            0.98,
+        );
+        let brand_x = 40.0;
         tr.draw_bold(buf, w, h, brand_x, tr.vcenter(0.0, metric::MENUBAR_H as f32, font::BODY), strings::BRAND, font::BODY, color::text(), 0.98);
-        let mut mx = brand_x + tr.measure_bold(strings::BRAND, font::BODY) + 18.0;
+        let mut mx = brand_x + tr.measure_bold(strings::BRAND, font::BODY) + 20.0;
 
         // 菜单标签（登记命中区；悬停/打开用交互态令牌）
         self.menubar_menus.clear();
@@ -703,11 +743,14 @@ impl Renderer {
             let hit = Rect { x: mx as i32 - 8, y: 0, w: mw as i32 + 16, h: metric::MENUBAR_H };
             let hovered = hit.contains(ui.mouse.0, ui.mouse.1);
             let opened = ui.open_menu == Some(i);
-            if opened || hovered {
-                let a = if opened { state::hover_strong() } else { state::hover() };
-                rounded_rect(buf, w, h, Rect { x: hit.x + 2, y: 4, w: hit.w - 4, h: metric::MENUBAR_H - 8 }, radius::SM, color::hairline(), a);
+            if opened {
+                // macOS：菜单打开时，菜单名是蓝底白字的选中块
+                rounded_rect(buf, w, h, Rect { x: hit.x + 2, y: 4, w: hit.w - 4, h: metric::MENUBAR_H - 8 }, radius::SM, color::accent(), 0.92);
+            } else if hovered {
+                rounded_rect(buf, w, h, Rect { x: hit.x + 2, y: 4, w: hit.w - 4, h: metric::MENUBAR_H - 8 }, radius::SM, color::hairline(), state::hover());
             }
-            draw_text(tr, buf, w, h, mx, tr.vcenter(0.0, metric::MENUBAR_H as f32, font::BODY), menu, font::BODY, color::text(), if opened { 1.0 } else { 0.92 });
+            let fg = if opened { color::HIGHLIGHT } else { color::text() };
+            draw_text(tr, buf, w, h, mx, tr.vcenter(0.0, metric::MENUBAR_H as f32, font::BODY), menu, font::BODY, fg, if opened { 1.0 } else { 0.94 });
             self.menubar_menus.push(hit);
             mx += mw + 16.0;
         }
@@ -798,9 +841,10 @@ impl Renderer {
                     .max(theme::size::px(120)),
             ),
         };
-        shadow(buf, w, h, panel, radius::MD, elevation::elev_2());
-        rounded_rect(buf, w, h, panel, radius::MD, color::glass(), color::glass_alpha(true));
-        rounded_outline(buf, w, h, panel, radius::MD, color::hairline(), 0.22);
+        shadow(buf, w, h, panel, radius::LG, elevation::elev_2());
+        frost(buf, w, h, panel, radius::LG, color::glass(), theme::material::popover());
+        rounded_outline(buf, w, h, panel, radius::LG, color::hairline(), 0.12);
+        fill_rect(buf, w, h, Rect { x: panel.x + 14, y: panel.y + 1, w: panel.w - 28, h: 1 }, color::HIGHLIGHT, 0.18);
         self.control_hits.clear();
         self.control_panel = panel;
         let Some(tr) = tr else { return };
@@ -1052,19 +1096,24 @@ impl Renderer {
             .iter()
             .map(|s| tr.measure(s, font::BODY))
             .fold(120.0f32, f32::max)
-            + 44.0;
-        let panel = Rect { x: label.x, y: metric::MENUBAR_H + theme::size::px(4), w: panel_w as i32, h: items.len() as i32 * theme::size::px(30) + theme::size::px(8) };
+            + 48.0;
+        let panel = Rect { x: label.x, y: metric::MENUBAR_H + theme::size::px(6), w: panel_w as i32, h: items.len() as i32 * theme::size::px(28) + theme::size::px(10) };
         shadow(buf, w, h, panel, radius::MD, elevation::elev_2());
-        rounded_rect(buf, w, h, panel, radius::MD, color::surface_2(), 0.98);
+        frost(buf, w, h, panel, radius::MD, color::glass(), theme::material::popover());
         rounded_outline(buf, w, h, panel, radius::MD, color::hairline(), 0.12);
+        // 顶部内高光：让浮层读成一块玻璃，而不是一张贴纸
+        fill_rect(buf, w, h, Rect { x: panel.x + 10, y: panel.y + 1, w: panel.w - 20, h: 1 }, color::HIGHLIGHT, 0.18);
 
         let mut rects = Vec::new();
         for (i, item) in items.iter().enumerate() {
-            let ir = Rect { x: panel.x + 4, y: panel.y + theme::size::px(4) + i as i32 * theme::size::px(30), w: panel.w - 8, h: theme::size::px(theme::size::CTRL_H_SM) };
-            if ir.contains(ui.mouse.0, ui.mouse.1) {
-                rounded_rect(buf, w, h, Rect { x: ir.x + 4, y: ir.y + 3, w: ir.w - 8, h: ir.h - 6 }, radius::SM, color::surface_3(), 0.9);
+            let ir = Rect { x: panel.x + 5, y: panel.y + theme::size::px(5) + i as i32 * theme::size::px(28), w: panel.w - 10, h: theme::size::px(26) };
+            let hovered = ir.contains(ui.mouse.0, ui.mouse.1);
+            if hovered {
+                // macOS 菜单项选中：系统蓝底 + 白字，而不是灰底
+                rounded_rect(buf, w, h, ir, radius::SM, color::accent(), 0.95);
             }
-            draw_text(tr, buf, w, h, (ir.x + theme::size::px(theme::size::INSET_SM)) as f32, tr.vcenter(ir.y as f32, ir.h as f32, font::BODY), item, font::BODY, color::text(), 0.92);
+            let fg = if hovered { color::HIGHLIGHT } else { color::text() };
+            draw_text(tr, buf, w, h, (ir.x + theme::size::px(theme::size::INSET_SM)) as f32, tr.vcenter(ir.y as f32, ir.h as f32, font::BODY), item, font::BODY, fg, if hovered { 1.0 } else { 0.94 });
             rects.push(ir);
         }
         self.dropdown = Some((rects, items.to_vec()));
@@ -1082,10 +1131,9 @@ impl Renderer {
     let bar_w = 560i32;
     let bar = Rect { x: w as i32 / 2 - bar_w / 2, y: h as i32 - metric::BOTTOM_DOCK - theme::size::px(theme::size::AI_BAR_H) - theme::size::px(theme::size::INSET_SM), w: bar_w, h: theme::size::px(theme::size::AI_BAR_H) };
     let hovered = bar.contains(mouse.0, mouse.1);
-    shadow(buf, w, h, bar, radius::LG, elevation::elev_2());
-    // 2026-09-29 P2：从"26px 大胶囊"改成**命令栏形态**（radius::LG = 8px，
-    // 与 Windows 11 搜索框/输入框同一规范）。胶囊 + 渐变环是最典型的 AI 产品观感。
-    rounded_rect(buf, w, h, bar, radius::LG, color::glass(), color::glass_alpha(hovered));
+    shadow(buf, w, h, bar, bar.h as f32 / 2.0, elevation::elev_2());
+    // Spotlight 气质：整条是圆角胶囊 + 背景模糊，而不是"Windows 搜索框"。
+    frost(buf, w, h, bar, bar.h as f32 / 2.0, color::glass(), color::glass_alpha(hovered));
     if ui.ai_focused {
         // 焦点环：**只在思考中脉动**（那是真实状态），空闲时是静态环 —— 此前无条件呼吸，
         // 属于纯装饰动效。
@@ -1094,9 +1142,9 @@ impl Renderer {
         } else {
             0.65
         };
-        gradient_outline(buf, w, h, bar, radius::LG, color::accent(), color::accent(), ring);
+        gradient_outline(buf, w, h, bar, bar.h as f32 / 2.0, color::accent(), color::accent(), ring);
     } else {
-        rounded_outline(buf, w, h, bar, radius::LG, color::hairline(), if hovered { 0.22 } else { 0.14 });
+        rounded_outline(buf, w, h, bar, bar.h as f32 / 2.0, color::hairline(), if hovered { 0.22 } else { 0.14 });
     }
 
     let Some(tr) = tr else { return };
@@ -1230,21 +1278,12 @@ impl Renderer {
         let tray_w = n * metric::DOCK_ICON + (n + 1) * metric::DOCK_PAD;
         let tray_h = metric::DOCK_ICON + 2 * metric::DOCK_PAD;
         let tray = Rect { x: w as i32 / 2 - tray_w / 2, y: h as i32 - metric::BOTTOM_DOCK, w: tray_w, h: tray_h };
-        shadow(buf, w, h, tray, radius::MD, elevation::elev_2());
-        // 走 glass_alpha()：明亮模式必须够白（0.68 会让粉彩壁纸透上来发脏，
-        // 与文档声称的"悬浮层 0.95"也不符），深色模式则是比窗口更暗的底座（P3-27）
-        rounded_rect(
-            buf,
-            w,
-            h,
-            tray,
-            20.0,
-            color::glass(),
-            color::glass_alpha(tray.contains(ui.mouse.0, ui.mouse.1)),
-        );
-        rounded_outline(buf, w, h, tray, 20.0, color::hairline(), 0.14);
-        // 托盘顶部内高光（玻璃厚度）
-        fill_rect(buf, w, h, Rect { x: tray.x + theme::size::px(theme::size::INSET_SM), y: tray.y + 1, w: tray.w - 32, h: 1 }, color::HIGHLIGHT, 0.10);
+        shadow(buf, w, h, tray, 22.0, elevation::elev_2());
+        // Apple Dock：一整块悬浮磨砂玻璃。先模糊背后的壁纸/窗口，再叠材质，
+        // 这样窗口从 Dock 后面经过时会被实时"磨"掉，而不是被一块灰板盖住。
+        frost(buf, w, h, tray, 22.0, color::glass(), color::glass_alpha(tray.contains(ui.mouse.0, ui.mouse.1)));
+        rounded_outline(buf, w, h, tray, 22.0, color::hairline(), 0.12);
+        fill_rect(buf, w, h, Rect { x: tray.x + 18, y: tray.y + 1, w: tray.w - 36, h: 1 }, color::HIGHLIGHT, 0.22);
 
         self.dock_icons.clear();
         for (i, name) in apps.iter().enumerate() {
@@ -1260,7 +1299,7 @@ impl Renderer {
 
             // 运行指示点：真实反映打开的窗口（强调色，品牌点缀）
             if running {
-                rounded_rect(buf, w, h, Rect { x: ix + metric::DOCK_ICON / 2 - 1, y: iy + metric::DOCK_ICON + 5, w: 3, h: 3 }, 1.5, color::accent(), 0.9);
+                rounded_rect(buf, w, h, Rect { x: ix + metric::DOCK_ICON / 2 - 2, y: iy + metric::DOCK_ICON + 5, w: 4, h: 4 }, 2.0, color::accent(), 0.95);
             }
         }
     }

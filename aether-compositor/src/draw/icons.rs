@@ -21,34 +21,40 @@ pub fn draw_app_icon(
     hovered: bool,
     running: bool,
 ) {
-    let base: [u8; 3] = if installer {
-        [196, 142, 67] // 安装向导：琥珀
+    // Big Sur 之后的 App 图标：连续圆角方形 + 纵向渐变 + 细白边。
+    // 这里不用真正的 squircle（软件光栅成本高），10px 圆角在 48px 图标上已经足够"苹果"。
+    let (top, bottom): ([u8; 3], [u8; 3]) = if installer {
+        ([255, 194, 102], [214, 126, 24])
     } else if installed {
-        [61, 149, 149] // 已装应用：青绿
+        ([96, 206, 196], [26, 136, 140])
     } else {
         match idx {
-            0 => [99, 164, 206],  // 文件：青蓝
-            1 => [82, 118, 168],  // 终端：钢青
-            2 => [88, 148, 224],  // 浏览器：蓝
-            3 => [108, 122, 148], // 音乐：雾灰蓝（P0：由紫色改）
-            _ => [116, 125, 147], // 设置：蓝灰
+            0 => ([124, 190, 255], [36, 108, 220]),   // 文件：Finder 蓝
+            1 => ([92, 92, 98], [34, 34, 38]),        // 终端：石墨
+            2 => ([110, 192, 255], [18, 96, 214]),    // 浏览器：Safari 蓝
+            3 => ([255, 122, 152], [216, 44, 96]),    // 音乐：Music 珊瑚红
+            _ => ([164, 164, 172], [92, 92, 100]),    // 设置：系统灰
         }
     };
-    // 底座（P0：纯色，去"上亮下暗"渐变与紫色系 —— "彩色渐变底座"正是 AI 产品味的来源之一）
-    rounded_rect(buf, w, h, tile, radius::MD, base, if installer && !hovered { 0.92 } else { 0.97 });
-    // 顶部内高光（P0：0.24 → 0.08，去"玻璃高光"感）
-    fill_rect(buf, w, h, Rect { x: tile.x + 4, y: tile.y + 1, w: tile.w - 8, h: 1 }, color::HIGHLIGHT, 0.08);
+    let ir = 10.0;
+    // 图标自身的小投影：Dock 托盘已经有玻璃层次，图标再"贴"上去会显得平。
+    rounded_rect(buf, w, h, Rect { x: tile.x, y: tile.y + 2, w: tile.w, h: tile.h }, ir, [0, 0, 0], 0.18);
+    gradient_tile(buf, w, tile, ir, top, bottom, if installer && !hovered { 0.94 } else { 0.99 });
+    // 顶部 1px 高光 + 底部 1px 暗边：玻璃厚度，不是"发光"。
+    fill_rect(buf, w, h, Rect { x: tile.x + 5, y: tile.y + 1, w: tile.w - 10, h: 1 }, color::HIGHLIGHT, 0.24);
+    fill_rect(buf, w, h, Rect { x: tile.x + 5, y: tile.y + tile.h - 2, w: tile.w - 10, h: 1 }, [0, 0, 0], 0.18);
     if hovered {
-        rounded_rect(buf, w, h, tile, radius::MD, color::hairline(), 0.14);
+        rounded_rect(buf, w, h, tile, ir, color::HIGHLIGHT, 0.08);
+        rounded_outline(buf, w, h, tile, ir, color::HIGHLIGHT, 0.28);
     }
     if running {
-        rounded_rect(buf, w, h, tile, radius::MD, color::accent(), 0.10);
+        rounded_rect(buf, w, h, tile, ir, color::accent(), 0.10);
     }
-    rounded_outline(buf, w, h, tile, radius::MD, color::hairline(), if hovered { 0.30 } else { 0.18 });
+    rounded_outline(buf, w, h, tile, ir, color::hairline(), if hovered { 0.28 } else { 0.14 });
 
     let (ix, iy) = (tile.x, tile.y);
     let sym = color::HIGHLIGHT;
-    let a = 0.95;
+    let a = 0.94;
     if installer {
         // 安装：向下箭头写入磁盘底座
         fill_rect(buf, w, h, Rect { x: ix + 20, y: iy + 10, w: 6, h: 12 }, sym, a);

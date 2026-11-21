@@ -124,6 +124,13 @@ pub(crate) fn main() -> anyhow::Result<()> {
                 renderer.settings_page = if n_pages == 0 { 0 } else { n.min(n_pages - 1) };
             }
         }
+        // `--settings-scroll N`：把设置正文滚到 N 像素再截图（走查可滚动页面用）。
+        if let Some(pos) = args.iter().position(|a| a == "--settings-scroll") {
+            if let Some(n) = args.get(pos + 1).and_then(|s| s.parse::<i32>().ok()) {
+                renderer.settings_scroll = n.max(0);
+                renderer.settings_scroll_page = renderer.settings_page;
+            }
+        }
         let sample_input = "把窗口排成两列";
         // `--ime`：走查输入法候选框（预置 "nihao" → 候选「你好」）
         let shot_ime = if args.iter().any(|a| a == "--ime") {

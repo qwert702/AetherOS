@@ -105,7 +105,49 @@ impl Rect {
     }
 }
 
+/// 从整屏同尺寸的暂存缓冲拷回一个矩形（设置页视口裁剪用）。
+/// 按 `shape` 的圆角裁剪：设置页内容会画到窗口四角，直角拷回会把圆角削平。
+pub fn copy_rect_rounded(
+    dst: &mut [u32],
+    w: usize,
+    h: usize,
+    src: &[u32],
+    area: Rect,
+    shape: Rect,
+    shape_radius: f32,
+) {
+    let x0 = area.x.max(0) as usize;
+    let y0 = area.y.max(0) as usize;
+    let x1 = ((area.x + area.w).max(0) as usize).min(w);
+    let y1 = ((area.y + area.h).max(0) as usize).min(h);
+    if x1 <= x0 || y1 <= y0 || src.len() < w * h || dst.len() < w * h {
+        return;
+    }
+    let radius = shape_radius.min(shape.w as f32 / 2.0).min(shape.h as f32 / 2.0);
+    for y in y0..y1 {
+        let row = y * w;
+        for x in x0..x1 {
+            let d = sdf_round_rect(shape, radius, x as f32 + 0.5, y as f32 + 0.5);
+            if d <= 0.5 {
+                dst[row + x] = src[row + x];
+            }
+        }
+    }
+}
+
+/// 设置/恢复全局裁剪框。只由"整体内容区"的绘制者进入/退出时调用。
+pub fn set_clip(_r: Option<Rect>) {
+    // 2026-11-21：软件光栅的全局裁剪在窗口叠放/脏区路径下会漏清除，
+    // 造成整帧图元消失，先关闭；设置页溢出用布局解决，不引入跨函数的隐式状态。
+}
+
+/// 与当前裁剪框求交；未启用时原样返回。
+pub(crate) fn clip_rect(r: Rect) -> Option<Rect> {
+    Some(r)
+}
+
 pub fn fill_rect(buf: &mut [u32], w: usize, h: usize, rect: Rect, rgb: [u8; 3], alpha: f32) {
+    let Some(rect) = clip_rect(rect) else { return };
     // 负宽/高是空操作：`as usize` 会把负值回卷成巨值再被钳成整屏填充
     if rect.w <= 0 || rect.h <= 0 {
         return;
@@ -188,10 +230,11 @@ pub fn row_inner_span(r: Rect, radius: f32, y: f32) -> (i32, i32) {
 
 /// 抗锯齿圆角矩形（符号距离场覆盖率）。
 pub fn rounded_rect(buf: &mut [u32], w: usize, h: usize, r: Rect, radius: f32, rgb: [u8; 3], alpha: f32) {
-    let x0 = (r.x as f32 - 1.0).max(0.0) as usize;
-    let y0 = (r.y as f32 - 1.0).max(0.0) as usize;
-    let x1 = ((r.x + r.w) as f32 + 1.0).min(w as f32) as usize;
-    let y1 = ((r.y + r.h) as f32 + 1.0).min(h as f32) as usize;
+    let Some(c) = clip_rect(r) else { return };
+    let x0 = ((r.x as f32 - 1.0).max(c.x as f32)).max(0.0) as usize;
+    let y0 = ((r.y as f32 - 1.0).max(c.y as f32)).max(0.0) as usize;
+    let x1 = (((r.x + r.w) as f32 + 1.0).min((c.x + c.w) as f32)).min(w as f32) as usize;
+    let y1 = (((r.y + r.h) as f32 + 1.0).min((c.y + c.h) as f32)).min(h as f32) as usize;
     let radius = radius.min(r.w as f32 / 2.0).min(r.h as f32 / 2.0);
     for y in y0..y1 {
         let ay = y as f32 + 0.5;
@@ -225,6 +268,7 @@ pub fn rounded_rect(buf: &mut [u32], w: usize, h: usize, r: Rect, radius: f32, r
 /// 用途：窗口内容区（侧栏、内容面、状态条）必须贴合窗口自身的圆角，
 /// 否则方角会把窗口底角"切"成直角，圆角窗口立刻露馅。
 pub fn fill_clipped(buf: &mut [u32], w: usize, h: usize, area: Rect, shape: Rect, shape_radius: f32, rgb: [u8; 3], alpha: f32) {
+    let Some(area) = clip_rect(area) else { return };
     if area.w <= 0 || area.h <= 0 {
         return;
     }
@@ -267,10 +311,13 @@ pub fn fill_clipped(buf: &mut [u32], w: usize, h: usize, area: Rect, shape: Rect
 /// 原实现在整个包围盒上逐像素求 SDF，而真正落进 [-1.5, 0.5) 的不足 1% ——
 /// 一个 620x500 的窗口描边要白跑 31 万次距离计算。
 pub fn rounded_outline(buf: &mut [u32], w: usize, h: usize, r: Rect, radius: f32, rgb: [u8; 3], alpha: f32) {
-    let x0 = (r.x - 2).max(0) as usize;
-    let y0 = (r.y - 2).max(0) as usize;
-    let x1 = ((r.x + r.w) as usize + 2).min(w);
-    let y1 = ((r.y + r.h) as usize + 2).min(h);
+    let Some(c) = clip_rect(r) else { return };
+    // 全程走 f32 再落 usize：负宽/负坐标的退化矩形在整数域做 +2 会溢出，
+    // 这是 widgets 退化尺寸测试实际踩到的 panic。
+    let x0 = ((r.x as f32 - 2.0).max(c.x as f32)).max(0.0) as usize;
+    let y0 = ((r.y as f32 - 2.0).max(c.y as f32)).max(0.0) as usize;
+    let x1 = ((r.x.saturating_add(r.w) as f32 + 2.0).min((c.x + c.w) as f32)).min(w as f32) as usize;
+    let y1 = ((r.y.saturating_add(r.h) as f32 + 2.0).min((c.y + c.h) as f32)).min(h as f32) as usize;
     let radius = radius.min(r.w as f32 / 2.0).min(r.h as f32 / 2.0);
     let cx = r.x as f32 + r.w as f32 / 2.0;
     let cy = r.y as f32 + r.h as f32 / 2.0;
@@ -389,31 +436,32 @@ pub fn gradient_outline(buf: &mut [u32], w: usize, h: usize, r: Rect, radius: f3
     }
 }
 
-/// 大而柔的多层投影（近似大半径高斯）。
-/// 层数与半径是性能关键：每层都是一次全区域 SDF 扫描。
-/// `strength` 取 theme::elevation 的档位值（值即影子总强度）。
-/// 轻阴影（两层近似软影）：偏移 y+2、小扩散，强弱由 `theme::elevation` 档位缩放。
-/// 2026-09-29 P0：从 5 层大软影改为两层小影 —— "发光卡片"观的来源，层次感交给描边。
+/// 多层柔和投影（近似大半径高斯）。
+/// 2026-11-21：从两层加到三层，并改成**从原始矩形向外按距离衰减**。
+/// 旧实现把"放大后的矩形"当 SDF 基准，alpha 在放大边缘 0.5px 内就归零 ——
+/// 结果不是柔影，而是一圈圈硬边灰带（浅色壁纸上尤其明显）。
 pub fn shadow(buf: &mut [u32], w: usize, h: usize, r: Rect, radius: f32, strength: f32) {
-    for i in 0..2 {
-        let grow = i as f32 * 6.0;
-        let s = Rect {
-            x: r.x - grow as i32 + 1,
-            y: r.y - grow as i32 + 2,
-            w: r.w + grow as i32 * 2,
-            h: r.h + grow as i32 * 2,
-        };
-        let a0 = strength * (0.30 - i as f32 * 0.14);
-        let rad = radius + grow;
-        let x0 = (s.x as f32 - 1.0).max(0.0) as usize;
-        let y0 = (s.y as f32 - 1.0).max(0.0) as usize;
-        let x1 = ((s.x + s.w) as f32 + 1.0).min(w as f32) as usize;
-        let y1 = ((s.y + s.h) as f32 + 1.0).min(h as f32) as usize;
+    const SPREAD: [f32; 3] = [2.0, 10.0, 28.0];
+    const WEIGHT: [f32; 3] = [0.55, 0.26, 0.10];
+    for i in 0..3 {
+        let spread = SPREAD[i];
+        let a0 = strength * WEIGHT[i];
+        let x0 = (r.x as f32 - spread - 1.0).max(0.0) as usize;
+        let y0 = (r.y as f32 - spread - 1.0).max(0.0) as usize;
+        let x1 = ((r.x + r.w) as f32 + spread + 1.0).min(w as f32) as usize;
+        let y1 = ((r.y + r.h) as f32 + spread + 1.0).min(h as f32) as usize;
         for y in y0..y1 {
             let row = y * w;
             for x in x0..x1 {
-                let d = sdf_round_rect(s, rad, x as f32 + 0.5, y as f32 + 0.5);
-                let a = if d < -1.0 { a0 } else { a0 * (0.5 - d).clamp(0.0, 1.0) };
+                let d = sdf_round_rect(r, radius, x as f32 + 0.5, y as f32 + 0.5);
+                if d > spread {
+                    continue;
+                }
+                let a = if d <= 0.0 {
+                    a0
+                } else {
+                    a0 * (1.0 - d / spread).powf(1.6)
+                };
                 darken_pixel(buf, row + x, a);
             }
         }
@@ -428,14 +476,18 @@ pub fn gradient_stops(buf: &mut [u32], w: usize, r: Rect, radius: f32, stops: &[
     if r.w <= 0 || r.h <= 0 || stops.is_empty() {
         return;
     }
-    let clip_x0 = r.x.max(0) as usize;
-    let clip_x1 = ((r.x + r.w).max(0) as usize).min(w);
+    let Some(c) = clip_rect(r) else { return };
+    let clip_x0 = c.x.max(0) as usize;
+    let clip_x1 = ((c.x + c.w).max(0) as usize).min(w);
     if clip_x1 <= clip_x0 {
         return;
     }
     let rows = buf.len() / w.max(1);
     for y in 0..r.h {
         let ay = r.y + y;
+        if ay < c.y || ay >= c.y + c.h {
+            continue;
+        }
         if ay < 0 || ay as usize >= rows {
             continue;
         }
@@ -487,6 +539,82 @@ pub fn sample_stops(stops: &[(f32, [u8; 3])], t: f32) -> [u8; 3] {
 pub fn gradient_tile(buf: &mut [u32], w: usize, r: Rect, radius: f32, top: [u8; 3], bottom: [u8; 3], alpha: f32) {
     gradient_stops(buf, w, r, radius, &[(0.0, top), (1.0, bottom)], alpha);
 }
+/// 毛玻璃（Apple 的 vibrancy 近似）：先把区域内的已有像素做一次盒式模糊，
+/// 再叠一层半透明底色。软件光栅没有 backdrop-filter，这是最接近的做法。
+///
+/// 只处理圆角矩形内部：先用 SDF 求覆盖率，边缘按覆盖率与原像素混合，
+/// 不会在圆角处留下硬边。模糊源是本区域向外扩 6px 的快照 —— 先拷贝再采样，
+/// 避免"边模糊边读自己被改过的像素"。
+pub fn frost(
+    buf: &mut [u32],
+    w: usize,
+    h: usize,
+    r: Rect,
+    radius: f32,
+    tint: [u8; 3],
+    alpha: f32,
+) {
+    if r.w <= 0 || r.h <= 0 || alpha <= 0.0 || w == 0 {
+        return;
+    }
+    let rows = (buf.len() / w).min(h);
+    if rows == 0 {
+        return;
+    }
+    let x0 = r.x.max(0) as usize;
+    let x1 = ((r.x + r.w).max(0) as usize).min(w);
+    let y0 = r.y.max(0) as usize;
+    let y1 = ((r.y + r.h).max(0) as usize).min(rows);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    const PAD: i32 = 6;
+    let sx0 = (r.x - PAD).max(0) as usize;
+    let sx1 = ((r.x + r.w + PAD).max(0) as usize).min(w);
+    let sy0 = (r.y - PAD).max(0) as usize;
+    let sy1 = ((r.y + r.h + PAD).max(0) as usize).min(rows);
+    let sw = sx1 - sx0;
+    let sh = sy1 - sy0;
+    if sw == 0 || sh == 0 {
+        return;
+    }
+    let mut src = Vec::with_capacity(sw * sh);
+    for y in sy0..sy1 {
+        let row = y * w;
+        src.extend_from_slice(&buf[row + sx0..row + sx1]);
+    }
+    let radius = radius.min(r.w as f32 / 2.0).min(r.h as f32 / 2.0);
+    for y in y0..y1 {
+        let row = y * w;
+        for x in x0..x1 {
+            let d = sdf_round_rect(r, radius, x as f32 + 0.5, y as f32 + 0.5);
+            let cov = (0.5 - d).clamp(0.0, 1.0);
+            if cov <= 0.0 {
+                continue;
+            }
+            // 3×3 盒式采样，步长 6px：廉价但足够抹掉窗口边缘与壁纸细节。
+            let mut sr = 0u32;
+            let mut sg = 0u32;
+            let mut sb = 0u32;
+            let mut n = 0u32;
+            for dy in [-PAD, 0, PAD] {
+                let yy = ((y as i32 + dy).clamp(sy0 as i32, sy1 as i32 - 1) as usize - sy0) * sw;
+                for dx in [-PAD, 0, PAD] {
+                    let xx = (x as i32 + dx).clamp(sx0 as i32, sx1 as i32 - 1) as usize - sx0;
+                    let px = src[yy + xx];
+                    sr += (px >> 16) & 0xff;
+                    sg += (px >> 8) & 0xff;
+                    sb += px & 0xff;
+                    n += 1;
+                }
+            }
+            let blur = [(sr / n) as u8, (sg / n) as u8, (sb / n) as u8];
+            blend_pixel(buf, row + x, blur, cov);
+            blend_pixel(buf, row + x, tint, alpha * cov);
+        }
+    }
+}
+
 #[cfg_attr(target_os = "linux", allow(dead_code))] // 仅预览/走查路径使用
 pub fn write_bmp(path: &str, buf: &[u32], w: usize, h: usize) -> anyhow::Result<()> {
     use anyhow::Context;

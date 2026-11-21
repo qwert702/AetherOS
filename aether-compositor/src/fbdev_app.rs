@@ -253,20 +253,32 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                             - dy * widgets::WHEEL_LINES as i32 * draw::theme::size::px(20))
                             .clamp(0, max);
                     } else {
-                    let active_is_files = desktop
-                        .wins
-                        .get(desktop.active)
-                        .map(|x| matches!(&x.kind, crate::draw::WinKind::Files))
-                        .unwrap_or(false);
-                    if active_is_files {
-                        desktop.scroll = widgets::scroll_apply(
-                            desktop.scroll,
-                            dy,
-                            desktop.entries.len(),
-                            1,
-                            widgets::WHEEL_LINES,
-                        );
-                    }
+                        let active_win = desktop.wins.get(desktop.active);
+                        let active_is_settings = active_win
+                            .map(|x| matches!(&x.kind, crate::draw::WinKind::Settings))
+                            .unwrap_or(false);
+                        if active_is_settings {
+                            let viewport_h = active_win
+                                .map(|w| (w.rect.h - draw::theme::metric::TITLE_H - 2).max(0))
+                                .unwrap_or(0);
+                            let max_scroll = (renderer.settings_content_h - viewport_h).max(0);
+                            renderer.settings_scroll = (renderer.settings_scroll
+                                - dy * widgets::WHEEL_LINES as i32 * draw::theme::size::px(16))
+                                .clamp(0, max_scroll);
+                        } else {
+                            let active_is_files = active_win
+                                .map(|x| matches!(&x.kind, crate::draw::WinKind::Files))
+                                .unwrap_or(false);
+                            if active_is_files {
+                                desktop.scroll = widgets::scroll_apply(
+                                    desktop.scroll,
+                                    dy,
+                                    desktop.entries.len(),
+                                    1,
+                                    widgets::WHEEL_LINES,
+                                );
+                            }
+                        }
                     }
                 }
                 input::UiEvent::MouseUp => {

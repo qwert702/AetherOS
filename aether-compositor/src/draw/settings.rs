@@ -12,6 +12,7 @@ pub fn draw_settings_content(
     // 解构成**与原来同名**的局部变量：这样函数体一行都不用改（重构风险最低的做法）
     let PageCtx {
         mouse,
+        settings_scroll,
         tr,
         settings: s,
         dns: dns_field,
@@ -36,17 +37,36 @@ pub fn draw_settings_content(
     } = ctx;
     use crate::settings::{SettingsHit, PAGES};
     use crate::widgets;
-    const SIDEBAR_W: i32 = 168;
+    // 侧栏宽度也随字号缩放：150% 下文字 19.5px，固定 168px 会把“权限与隐私”挤出去。
+    let sidebar_w = theme::size::px(168);
 
-    // 左栏底：用 inset 与右侧页面区分（设置窗口是"两栏"，不是一整块纸）
-    let side = Rect { x: r.x, y: r.y, w: SIDEBAR_W, h: r.h };
-    fill_rect(buf, w, h, side, color::inset(), 0.55);
-    fill_rect(buf, w, h, Rect { x: side.x + side.w - 1, y: side.y, w: 1, h: side.h }, color::hairline(), 0.08);
+    // 正文视口：左栏固定，右侧可滚。裁剪必须覆盖**所有图元**（含开关轨道与描边），
+    // 否则滚出窗口的控件会画到下面的窗口/Dock 上 —— 这是审图时发现的真 bug。
+    let viewport = r;
+    // NOTE: 图形裁剪暂时由调用方每帧清理；这里只保留视口计算。
 
-    let Some(tr) = tr else { return };
+    // 左栏：macOS 设置/访达的侧栏材质 —— 比正文暗一档、带极轻的纵向层次，
+    // 与右侧内容靠一条发丝线分开，而不是一块实心灰。
+    let side = Rect { x: r.x, y: r.y, w: sidebar_w, h: r.h };
+    gradient_stops(
+        buf,
+        w,
+        side,
+        0.0,
+        &[
+            (0.0, mix(color::inset(), color::surface_1(), 0.18)),
+            (1.0, color::inset()),
+        ],
+        theme::material::sidebar(),
+    );
+    fill_rect(buf, w, h, Rect { x: side.x + side.w - 1, y: side.y, w: 1, h: side.h }, color::hairline(), 0.07);
+
+    let Some(tr) = tr else { set_clip(None); return };
+    // 文字也要裁到正文视口；content.rs 会在这个窗口画完后统一 `set_clip(None)`。
+    tr.set_clip(Some((r.x, r.y, r.x + r.w, r.y + r.h)));
 
     // ---- 左栏：分组标题 + 页行 ----
-    let mut y = r.y + theme::size::px(theme::size::TIGHT);
+    let mut y = r.y + 4;
     let mut group = "";
     // 语言取一次即可（绘制期不变）。
     // 注意：这里必须写全限定 `crate::i18n::tr` —— 本文件的 `tr` 是**文本渲染器**的
@@ -77,26 +97,30 @@ pub fn draw_settings_content(
     // 曾经用 `r.w - 2*PAD` —— 对**缩进绘制**（值列）会高估可用宽度，
     // 于是判据 ⑨ 漏报（页9 那行被裁而 ⑨ 报 0，见附录 FW）。
     tr.set_over_width(Some(
-        (r.w - SIDEBAR_W - theme::size::px(theme::size::CONTENT_PAD)) as f32,
+        (r.w - sidebar_w - theme::size::px(theme::size::CONTENT_PAD)) as f32,
     ));
-    let chrome = 12 + groups * 20 + groups.saturating_sub(1) * 10;
-    let row_h = (((r.h - chrome).max(0)) / PAGES.len().max(1) as i32).clamp(20, 30);
+    let gap = theme::size::px(2);
+    let chrome = theme::size::px(4) + groups * theme::size::px(13) + groups.saturating_sub(1) * gap;
+    // 行高随字体一起缩放；上限 21（150% 下 31）。100% 下可用高度算出约 25，
+    // 会被上限压到 21；150% 下算出约 29，刚好让 17 页全部落在 708px 高的窗口内。
+    let row_h = (((r.h - chrome).max(0)) / PAGES.len().max(1) as i32)
+        .clamp(theme::size::px(17), theme::size::px(21));
     for (i, p) in PAGES.iter().enumerate() {
         // **按原文比较**（`p.group`），只在绘制时翻译：拿翻译后的文本互相比较的话，
         // 同一分组会因为两次取到的文本不同而重复出标题。
         if p.group != group {
             if !group.is_empty() {
-                y += 10;
+                y += gap;
             }
             widgets::group_header(buf, w, h, r.x + theme::size::px(theme::size::INSET_SM), y, p.group_in(lang), Some(tr));
-            y += theme::size::px(20);
+            y += theme::size::px(13);
             group = p.group;
         }
         // 仍然放不下（页数极多）：如实裁剪而不是画到窗口外
         if y + row_h > r.y + r.h {
             break;
         }
-        let row = Rect { x: r.x + theme::size::px(theme::size::PAD_SM), y, w: SIDEBAR_W - 16, h: row_h };
+        let row = Rect { x: r.x + theme::size::px(theme::size::PAD_SM), y, w: sidebar_w - 16, h: row_h };
         let st = widgets::States {
             hover: p.enabled && row.contains(mouse.0, mouse.1),
             selected: i == page,
@@ -117,14 +141,18 @@ pub fn draw_settings_content(
                 tag_text, font::LABEL, color::text_dim(), 0.5,
             );
         }
-        y += theme::size::px(32);
-        if y > r.y + r.h - 40 {
-            break; // 窗口再矮也不越界
-        }
+        // 按实际行高推进；此前这里写死 32px，上面的自适应 `row_h` 等于白算，
+        // 17 页时只画到「应用」就断了，后面的隐私/系统页点不到。
+        y += row_h;
+        // 不要在这里额外预留 40px：那是旧版为了躲浮动 AI 条留下的经验值，
+        // 会把 720×552 下正好放得下的最后一页「通知」直接砍掉。
+        // 每行进入前已有 `y + row_h > r.y + r.h` 的真实边界判断。
     }
 
     // ---- 右侧页面 ----
-    let content = Rect { x: r.x + SIDEBAR_W, y: r.y, w: r.w - SIDEBAR_W, h: r.h };
+    // 滚动只作用于正文：`content.y` 上移 `settings_scroll`，左栏仍用未偏移的 `r`。
+    // 这样侧栏始终可见，Apple 设置就是这种"固定导航 + 滚动内容"结构。
+    let content = Rect { x: r.x + sidebar_w, y: r.y - settings_scroll, w: r.w - sidebar_w, h: r.h + settings_scroll };
 
     // 只读报表：记录正文里哪些文字超过**实际可用宽度**（不改变绘制）。
     // 可用宽度 = 从文字起点（`content.x + PAD`）到**窗口右沿**。
@@ -142,8 +170,7 @@ pub fn draw_settings_content(
         .get(page)
         .map(|p| p.title_in(lang))
         .unwrap_or_else(|| crate::i18n::pick(lang, "设置", "Settings"));
-    tr.draw_bold(buf, w, h, (content.x + theme::size::px(theme::size::CONTENT_PAD)) as f32, (content.y + 18) as f32, title, font::PAGE_TITLE, color::text(), 0.98);
-    widgets::divider(buf, w, h, Rect { x: content.x + theme::size::px(theme::size::CONTENT_PAD), y: content.y + 54, w: (content.w - 48).max(0), h: 1 });
+    // 标题与分隔线在页面内容之后绘制（固定页眉，不随正文滚动），见函数尾部。
 
     let row_w = (content.w - 48).max(120);
     let mut ry = content.y + theme::size::px(70);
@@ -1814,4 +1841,34 @@ pub fn draw_settings_content(
         }
         _ => {}
     }
+    // 固定页眉：正文可滚，但大标题与分隔线不跟着滚（Apple 设置的标题是常驻的）。
+    // 先在滚动内容之后铺一层与窗口同色的页眉带，盖住滚上来的行，再重画标题。
+    let head = Rect { x: viewport.x + sidebar_w, y: viewport.y, w: viewport.w - sidebar_w, h: theme::size::px(56) };
+    fill_rect(buf, w, h, head, color::surface_1(), 1.0);
+    tr.draw_bold(buf, w, h, (content.x + theme::size::px(theme::size::CONTENT_PAD)) as f32, (viewport.y + theme::size::px(18)) as f32, title, font::PAGE_TITLE, color::text(), 0.98);
+    widgets::divider(buf, w, h, Rect { x: content.x + theme::size::px(theme::size::CONTENT_PAD), y: viewport.y + theme::size::px(54), w: (content.w - 48).max(0), h: 1 });
+    // 右侧滚动指示（仅当正文比视口高）：macOS 的 overlay scrollbar，3px 半透明。
+    let content_bottom = hits
+        .iter()
+        .filter(|(rr, _)| rr.x >= viewport.x + sidebar_w)
+        .map(|(rr, _)| rr.y + rr.h + settings_scroll)
+        .max()
+        .unwrap_or(viewport.y);
+    let total = (content_bottom - viewport.y + 40).max(0);
+    if total > viewport.h && viewport.h > 40 {
+        let track = Rect { x: viewport.x + viewport.w - 7, y: viewport.y + 6, w: 3, h: viewport.h - 12 };
+        rounded_rect(buf, w, h, track, 1.5, color::hairline(), 0.06);
+        let max_scroll = (total - viewport.h).max(1);
+        let thumb_h = ((viewport.h as f32 / total as f32) * track.h as f32).clamp(28.0, track.h as f32) as i32;
+        let thumb_y = track.y + ((track.h - thumb_h) as f32 * (settings_scroll as f32 / max_scroll as f32)) as i32;
+        rounded_rect(buf, w, h, Rect { x: track.x, y: thumb_y, w: 3, h: thumb_h }, 1.5, color::text_faint(), 0.55);
+    }
+    // 只保留视口内的命中：滚出窗口的控件既看不见，也不该被点到。
+    hits.retain(|(rr, _)| {
+        rr.x >= viewport.x
+            && rr.y >= viewport.y
+            && rr.x + rr.w <= viewport.x + viewport.w
+            && rr.y + rr.h <= viewport.y + viewport.h
+    });
+    set_clip(None);
 }

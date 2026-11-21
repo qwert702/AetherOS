@@ -47,19 +47,16 @@ pub fn draw_window(
     let title = win.title.as_str();
     let kind = win.kind;
     let body = color::surface_1();
-    // 不透明度定得高：合成器没有模糊（backdrop-filter），窗口一旦半透明，
-    // 后面窗口的文字就会"透"上来变成鬼影——那比没有玻璃感难看得多。
-    // 2026-09-29 P2：活动/非活动对比拉开（0.955/0.90 → 0.97/0.94）——
-    // 多窗口叠放时要一眼看出焦点在哪。
-    let body_alpha = if active { 0.97 } else { 0.94 };
-    // 标题栏比主体亮一档——窗口必须有"头"，否则整窗是一块没有层次的灰
-    let title_rgb = mix(body, color::hairline(), if active { 0.075 } else { 0.035 });
+    // Apple 的窗口不靠"黑渐变"做层次：主体近不透明，标题栏换一档材质，
+    // 再靠 1px 描边 + 三层柔影浮起来。半透明只留给菜单栏/Dock/浮层。
+    let body_alpha = theme::material::window(active);
+    let title_rgb = color::titlebar();
     let t_stop = metric::TITLE_H as f32 / r.h.max(1) as f32;
     let stops = [
-        (0.0, mix(title_rgb, color::hairline(), 0.035)),
+        (0.0, mix(title_rgb, color::HIGHLIGHT, 0.035)),
         ((t_stop - 0.002).max(0.0), title_rgb),
         (t_stop, body),
-        (1.0, mix(body, [0, 0, 0], 0.14)),
+        (1.0, body),
     ];
 
     // 投影不在这里画：render_frame 已把它烘焙进背景层（窗口几何不变时复用），
@@ -67,11 +64,11 @@ pub fn draw_window(
     gradient_stops(buf, w, r, radius::LG, &stops, body_alpha);
 
     // 顶部内高光（玻璃厚度）
-    fill_rect(buf, w, h, Rect { x: r.x + 10, y: r.y + 1, w: r.w - 20, h: 1 }, color::HIGHLIGHT, 0.10);
+    fill_rect(buf, w, h, Rect { x: r.x + 12, y: r.y + 1, w: r.w - 24, h: 1 }, color::HIGHLIGHT, 0.16);
     // 标题栏底部发丝线
-    fill_rect(buf, w, h, Rect { x: r.x + 1, y: r.y + metric::TITLE_H, w: r.w - 2, h: 1 }, color::hairline(), 0.10);
-    // 描边：1px 承担层次（P0 把大软影撤了，边必须更清楚；P2 由 0.22/0.12 提到 0.30/0.16）
-    rounded_outline(buf, w, h, r, radius::LG, color::hairline(), if active { 0.30 } else { 0.16 });
+    fill_rect(buf, w, h, Rect { x: r.x + 1, y: r.y + metric::TITLE_H, w: r.w - 2, h: 1 }, color::hairline(), 0.07);
+    // 描边：0.5px 的观感用 1px 低 alpha 近似；非活动窗口明显退后
+    rounded_outline(buf, w, h, r, radius::LG, color::hairline(), if active { 0.24 } else { 0.10 });
 
     // 2026-09-29 P2：**边缘缩放提示**。缩放逻辑一直有（main.rs::topmost_edge 的 6px 抓取带），
     // 但屏幕上没有任何反馈、光标也不变 —— 用户根本不知道窗口边缘能拖。
@@ -96,42 +93,52 @@ pub fn draw_window(
         }
     }
 
-    // Windows 风格标题栏按钮（右上）：最小化 / 最大化 / 关闭。
-    //
-    // 2026-10-01：**换掉 macOS 红绿灯**（用户要求）。不只是审美：红绿灯圆点直径只有 10px，
-    // 命中区必须外扩才好点、还容易误触；Windows 按钮是 46px × 标题栏高，命中区就是按钮本身。
-    // 三键**全部接线**（最小化把窗口收进 Dock，靠 `Win.minimized`），没有装饰性按钮。
-    let btn_w = metric::CAPTION_BTN_W;
-    let close_rect = Rect { x: r.x + r.w - btn_w, y: r.y, w: btn_w, h: metric::TITLE_H };
-    let zoom_rect = Rect { x: close_rect.x - btn_w, y: r.y, w: btn_w, h: metric::TITLE_H };
-    let min_rect = Rect { x: zoom_rect.x - btn_w, y: r.y, w: btn_w, h: metric::TITLE_H };
-    for (br, kind) in [(min_rect, 0u8), (zoom_rect, 1), (close_rect, 2)] {
-        let hover = active && br.contains(mouse.0, mouse.1);
-        // 悬停：关闭键是 Windows 的红底白叉，另两个是浅灰底
-        if hover {
-            let (bg, a) = if kind == 2 { (color::close_hover(), 1.0) } else { (color::hairline(), 0.16) };
-            fill_rect(buf, w, h, br, bg, a);
-        }
-        let glyph = if hover && kind == 2 {
-            color::HIGHLIGHT
-        } else if active {
-            color::text()
-        } else {
-            color::text_dim()
+    // macOS 红绿灯（左上，关 / 最小化 / 最大化）。
+    // 旧版为了命中面积换成了 Windows 三键；现在按 Apple 的观感画圆点，
+    // 但命中区仍是 22×22（圆点 12px 只是视觉尺寸，不是点击尺寸）。
+    let cy = r.y + metric::TITLE_H / 2;
+    let d = metric::TRAFFIC_D;
+    let gap = metric::TRAFFIC_GAP;
+    let x0 = r.x + metric::TRAFFIC_LEFT;
+    let centers = [
+        (x0 + d / 2, color::traffic_close()),
+        (x0 + d + gap + d / 2, color::traffic_min()),
+        (x0 + (d + gap) * 2 + d / 2, color::traffic_zoom()),
+    ];
+    let mut close_rect = Rect { x: 0, y: 0, w: 0, h: 0 };
+    let mut min_rect = Rect { x: 0, y: 0, w: 0, h: 0 };
+    let mut zoom_rect = Rect { x: 0, y: 0, w: 0, h: 0 };
+    for (i, (cx, col)) in centers.iter().enumerate() {
+        let hit = Rect {
+            x: *cx - metric::TRAFFIC_HIT / 2,
+            y: cy - metric::TRAFFIC_HIT / 2,
+            w: metric::TRAFFIC_HIT,
+            h: metric::TRAFFIC_HIT,
         };
-        caption_glyph(buf, w, h, br, kind, glyph, if active { 0.9 } else { 0.45 });
+        match i {
+            0 => close_rect = hit,
+            1 => min_rect = hit,
+            _ => zoom_rect = hit,
+        }
+        let hovered = active && hit.contains(mouse.0, mouse.1);
+        let rgb = if active { *col } else { color::traffic_off() };
+        rounded_rect(buf, w, h, Rect { x: *cx - d / 2, y: cy - d / 2, w: d, h: d }, d as f32 / 2.0, rgb, if active { 1.0 } else { 0.85 });
+        rounded_outline(buf, w, h, Rect { x: *cx - d / 2, y: cy - d / 2, w: d, h: d }, d as f32 / 2.0, color::hairline(), 0.22);
+        if hovered {
+            light_symbol(buf, w, h, *cx, cy, i);
+        }
     }
     lights_out.push((win_idx, min_rect, zoom_rect, close_rect));
 
-    // 居中标题：激活=纯白，非激活=明确灰阶
+    // 居中标题：macOS 标题是 13px Medium，不是大号粗体
     if let Some(tr) = tr {
         let tw = tr.measure_bold(title, font::BODY);
         let tx = r.x as f32 + r.w as f32 / 2.0 - tw / 2.0;
         let ty = tr.vcenter(r.y as f32, metric::TITLE_H as f32, font::BODY);
         if active {
-            tr.draw_bold(buf, w, h, tx, ty, title, font::BODY, color::text(), 1.0);
+            tr.draw_bold(buf, w, h, tx, ty, title, font::BODY, color::text(), 0.96);
         } else {
-            tr.draw_bold(buf, w, h, tx, ty, title, font::BODY, color::text_dim(), 0.75);
+            tr.draw_bold(buf, w, h, tx, ty, title, font::BODY, color::text_dim(), 0.72);
         }
     }
 
@@ -145,9 +152,16 @@ pub fn draw_window(
         ),
         WinKind::Preview => draw_preview_content(buf, w, h, content, win.preview.as_ref(), tr),
         WinKind::Wayland => draw_wayland_content(buf, w, h, content, win.wayland.as_ref()),
-        WinKind::Settings => draw_settings_content(
-            buf, w, h, content, ctx, settings_page, settings_hits,
-        ),
+        WinKind::Settings => {
+            // 设置正文可能比窗口高（页面有滚动）。画到整屏暂存层，再把窗口内容矩形
+            // 拷回来 —— 这样滚出窗口的图元不会画到别的窗口/Dock 上，也不需要
+            // 跨函数的全局裁剪状态（那种隐式状态在脏区路径上会漏清理）。
+            let mut scratch = buf.to_vec();
+            draw_settings_content(
+                &mut scratch, w, h, content, ctx, settings_page, settings_hits,
+            );
+            copy_rect_rounded(buf, w, h, &scratch, content, r, radius::LG);
+        }
     }
     // 正文画完立刻清裁剪：否则后面画的菜单栏/AI 气泡/Dock 会被一起裁掉（附录 DI）。
     // 外层 tr 是 Option，所以要 if let。
@@ -194,14 +208,14 @@ pub fn draw_music_content(buf: &mut [u32], w: usize, h: usize, r: Rect, win: Rec
         music_hits.push((row, i));
         let hovered = row.contains(mouse.0, mouse.1);
         let playing = i == 0;
-        if hovered || playing {
-            fill_clipped(buf, w, h, row, win, radius::LG, color::hairline(), if playing { 0.06 } else { state::hover() });
-        }
         if playing {
-            rounded_rect(buf, w, h, Rect { x: row.x, y: row.y + theme::size::px(9), w: 2, h: row.h - theme::size::px(18) }, 1.0, color::accent(), 0.95);
+            // 正在播放：整行淡蓝填充（Apple Music 的选择态），不再用左侧色条
+            rounded_rect(buf, w, h, row, radius::MD, color::accent(), 0.10);
+        } else if hovered {
+            rounded_rect(buf, w, h, row, radius::MD, color::hairline(), state::hover());
         }
         let (at, ab) = arts[i % arts.len()];
-        gradient_tile(buf, w, Rect { x: row.x + theme::size::px(theme::size::TIGHT), y: row.y + theme::size::px(5), w: theme::size::px(ART), h: ART }, 6.0, at, ab, 0.95);
+        gradient_tile(buf, w, Rect { x: row.x + theme::size::px(theme::size::TIGHT), y: row.y + theme::size::px(5), w: theme::size::px(ART), h: ART }, 7.0, at, ab, 0.95);
 
         let tx = (row.x + theme::size::px(theme::size::TIGHT) + theme::size::px(ART) + theme::size::px(12)) as f32;
         // 给时长让出位置，标题/艺人按剩余宽度截断（窄窗口下不会压到时长上）
@@ -477,11 +491,10 @@ pub fn draw_files_content(
             let row = Rect { x: r.x + theme::size::px(theme::size::PAD_SM), y, w: sidebar.w - 16, h: theme::size::px(theme::size::CTRL_H_XS) };
             sidebar_hits.push((row, i));
             if selected {
-                rounded_rect(buf, w, h, row, radius::SM - 2.0, color::accent(), 0.20);
-                // 选中项左侧标记条：比整块底色更克制
-                rounded_rect(buf, w, h, Rect { x: row.x, y: row.y + 6, w: 2, h: 14 }, 1.0, color::accent(), 0.95);
+                rounded_rect(buf, w, h, row, radius::MD, color::accent(), 0.15);
+                rounded_outline(buf, w, h, row, radius::MD, color::accent(), 0.18);
             } else if row.contains(mouse.0, mouse.1) {
-                rounded_rect(buf, w, h, row, radius::SM - 2.0, color::hairline(), state::hover());
+                rounded_rect(buf, w, h, row, radius::MD, color::hairline(), state::hover());
             }
             draw_text(
                 tr, buf, w, h,

@@ -142,11 +142,10 @@ pub(crate) fn begin_install(installer: &mut Installer, tx: &mpsc::Sender<AiEvent
 /// 非 Linux 目标下没有调用点（预览/走查走 `demo_desktop()`），但单测要用它，
 /// 所以按目标收敛而不是整段 cfg 掉。
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn demo_desktop_sized(_w: usize, _h: usize) -> Desktop {
+pub(crate) fn demo_desktop_sized(w: usize, h: usize) -> Desktop {
     // P4.1：**默认桌面不开任何窗口**（用户要求）—— 窗口改由桌面图标 / Dock 打开。
     // 走查与预览路径仍用 `demo_desktop()`（3 窗口布局演示），不受影响。
-    let wins: Vec<Win> = Vec::new();
-    let (cwd, entries, dir_error) = match shot_fixture() {
+    let wins: Vec<Win> = Vec::new();    let (cwd, entries, dir_error) = match shot_fixture() {
         Some(f) => f,
         None => {
             let cwd = draw::default_cwd();
@@ -154,7 +153,7 @@ pub(crate) fn demo_desktop_sized(_w: usize, _h: usize) -> Desktop {
             (cwd, entries, dir_error)
         }
     };
-    let mut d = Desktop { wins, active: 0, layout: Layout::TwoCol, cwd, entries, selected: None, scroll: 0, clipboard: String::new(), sidebar: sidebar_targets(), dir_error };
+    let mut d = Desktop { wins, active: 0, layout: Layout::TwoCol, cwd, entries, selected: None, scroll: 0, clipboard: String::new(), sidebar: sidebar_targets(), dir_error, screen: (w as i32, h as i32) };
     sync_files_title(&mut d);
     d
 }
@@ -213,7 +212,7 @@ pub(crate) fn demo_desktop() -> Desktop {
             (cwd, entries, dir_error)
         }
     };
-    let mut d = Desktop { wins, active, layout: Layout::TwoCol, cwd, entries, selected: None, scroll: 0, clipboard: String::new(), sidebar: sidebar_targets(), dir_error };
+    let mut d = Desktop { wins, active, layout: Layout::TwoCol, cwd, entries, selected: None, scroll: 0, clipboard: String::new(), sidebar: sidebar_targets(), dir_error, screen: (1280, 760) };
     // 文件窗口的标题要跟随当前目录，而不是写死的"文件"
     sync_files_title(&mut d);
     d
@@ -2040,8 +2039,32 @@ pub(crate) fn open_app(desktop: &mut Desktop, icon: usize) -> Option<ToastMsg> {
         4 => draw::WinKind::Settings,
         _ => draw::WinKind::Files,
     };
+    let (win_w, win_h) = if matches!(kind, draw::WinKind::Settings) {
+        // 设置中心按 macOS 系统设置的尺寸走（720×552），而不是复用应用窗口的 500×380。
+        // 552 让 17 页侧栏全部可点，下沿又刚好落在浮动 AI 条上方的 4px 空隙里。
+        // 但缩放 >100% 时 `px()` 会把窗口放大到屏幕外（150% 下是 1080×828）——
+        // 这里按当前绘制目标夹到可用区域：左右各留 40px，底部给 Dock/AI 条留 96px。
+        let want_w = draw::theme::size::px(720);
+        let want_h = draw::theme::size::px(552);
+        let avail_w = (desktop.screen.0 - 80).max(draw::theme::size::px(480));
+        // 竖向只让出标题栏起点与 20px 底边；Dock/AI 条是更上层浮层，
+        // 窗口可以到它们下面 —— 否则 150% 下侧栏 17 页放不下。
+        let avail_h = (desktop.screen.1 - 32 - 20).max(draw::theme::size::px(360));
+        (want_w.min(avail_w), want_h.min(avail_h))
+    } else {
+        (draw::theme::size::px(500), draw::theme::size::px(380))
+    };
     let win = Win {
-        rect: Rect { x: 200 + (idx % 4) as i32 * 40, y: 90 + (idx % 3) as i32 * 30, w: draw::theme::size::px(500), h: draw::theme::size::px(380) },
+        // 设置窗口往上放：720×520 若沿用 90px 起点会压到底部 AI 指令条，
+        // Apple 的 Spotlight 也是浮在窗口之上，但不该挡住正文第一屏。
+        rect: Rect {
+            // 大缩放档下窗口变宽后往左收，保证右沿仍留 20px（1280 屏、150% 时是 180）。
+            x: (200 + (idx % 4) as i32 * 40)
+                .min((desktop.screen.0 - win_w - 20).max(8)),
+            y: if matches!(kind, draw::WinKind::Settings) { 32 } else { 90 + (idx % 3) as i32 * 30 },
+            w: win_w,
+            h: win_h,
+        },
         target: None,
         // 标题走 i18n（英文实拍：设置窗口标题栏仍是「设置」，附录 DN）。
         // 注意：APP_TITLES **列表本身不能翻译** —— 3311 行用它反查图标索引（`*t == app`）。

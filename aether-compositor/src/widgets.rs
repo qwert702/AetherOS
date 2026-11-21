@@ -129,6 +129,9 @@ pub fn button(
     };
     let body_alpha = if st.disabled { state::DISABLED } else { 1.0 };
     rounded_rect(buf, w, h, r, radius::SM, bg, body_alpha);
+    if kind == BtnKind::Secondary {
+        rounded_outline(buf, w, h, r, radius::SM, color::hairline(), 0.10);
+    }
     if st.hover && !st.disabled {
         rounded_rect(buf, w, h, r, radius::SM, color::hairline(), state::hover());
     }
@@ -136,7 +139,7 @@ pub fn button(
         rounded_rect(buf, w, h, r, radius::SM, color::hairline(), state::pressed());
     }
     // 焦点环：键盘导航必须看得见（此前全库没有焦点态）
-    rounded_outline(buf, w, h, r, radius::SM, color::hairline(), if st.focus { 0.45 } else { 0.14 });
+    rounded_outline(buf, w, h, r, radius::SM, if st.focus { color::accent() } else { color::hairline() }, if st.focus { 0.55 } else { 0.10 });
     if let Some(tr) = tr {
         let tw = tr.measure(label, font::BODY);
         let x = r.x as f32 + (r.w as f32 - tw) / 2.0;
@@ -146,23 +149,45 @@ pub fn button(
     r
 }
 
-/// 开关（Win11 风格胶囊）。返回命中区。
+/// 开关（macOS 胶囊）。返回命中区。
 pub fn switch(buf: &mut [u32], w: usize, h: usize, r: Rect, on: bool, st: States) -> Rect {
     let pill = r.h as f32 / 2.0;
-    let track = if on { color::accent() } else { color::surface_3() };
+    let track = if on { color::accent() } else { color::track_off() };
     rounded_rect(buf, w, h, r, pill, track, if st.disabled { state::DISABLED } else { 1.0 });
+    if on {
+        // 开态顶部一层极轻的高光，避免纯色块读成"贴纸"
+        fill_rect(buf, w, h, Rect { x: r.x + 6, y: r.y + 1, w: r.w - 12, h: 1 }, color::HIGHLIGHT, 0.18);
+    }
     if st.hover && !st.disabled {
         rounded_rect(buf, w, h, r, pill, color::hairline(), state::hover());
     }
-    rounded_outline(buf, w, h, r, pill, color::hairline(), if st.focus { 0.45 } else { 0.20 });
-    let kr = (r.h as f32 - 6.0) / 2.0;
+    rounded_outline(buf, w, h, r, pill, color::hairline(), if st.focus { 0.45 } else { 0.12 });
+    let kr = (r.h as f32 - 4.0) / 2.0;
     let kx = if on {
-        r.x as f32 + r.w as f32 - kr - 3.0
+        r.x as f32 + r.w as f32 - kr - 2.0
     } else {
-        r.x as f32 + kr + 3.0
+        r.x as f32 + kr + 2.0
     };
     let ky = r.y as f32 + r.h as f32 / 2.0;
-    circle(buf, w, h, kx, ky, kr, color::HIGHLIGHT, if st.disabled { 0.75 } else { 1.0 });
+    // 滑块的小投影：macOS 的开关不是"白圆片"，是浮在轨道上的实体。
+    rounded_rect(
+        buf,
+        w,
+        h,
+        Rect { x: (kx - kr) as i32, y: (ky - kr) as i32 + 1, w: (kr * 2.0) as i32, h: (kr * 2.0) as i32 },
+        kr,
+        [0, 0, 0],
+        0.16,
+    );
+    rounded_rect(
+        buf,
+        w,
+        h,
+        Rect { x: (kx - kr) as i32, y: (ky - kr) as i32, w: (kr * 2.0) as i32, h: (kr * 2.0) as i32 },
+        kr,
+        color::HIGHLIGHT,
+        if st.disabled { 0.75 } else { 1.0 },
+    );
     r
 }
 
@@ -223,7 +248,7 @@ pub fn segmented(
     let n = labels.len().max(1) as i32;
     let seg_w = r.w / n;
     let mut out = Vec::with_capacity(n as usize);
-    rounded_rect(buf, w, h, r, radius::SM, color::surface_3(), 0.7);
+    rounded_rect(buf, w, h, r, radius::SM, color::surface_3(), 0.9);
     for (i, label) in labels.iter().enumerate() {
         let idx = i as i32;
         let sr = Rect {
@@ -234,8 +259,9 @@ pub fn segmented(
         };
         out.push(sr);
         if i == active {
-            rounded_rect(buf, w, h, sr, radius::SM, color::surface_2(), 1.0);
-            rounded_outline(buf, w, h, sr, radius::SM, color::hairline(), 0.16);
+            // 选中段是"白底浮起"，不是同色块加深
+            rounded_rect(buf, w, h, Rect { x: sr.x + 1, y: sr.y + 1, w: sr.w - 2, h: sr.h - 2 }, radius::SM, color::surface_2(), 1.0);
+            rounded_outline(buf, w, h, Rect { x: sr.x + 1, y: sr.y + 1, w: sr.w - 2, h: sr.h - 2 }, radius::SM, color::hairline(), 0.10);
         } else if sr.contains(mouse.0, mouse.1) {
             rounded_rect(buf, w, h, sr, radius::SM, color::hairline(), state::hover());
         }
@@ -267,22 +293,11 @@ pub fn row(
     tr: Option<&TextRenderer>,
 ) -> Rect {
     if st.selected {
-        rounded_rect(buf, w, h, r, radius::SM, color::accent(), 0.12);
-        fill_rect(
-            buf,
-            w,
-            h,
-            Rect {
-                x: r.x,
-                y: r.y + 3,
-                w: 3,
-                h: (r.h - 6).max(0),
-            },
-            color::accent(),
-            0.9,
-        );
+        // macOS 侧栏选中：整行圆角填充，不用左侧 3px 色条（那是网页/Windows 的语言）
+        rounded_rect(buf, w, h, r, radius::MD, color::accent(), 0.13);
+        rounded_outline(buf, w, h, r, radius::MD, color::accent(), 0.16);
     } else if st.hover && !st.disabled {
-        rounded_rect(buf, w, h, r, radius::SM, color::hairline(), state::hover());
+        rounded_rect(buf, w, h, r, radius::MD, color::hairline(), state::hover());
     }
     if let Some(tr) = tr {
         let (ty, sy) = if subtitle.is_some() {
@@ -300,19 +315,19 @@ pub fn row(
             buf,
             w,
             h,
-            (r.x + 12) as f32,
+            (r.x + 14) as f32,
             ty,
             title,
             font::BODY,
             color::text(),
-            if st.disabled { 0.5 } else { 0.95 },
+            if st.disabled { 0.5 } else { 0.96 },
         );
         if let Some(sub) = subtitle {
             tr.draw(
                 buf,
                 w,
                 h,
-                (r.x + 12) as f32,
+                (r.x + 14) as f32,
                 sy,
                 sub,
                 font::CAPTION,
@@ -327,7 +342,7 @@ pub fn row(
 /// 分组标题（设置页的小节标题）。
 pub fn group_header(buf: &mut [u32], w: usize, h: usize, x: i32, y: i32, text: &str, tr: Option<&TextRenderer>) {
     if let Some(tr) = tr {
-        tr.draw(buf, w, h, x as f32, y as f32, text, font::CAPTION, color::text_dim(), 0.85);
+        tr.draw(buf, w, h, x as f32, y as f32, text, font::LABEL, color::text_dim(), 0.92);
     }
 }
 
