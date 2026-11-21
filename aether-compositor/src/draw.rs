@@ -480,7 +480,7 @@ impl Renderer {
         // 桌面图标在壁纸之上、**所有窗口之下**。此前它被画在窗口循环之后，
         // 结果终端/设置图标穿透文件窗口的侧栏，像贴在屏幕玻璃上的贴纸。
         // 点击派发本来就是窗口优先，所以移到这里不会让图标抢窗口的点击。
-        self.draw_desktop_icons(buf, w, h, ui, tr);
+        self.draw_desktop_icons(buf, w, h, ui, tr, &desktop.wins);
         mark!("deskicons");
 
         if let Some(z) = ui.snap {
@@ -524,6 +524,7 @@ impl Renderer {
                 buf, w, h, win, i == desktop.active,
                 PageCtx {
                     mouse: ui.mouse,
+                    backdrop: Some(&self.shadow_layer),
                     settings_scroll: self.settings_scroll,
                     tr,
                     settings: self.settings,
@@ -714,22 +715,8 @@ impl Renderer {
 
         let Some(tr) = tr else { return };
 
-        // 品牌：小号 App 标记（蓝底白 A），Apple 菜单栏的左侧是应用身份而不是装饰三角。
-        let mark = Rect { x: 14, y: 7, w: 18, h: 18 };
-        gradient_tile(buf, w, mark, 5.0, [122, 186, 255], [0, 92, 214], 0.96);
-        rounded_outline(buf, w, h, mark, 5.0, color::HIGHLIGHT, 0.22);
-        let a_w = tr.measure_bold("A", font::LABEL);
-        tr.draw_bold(
-            buf,
-            w,
-            h,
-            mark.x as f32 + (mark.w as f32 - a_w) / 2.0,
-            tr.vcenter(mark.y as f32, mark.h as f32, font::LABEL),
-            "A",
-            font::LABEL,
-            color::HIGHLIGHT,
-            0.98,
-        );
+        // 品牌：单色轨道徽记（Apple 菜单栏左侧是应用身份，不是彩色贴纸）
+        draw_brand_mark(buf, w, h, 24.0, metric::MENUBAR_H as f32 / 2.0, 18.0, color::text(), 0.88);
         let brand_x = 40.0;
         tr.draw_bold(buf, w, h, brand_x, tr.vcenter(0.0, metric::MENUBAR_H as f32, font::BODY), strings::BRAND, font::BODY, color::text(), 0.98);
         let mut mx = brand_x + tr.measure_bold(strings::BRAND, font::BODY) + 20.0;
@@ -1133,27 +1120,36 @@ impl Renderer {
     let hovered = bar.contains(mouse.0, mouse.1);
     shadow(buf, w, h, bar, bar.h as f32 / 2.0, elevation::elev_2());
     // Spotlight 气质：整条是圆角胶囊 + 背景模糊，而不是"Windows 搜索框"。
-    frost(buf, w, h, bar, bar.h as f32 / 2.0, color::glass(), color::glass_alpha(hovered));
+    frost(buf, w, h, bar, bar.h as f32 / 2.0, color::glass(), (theme::material::bar() + 0.02).min(0.90));
+    // 顶部 1px 玻璃高光： Spotlight 的"薄"来自这层上缘，而不是靠整条不透明底
+    fill_rect(buf, w, h, Rect { x: bar.x + 18, y: bar.y + 1, w: bar.w - 36, h: 1 }, color::HIGHLIGHT, 0.20);
     if ui.ai_focused {
-        // 焦点环：**只在思考中脉动**（那是真实状态），空闲时是静态环 —— 此前无条件呼吸，
-        // 属于纯装饰动效。
+        // 焦点只留一条极淡的 accent 轮廓；此前 0.30 的实心蓝环像 Windows 输入框。
         let ring = if ui.ai_thinking {
-            0.45 + 0.25 * (t * 3.0).sin()
+            0.16 + 0.10 * (t * 3.0).sin()
         } else {
-            0.65
+            0.18
         };
         gradient_outline(buf, w, h, bar, bar.h as f32 / 2.0, color::accent(), color::accent(), ring);
+        rounded_outline(buf, w, h, bar, bar.h as f32 / 2.0, color::hairline(), 0.12);
     } else {
         rounded_outline(buf, w, h, bar, bar.h as f32 / 2.0, color::hairline(), if hovered { 0.22 } else { 0.14 });
     }
 
     let Some(tr) = tr else { return };
 
-    // 渐变圆形徽标（AI 元素：极光的容许出口之一）
+    // 渐变圆形徽标：玻璃球 + 单色轨道徽记（不是"蓝底黑 A"）
     let av = Rect { x: bar.x + theme::size::px(theme::size::TIGHT), y: bar.y + 10, w: 32, h: 32 };
-    rounded_rect(buf, w, h, av, radius::MD, color::accent(), 0.95);
-    let aw = tr.measure_bold("A", font::GLYPH);
-    tr.draw_bold(buf, w, h, av.x as f32 + (av.w as f32 - aw) / 2.0, tr.vcenter(av.y as f32, av.h as f32, font::GLYPH), "A", font::GLYPH, color::text(), 0.98);
+    gradient_tile(buf, w, av, av.w as f32 / 2.0, [104, 191, 255], [0, 92, 214], 0.98);
+    rounded_outline(buf, w, h, av, av.w as f32 / 2.0, color::HIGHLIGHT, 0.22);
+    draw_brand_mark(
+        buf, w, h,
+        av.x as f32 + av.w as f32 / 2.0,
+        av.y as f32 + av.h as f32 / 2.0,
+        18.0,
+        color::HIGHLIGHT,
+        0.94,
+    );
 
     let text_x = (bar.x + theme::size::px(58)) as f32;
     let text_y = tr.vcenter(bar.y as f32, bar.h as f32, font::BODY);
@@ -1226,6 +1222,7 @@ impl Renderer {
         h: usize,
         ui: &UiState,
         tr: Option<&TextRenderer>,
+        wins: &[Win],
     ) {
         const ICON: i32 = 48;
         const CELL_W: i32 = 96;
@@ -1241,6 +1238,18 @@ impl Renderer {
         ] {
             let cell = Rect { x: x - 12, y: y - 6, w: CELL_W, h: CELL_H };
             let tile = Rect { x, y, w: ICON, h: ICON };
+            // 桌面图标属于"壁纸之上的底层"。窗口的侧栏是半透明材质，如果图标继续
+            // 画在窗口底下，就会从毛玻璃里透出一块清晰的蓝色贴纸（实拍发现）。
+            // 真实 macOS 的 vibrancy 只采壁纸，不采样桌面图标；所以被窗口覆盖的
+            // 图标不画、也不登记命中——移开窗口后下一帧自然出现。
+            let covered = wins.iter().any(|win| {
+                let r = win.rect;
+                cell.x < r.x + r.w && cell.x + cell.w > r.x && cell.y < r.y + r.h && cell.y + cell.h > r.y
+            });
+            if covered {
+                y += CELL_H;
+                continue;
+            }
             let hovered = cell.contains(ui.mouse.0, ui.mouse.1);
             // 悬停反馈：让"能点"这件事可见（浅底 + accent 描边）
             if hovered {
@@ -1250,9 +1259,9 @@ impl Renderer {
             draw_app_icon(buf, w, h, tile, idx, false, false, hovered, false);
             // 标签：深色文字（浅色壁纸上是白底黑字，深色主题下 color::text() 自动转浅）
             if let Some(tr) = tr {
-                let tw = tr.measure(name, font::LABEL);
+                let tw = tr.measure(name, font::CAPTION);
                 let tx = tile.x + ((ICON as f32 - tw) / 2.0) as i32;
-                tr.draw(buf, w, h, tx as f32, (y + ICON + 6) as f32, name, font::LABEL, color::text(), 0.95);
+                tr.draw(buf, w, h, tx as f32, (y + ICON + 7) as f32, name, font::CAPTION, color::text(), 1.0);
             }
             self.desktop_icons.push((cell, idx));
             y += CELL_H;
@@ -1281,8 +1290,8 @@ impl Renderer {
         shadow(buf, w, h, tray, 22.0, elevation::elev_2());
         // Apple Dock：一整块悬浮磨砂玻璃。先模糊背后的壁纸/窗口，再叠材质，
         // 这样窗口从 Dock 后面经过时会被实时"磨"掉，而不是被一块灰板盖住。
-        frost(buf, w, h, tray, 22.0, color::glass(), color::glass_alpha(tray.contains(ui.mouse.0, ui.mouse.1)));
-        rounded_outline(buf, w, h, tray, 22.0, color::hairline(), 0.12);
+        frost(buf, w, h, tray, 22.0, color::dock_glass(), color::dock_alpha(tray.contains(ui.mouse.0, ui.mouse.1)));
+        rounded_outline(buf, w, h, tray, 22.0, color::hairline(), if color::is_light() { 0.16 } else { 0.10 });
         fill_rect(buf, w, h, Rect { x: tray.x + 18, y: tray.y + 1, w: tray.w - 36, h: 1 }, color::HIGHLIGHT, 0.22);
 
         self.dock_icons.clear();

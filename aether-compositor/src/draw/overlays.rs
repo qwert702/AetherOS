@@ -475,7 +475,7 @@ pub fn draw_reply(buf: &mut [u32], w: usize, h: usize, text: &str, kind: BubbleK
     rounded_rect(buf, w, h, r, 18.0, bg, alpha * 0.94);
     match kind {
         // AI 回复：青紫渐变环（AI 元素）
-        BubbleKind::Ai => gradient_outline(buf, w, h, r, 18.0, color::accent(), color::accent(), alpha * 0.55),
+        BubbleKind::Ai => gradient_outline(buf, w, h, r, 18.0, color::accent(), color::accent(), alpha * 0.28),
         BubbleKind::User => rounded_outline(buf, w, h, r, 18.0, color::hairline(), alpha * 0.16),
         // 工具调用：左侧状态条（成功绿/失败红），由文案前缀决定
         BubbleKind::Tool => {

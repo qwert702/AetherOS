@@ -195,17 +195,29 @@ pub mod color {
         bg(pick([255, 255, 255], [42, 42, 46]))
     }
 
-    /// 悬浮玻璃层不透明度。配合 `frost()` 的模糊背景使用：
-    /// 0.72 左右既保留背景色彩，又保证上面的文字不会与后面的窗口打架。
-    pub fn glass_alpha(hovered: bool) -> f32 {
+    /// Dock 托盘：比菜单栏/弹层更深一档的中性玻璃。
+    ///
+    /// 浅色下如果也用纯白，托盘就和壁纸糊在一起，图标像直接贴在屏幕上；
+    /// 这里压到冷灰蓝，让 Dock 读成一块**放在桌面上的材质**。
+    pub fn dock_glass() -> [u8; 3] {
+        bg(pick([224, 231, 242], [48, 49, 56]))
+    }
+
+    #[inline]
+    pub fn dock_alpha(hovered: bool) -> f32 {
         if is_light() {
-            if hovered { 0.80 } else { 0.74 }
+            if hovered { 0.66 } else { 0.60 }
         } else if hovered {
-            0.76
+            0.72
         } else {
-            0.70
+            0.66
         }
     }
+
+    /// 悬浮玻璃层不透明度。配合 `frost()` 的模糊背景使用。
+    ///
+    /// 2026-11-21：AI 指令条改用 `material::bar()` 后这一项不再有调用点；
+    /// 保留会变成死代码门禁的失败项，所以由 `dock_alpha` 统一接管。
 
     // —— 强调色（Apple 系统蓝；不是品牌青）——
     /// 主蓝：选中、焦点、主按钮
@@ -555,8 +567,6 @@ pub mod font {
     /// 特大标题（关于页，P0 新增；P3 设置中心接入后移除 allow）
     #[allow(dead_code)]
     pub const HERO: f32 = 28.0;
-    /// 图标内字形（Dock glyph、AI 徽标字母；非文字层级，不占字阶）
-    pub const GLYPH: f32 = 16.0;
 }
 
 /// 材质不透明度（配合 `primitives::frost` 的模糊背景使用）。
@@ -584,7 +594,19 @@ pub mod material {
 
     /// 设置中心侧栏。
     pub fn sidebar() -> f32 {
-        pick(0.90, 0.82)
+        pick(0.86, 0.76)
+    }
+
+    /// 侧栏玻璃的 tint 强度：从壁纸层模糊采样后再混入这个比例，
+    /// 既保留壁纸的色相，又压掉锐利内容（文字/图标）。
+    pub fn sidebar_tint() -> f32 {
+        pick(0.50, 0.60)
+    }
+
+    /// 侧栏底色。浅色下必须比正文纸面**暗**一档，否则玻璃一采到浅壁纸就翻白，
+    /// 两栏结构消失（blit 测试 `settings_content_renders_two_columns...` 正是查这个）。
+    pub fn sidebar_base() -> [u8; 3] {
+        if is_light() { [231, 234, 241] } else { [36, 37, 42] }
     }
 
     /// 弹出面板 / 下拉菜单 / 控制中心。
@@ -621,19 +643,19 @@ pub mod elevation {
 
     /// 窗口浮起（三层柔和投影）
     pub fn elev_1() -> f32 {
-        pick(0.20, 0.28)
+        pick(0.34, 0.46)
     }
     /// 非活动窗口
     pub fn elev_1_dim() -> f32 {
-        pick(0.10, 0.15)
+        pick(0.16, 0.24)
     }
     /// 弹窗、浮层（下拉、AI 指令条、Toast、Dock）
     pub fn elev_2() -> f32 {
-        pick(0.24, 0.34)
+        pick(0.40, 0.54)
     }
     /// 模态（安装向导、权限确认）
     pub fn elev_3() -> f32 {
-        pick(0.32, 0.44)
+        pick(0.50, 0.64)
     }
 }
 
@@ -676,6 +698,14 @@ pub mod metric {
     pub const TRAFFIC_LEFT: i32 = 16;
     /// 红绿灯命中区边长（圆点太小，命中区必须外扩）
     pub const TRAFFIC_HIT: i32 = 22;
+    /// 文件窗口侧栏宽度（macOS Finder 的"通顶侧栏"基准）
+    pub const FILES_SIDEBAR_W: i32 = 150;
+    /// 设置中心侧栏宽度（通顶；比 Finder 宽，中文页名更长）
+    pub const SETTINGS_SIDEBAR_W: i32 = 168;
+    /// 文件窗口状态条高度（只横跨右侧内容面，不压侧栏）
+    pub const FILE_STATUS_H: i32 = 26;
+    /// 文件窗口右侧工具栏高度（标题 + 面包屑；Finder 不是整宽标题栏）
+    pub const FILE_TOOLBAR_H: i32 = 52;
     /// Dock 图标边长
     pub const DOCK_ICON: i32 = 48;
     /// Dock 图标间距/托盘内边距

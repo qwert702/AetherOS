@@ -104,6 +104,17 @@ pub(crate) fn main() -> anyhow::Result<()> {
         snap_now(&mut desktop, lay);
         let tr = text::TextRenderer::load();
         let mut renderer = draw::Renderer::new(WIDTH, HEIGHT);
+        // 截图走查必须把**全局主题模式**与 Renderer 自己的设置对齐。
+        // 真实启动路径在 main() 开头按同一份 settings 设过；`--shot` 直接造了
+        // Renderer::new（Settings::default 是浅色），而进程启动时可能已被本机
+        // settings.json 设成深色——不对齐就会出现"浅色壁纸 + 深色窗口"的假截图。
+        let shot_dark = args.iter().any(|a| a == "--dark") || renderer.settings.dark_mode;
+        draw::theme::color::set_mode(if shot_dark {
+            draw::theme::color::Mode::Dark
+        } else {
+            draw::theme::color::Mode::Light
+        });
+        renderer.settings.dark_mode = shot_dark;
         // `--control-center`：展开控制中心再截图（状态簇面板的视觉走查）。
         // **必须在 renderer 建好之后**设置（它在 Renderer 上，不在 Desktop 上）。
         if args.iter().any(|a| a == "--control-center") {

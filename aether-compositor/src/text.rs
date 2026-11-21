@@ -67,7 +67,10 @@ const REGULAR_FONTS: &[&str] = &[
     // 兜底：rootfs 里的中文屏显字体（子集生成失败时仍可用）
     "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-    // Windows 预览
+    // Windows 预览：优先等线（DengXian）。它的骨架更接近 PingFang / SF 的窄字面，
+    // 微软雅黑在 13px 下偏方、偏重，会把整套 Apple 风的排版拉回 Windows。
+    // AetherOS 本体仍用上面的 Noto Sans SC，不受这一条影响。
+    "C:/Windows/Fonts/Deng.ttf",
     "C:/Windows/Fonts/msyh.ttc",
     "C:/Windows/Fonts/msyh.ttf",
     "C:/Windows/Fonts/simsun.ttc",
@@ -78,6 +81,7 @@ const BOLD_FONTS: &[&str] = &[
     "/usr/share/fonts/truetype/aether/NotoSansSC-Bold.otf",
     "/usr/share/fonts/truetype/aether/NotoSansSC-Bold.ttf",
     "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+    "C:/Windows/Fonts/Dengb.ttf",
     "C:/Windows/Fonts/msyhbd.ttc",
     "C:/Windows/Fonts/msyhbd.ttf",
 ];
@@ -100,7 +104,8 @@ const MONO_FONTS: &[&str] = &[
     "/usr/share/fonts/truetype/aether/NotoSansMono-Regular.ttf",
     "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
     "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
-    // 开发机（Windows）
+    // 开发机（Windows）：Cascadia Mono 比 Consolas 更接近 SF Mono 的窄字面与开放字腔
+    "C:/Windows/Fonts/CascadiaMono.ttf",
     "C:/Windows/Fonts/consola.ttf",
     "C:/Windows/Fonts/lucon.ttf",
 ];

@@ -267,6 +267,88 @@ pub fn rounded_rect(buf: &mut [u32], w: usize, h: usize, r: Rect, radius: f32, r
 ///
 /// 用途：窗口内容区（侧栏、内容面、状态条）必须贴合窗口自身的圆角，
 /// 否则方角会把窗口底角"切"成直角，圆角窗口立刻露馅。
+/// 玻璃侧栏：从**壁纸层**采样并模糊，再混入 tint，直接写成不透明像素。
+///
+/// 为什么不能用 `fill_clipped` 直接半透明叠在屏幕上：那样会透出下面窗口的
+/// 标题、搜索框和桌面图标，看起来像"贴纸"而不是材料。真实 macOS vibrancy
+/// 采的是窗口背后的壁纸，不是别的窗口内容；这个函数把这件事显式化。
+///
+/// `src` 必须是同尺寸的壁纸/背景缓冲；长度不够时退化为普通 tint。
+pub fn fill_clipped_glass(
+    buf: &mut [u32],
+    w: usize,
+    h: usize,
+    area: Rect,
+    shape: Rect,
+    shape_radius: f32,
+    src: &[u32],
+    tint: [u8; 3],
+    tint_alpha: f32,
+) {
+    let Some(area) = clip_rect(area) else { return };
+    if area.w <= 0 || area.h <= 0 {
+        return;
+    }
+    if src.len() < w * h {
+        fill_clipped(buf, w, h, area, shape, shape_radius, tint, tint_alpha);
+        return;
+    }
+    let x0 = area.x.max(0) as usize;
+    let y0 = area.y.max(0) as usize;
+    let x1 = ((area.x + area.w) as usize).min(w);
+    let y1 = ((area.y + area.h) as usize).min(h);
+    let radius = shape_radius.min(shape.w as f32 / 2.0).min(shape.h as f32 / 2.0);
+    // 3×3 盒式采样，步长 5px：足以把文字/图标糊成色块，又比逐像素大核便宜。
+    const STEP: i32 = 5;
+    for y in y0..y1 {
+        let ay = y as f32 + 0.5;
+        let row = y * w;
+        let (ix0, ix1) = row_inner_span(shape, radius, ay);
+        for x in x0..x1 {
+            let ax = x as f32 + 0.5;
+            let (cov, inner) = if (x as i32) >= ix0 && (x as i32) < ix1 {
+                (1.0, true)
+            } else {
+                let d = sdf_round_rect(shape, radius, ax, ay);
+                ((0.5 - d).clamp(0.0, 1.0), false)
+            };
+            if cov <= 0.0 {
+                continue;
+            }
+            let mut sum = [0.0f32; 3];
+            let mut n = 0.0f32;
+            for oy in [-STEP, 0, STEP] {
+                for ox in [-STEP, 0, STEP] {
+                    let sx = (x as i32 + ox).clamp(0, w as i32 - 1) as usize;
+                    let sy = (y as i32 + oy).clamp(0, h as i32 - 1) as usize;
+                    let c = src[sy * w + sx];
+                    sum[0] += (c >> 16) as f32;
+                    sum[1] += ((c >> 8) & 0xff) as f32;
+                    sum[2] += (c & 0xff) as f32;
+                    n += 1.0;
+                }
+            }
+            let blur = [sum[0] / n, sum[1] / n, sum[2] / n];
+            let glass = [
+                lerp(blur[0], tint[0] as f32, tint_alpha).clamp(0.0, 255.0) as u32,
+                lerp(blur[1], tint[1] as f32, tint_alpha).clamp(0.0, 255.0) as u32,
+                lerp(blur[2], tint[2] as f32, tint_alpha).clamp(0.0, 255.0) as u32,
+            ];
+            let idx = row + x;
+            if inner {
+                buf[idx] = (glass[0] << 16) | (glass[1] << 8) | glass[2];
+            } else {
+                blend_pixel(
+                    buf,
+                    idx,
+                    [glass[0] as u8, glass[1] as u8, glass[2] as u8],
+                    cov,
+                );
+            }
+        }
+    }
+}
+
 pub fn fill_clipped(buf: &mut [u32], w: usize, h: usize, area: Rect, shape: Rect, shape_radius: f32, rgb: [u8; 3], alpha: f32) {
     let Some(area) = clip_rect(area) else { return };
     if area.w <= 0 || area.h <= 0 {
@@ -441,19 +523,23 @@ pub fn gradient_outline(buf: &mut [u32], w: usize, h: usize, r: Rect, radius: f3
 /// 旧实现把"放大后的矩形"当 SDF 基准，alpha 在放大边缘 0.5px 内就归零 ——
 /// 结果不是柔影，而是一圈圈硬边灰带（浅色壁纸上尤其明显）。
 pub fn shadow(buf: &mut [u32], w: usize, h: usize, r: Rect, radius: f32, strength: f32) {
+    // 三层不是均匀外扩：Apple 的窗口阴影**向下偏**。只看四周等距的暗晕，窗口会像
+    // 一张贴在壁纸上的卡片；有了偏移，桌面才有"光从上方来、窗口浮在上面"的物理感。
     const SPREAD: [f32; 3] = [2.0, 10.0, 28.0];
-    const WEIGHT: [f32; 3] = [0.55, 0.26, 0.10];
+    const WEIGHT: [f32; 3] = [0.52, 0.26, 0.10];
+    const DY: [i32; 3] = [2, 5, 12];
     for i in 0..3 {
         let spread = SPREAD[i];
         let a0 = strength * WEIGHT[i];
+        let sr = Rect { y: r.y + DY[i], ..r };
         let x0 = (r.x as f32 - spread - 1.0).max(0.0) as usize;
-        let y0 = (r.y as f32 - spread - 1.0).max(0.0) as usize;
+        let y0 = (sr.y as f32 - spread - 1.0).max(0.0) as usize;
         let x1 = ((r.x + r.w) as f32 + spread + 1.0).min(w as f32) as usize;
-        let y1 = ((r.y + r.h) as f32 + spread + 1.0).min(h as f32) as usize;
+        let y1 = ((sr.y + sr.h) as f32 + spread + 1.0).min(h as f32) as usize;
         for y in y0..y1 {
             let row = y * w;
             for x in x0..x1 {
-                let d = sdf_round_rect(r, radius, x as f32 + 0.5, y as f32 + 0.5);
+                let d = sdf_round_rect(sr, radius, x as f32 + 0.5, y as f32 + 0.5);
                 if d > spread {
                     continue;
                 }

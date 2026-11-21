@@ -12,6 +12,7 @@ pub fn draw_settings_content(
     // 解构成**与原来同名**的局部变量：这样函数体一行都不用改（重构风险最低的做法）
     let PageCtx {
         mouse,
+        backdrop,
         settings_scroll,
         tr,
         settings: s,
@@ -38,7 +39,16 @@ pub fn draw_settings_content(
     use crate::settings::{SettingsHit, PAGES};
     use crate::widgets;
     // 侧栏宽度也随字号缩放：150% 下文字 19.5px，固定 168px 会把“权限与隐私”挤出去。
-    let sidebar_w = theme::size::px(168);
+    let sidebar_w = theme::size::px(metric::SETTINGS_SIDEBAR_W);
+    // 侧栏通顶：红绿灯浮在侧栏上，搜索框在红绿灯下方，分组从搜索框下方开始。
+    // 这是 macOS System Settings 的真实结构——不是"标题栏下面再开一个侧栏"。
+    let search = Rect {
+        x: r.x + theme::size::px(12),
+        y: r.y + metric::TITLE_H + theme::size::px(8),
+        w: sidebar_w - theme::size::px(24),
+        h: theme::size::px(26),
+    };
+    let sidebar_top = search.y - r.y + search.h + theme::size::px(16);
 
     // 正文视口：左栏固定，右侧可滚。裁剪必须覆盖**所有图元**（含开关轨道与描边），
     // 否则滚出窗口的控件会画到下面的窗口/Dock 上 —— 这是审图时发现的真 bug。
@@ -48,25 +58,54 @@ pub fn draw_settings_content(
     // 左栏：macOS 设置/访达的侧栏材质 —— 比正文暗一档、带极轻的纵向层次，
     // 与右侧内容靠一条发丝线分开，而不是一块实心灰。
     let side = Rect { x: r.x, y: r.y, w: sidebar_w, h: r.h };
-    gradient_stops(
-        buf,
-        w,
-        side,
-        0.0,
-        &[
-            (0.0, mix(color::inset(), color::surface_1(), 0.18)),
-            (1.0, color::inset()),
-        ],
-        theme::material::sidebar(),
-    );
-    fill_rect(buf, w, h, Rect { x: side.x + side.w - 1, y: side.y, w: 1, h: side.h }, color::hairline(), 0.07);
+    if let Some(src) = backdrop {
+        fill_clipped_glass(
+            buf, w, h, side, r, radius::LG, src,
+            theme::material::sidebar_base(), theme::material::sidebar_tint(),
+        );
+    } else {
+        gradient_stops(
+            buf,
+            w,
+            side,
+            0.0,
+            &[
+                (0.0, mix(theme::material::sidebar_base(), color::surface_1(), 0.18)),
+                (1.0, theme::material::sidebar_base()),
+            ],
+            theme::material::sidebar(),
+        );
+    }
+    fill_rect(buf, w, h, Rect { x: side.x + 10, y: side.y + 1, w: (side.w - 20).max(0), h: 1 }, color::HIGHLIGHT, 0.14);
+    fill_rect(buf, w, h, Rect { x: side.x + side.w - 1, y: side.y, w: 1, h: side.h }, color::hairline(), 0.13);
+
+    // 右侧是 macOS 系统设置的"内容纸面"：一整块浅灰底，白色分组卡片浮在上面。
+    // 此前正文也是纯白，行与行之间只剩空白 —— 那不是留白，是"没画完"。
+    let page_bg = Rect { x: r.x + sidebar_w, y: r.y, w: r.w - sidebar_w, h: r.h };
+    fill_clipped(buf, w, h, page_bg, r, radius::LG, color::inset(), 1.0);
 
     let Some(tr) = tr else { set_clip(None); return };
     // 文字也要裁到正文视口；content.rs 会在这个窗口画完后统一 `set_clip(None)`。
     tr.set_clip(Some((r.x, r.y, r.x + r.w, r.y + r.h)));
 
+    // 侧栏搜索框：Apple 设置的第一个锚点。没有真实搜索时也只做视觉层级，
+    // 让"侧栏从窗口顶部长下来"这件事读得出来。
+    rounded_rect(buf, w, h, search, radius::SM + 2.0, color::inset(), 0.62);
+    rounded_outline(buf, w, h, search, radius::SM + 2.0, color::hairline(), 0.10);
+    let mx = search.x + theme::size::px(11);
+    let mcy = search.y + search.h / 2;
+    rounded_outline(buf, w, h, Rect { x: mx - 4, y: mcy - 4, w: 8, h: 8 }, 4.0, color::text_faint(), 0.55);
+    fill_rect(buf, w, h, Rect { x: mx + 3, y: mcy + 3, w: 5, h: 1 }, color::text_faint(), 0.55);
+    tr.draw(
+        buf, w, h,
+        (search.x + theme::size::px(24)) as f32,
+        tr.vcenter(search.y as f32, search.h as f32, font::LABEL),
+        crate::i18n::pick(crate::i18n::lang(), "搜索", "Search"),
+        font::LABEL, color::text_faint(), 0.82,
+    );
+
     // ---- 左栏：分组标题 + 页行 ----
-    let mut y = r.y + 4;
+    let mut y = r.y + sidebar_top;
     let mut group = "";
     // 语言取一次即可（绘制期不变）。
     // 注意：这里必须写全限定 `crate::i18n::tr` —— 本文件的 `tr` 是**文本渲染器**的
@@ -100,9 +139,10 @@ pub fn draw_settings_content(
         (r.w - sidebar_w - theme::size::px(theme::size::CONTENT_PAD)) as f32,
     ));
     let gap = theme::size::px(2);
-    let chrome = theme::size::px(4) + groups * theme::size::px(13) + groups.saturating_sub(1) * gap;
-    // 行高随字体一起缩放；上限 21（150% 下 31）。100% 下可用高度算出约 25，
-    // 会被上限压到 21；150% 下算出约 29，刚好让 17 页全部落在 708px 高的窗口内。
+    // 通顶侧栏吃掉了标题栏那 38px，又从顶部加了搜索框；chrome 必须把这段算进去，
+    // 否则 17 页会从"通知"开始被切掉。
+    let chrome = sidebar_top + theme::size::px(4) + groups * theme::size::px(13) + groups.saturating_sub(1) * gap;
+    // 行高随字体一起缩放；上限 21（150% 下 31）。100% 下可用高度算出约 20。
     let row_h = (((r.h - chrome).max(0)) / PAGES.len().max(1) as i32)
         .clamp(theme::size::px(17), theme::size::px(21));
     for (i, p) in PAGES.iter().enumerate() {
@@ -121,13 +161,32 @@ pub fn draw_settings_content(
             break;
         }
         let row = Rect { x: r.x + theme::size::px(theme::size::PAD_SM), y, w: sidebar_w - 16, h: row_h };
-        let st = widgets::States {
-            hover: p.enabled && row.contains(mouse.0, mouse.1),
-            selected: i == page,
-            disabled: !p.enabled,
-            ..Default::default()
-        };
-        widgets::row(buf, w, h, row, p.title_in(lang), None, st, Some(tr));
+        let hovered = p.enabled && row.contains(mouse.0, mouse.1);
+        let selected = i == page;
+        if selected {
+            // macOS 设置侧栏的选中项是整行 accent 填充 + 白字，而不是淡蓝底黑字：
+            // 后者会立刻读成 Windows 11 的列表选择。
+            rounded_rect(buf, w, h, row, radius::MD, color::accent(), 0.94);
+        } else if hovered {
+            rounded_rect(buf, w, h, row, radius::MD, color::hairline(), state::hover());
+        }
+        // 彩色页图标：macOS 设置侧栏不是一串纯文字
+        let icon_size = theme::size::px(18).min(row.h - 2);
+        draw_settings_page_icon(
+            buf, w, h,
+            row.x + theme::size::px(7),
+            row.y + (row.h - icon_size) / 2,
+            icon_size,
+            i,
+        );
+        tr.draw(
+            buf, w, h,
+            (row.x + theme::size::px(33)) as f32,
+            tr.vcenter(row.y as f32, row.h as f32, font::BODY),
+            p.title_in(lang), font::BODY,
+            if selected { color::HIGHLIGHT } else { color::text() },
+            if p.enabled { 0.94 } else { 0.48 },
+        );
         if p.enabled {
             hits.push((row, SettingsHit::Page(i)));
         } else {
@@ -175,6 +234,47 @@ pub fn draw_settings_content(
     let row_w = (content.w - 48).max(120);
     let mut ry = content.y + theme::size::px(70);
 
+    /// 系统设置里的**分组卡片行**。
+    ///
+    /// macOS 的行不是悬在纸面上的文字：它们属于一张白色圆角卡片，卡片之间用
+    /// 浅灰底隔开。没有这层卡片，设置页就会读成一长列"标签 + 开关"的网页表单。
+    fn card_row(
+        buf: &mut [u32], w: usize, h: usize, r: Rect, title: &str, subtitle: Option<&str>,
+        st: widgets::States, tr: &TextRenderer,
+    ) {
+        rounded_rect(buf, w, h, r, radius::LG, color::surface_2(), 0.99);
+        rounded_outline(buf, w, h, r, radius::LG, color::hairline(), 0.09);
+        fill_rect(buf, w, h, Rect { x: r.x + 12, y: r.y + 1, w: (r.w - 24).max(0), h: 1 }, color::HIGHLIGHT, 0.10);
+        widgets::row(buf, w, h, r, title, subtitle, st, Some(tr));
+    }
+
+    /// 一个分组只画一张白卡，行之间用发丝线分隔 —— macOS 设置的分组结构。
+    ///
+    /// 旧实现给每一行各包一张卡，视觉上变成一串独立贴纸，读不出"组"。
+    fn group_card(buf: &mut [u32], w: usize, h: usize, r: Rect) {
+        rounded_rect(buf, w, h, r, radius::LG, color::surface_2(), 0.99);
+        rounded_outline(buf, w, h, r, radius::LG, color::hairline(), 0.09);
+        fill_rect(buf, w, h, Rect { x: r.x + 12, y: r.y + 1, w: (r.w - 24).max(0), h: 1 }, color::HIGHLIGHT, 0.10);
+    }
+
+    /// 分组内的行：不重复画卡片底，只在右侧放开关。
+    fn toggle_in_group(
+        buf: &mut [u32], w: usize, h: usize, mouse: (f32, f32), tr: &TextRenderer,
+        row: Rect, label: &str, sub: Option<&str>, on: bool,
+        id: SettingsHit, hits: &mut Vec<(Rect, SettingsHit)>,
+    ) {
+        // 行悬停不铺第二层圆角底：卡片的圆角与分隔线已经定义了组，
+        // 再叠一层 hover 会像"卡片里又浮起一张小卡片"。
+        widgets::row(
+            buf, w, h, row, label, sub,
+            widgets::States { hover: false, ..Default::default() },
+            Some(tr),
+        );
+        let sw = Rect { x: row.x + row.w - 52, y: row.y + theme::size::px(theme::size::TIGHT) + 1, w: 40, h: 22 };
+        widgets::switch(buf, w, h, sw, on, widgets::States::at(sw, mouse));
+        hits.push((sw, id));
+    }
+
     /// 一行「标题 + 副标题 + 右侧开关」。**只登记开关本身**：
     /// 整行与开关都登记会让一次点击命中两个目标（判定打架）。
     fn toggle_row(
@@ -183,8 +283,8 @@ pub fn draw_settings_content(
         id: SettingsHit, hits: &mut Vec<(Rect, SettingsHit)>,
     ) {
         let st = widgets::States { hover: row.contains(mouse.0, mouse.1), ..Default::default() };
-        widgets::row(buf, w, h, row, label, sub, st, Some(tr));
-        let sw = Rect { x: row.x + row.w - 58, y: row.y + theme::size::px(theme::size::TIGHT), w: 46, h: 20 };
+        card_row(buf, w, h, row, label, sub, st, tr);
+        let sw = Rect { x: row.x + row.w - 52, y: row.y + theme::size::px(theme::size::TIGHT) + 1, w: 40, h: 22 };
         widgets::switch(buf, w, h, sw, on, widgets::States::at(sw, mouse));
         hits.push((sw, id));
     }
@@ -1237,113 +1337,135 @@ pub fn draw_settings_content(
             // §3.5：本页文案双语（页面 chrome）。注意"界面语言"那条提示里
             // 写着"正文尚未翻译"——等 §3.5 做完要一起改掉（别留一句过期的自述）。
             let lang = crate::i18n::lang();
+            // 四个偏好项属于同一张分组卡：行与行之间只隔一条发丝线。
+            // 每一行各包一张白卡会读成一列独立贴纸，而不是 macOS 的设置分组。
+            let row_h = theme::size::px(theme::size::CTRL_H + 4);
+            let r1 = Rect { x: content.x + theme::size::px(theme::size::CONTROL_INSET), y: ry, w: row_w + 12, h: row_h };
+            let r_hc = Rect { x: r1.x, y: r1.y + row_h, w: r1.w, h: row_h };
+            let r_lang = Rect { x: r1.x, y: r_hc.y + row_h, w: r1.w, h: row_h };
+            let r_scale = Rect { x: r1.x, y: r_lang.y + row_h, w: r1.w, h: row_h };
+            let group = Rect {
+                x: r1.x,
+                y: r1.y - theme::size::px(2),
+                w: r1.w,
+                h: row_h * 4 + theme::size::px(4),
+            };
+            group_card(buf, w, h, group);
+            for sy in [r_hc.y, r_lang.y, r_scale.y] {
+                widgets::divider(
+                    buf, w, h,
+                    Rect {
+                        x: group.x + theme::size::px(14),
+                        y: sy,
+                        w: group.w - theme::size::px(28),
+                        h: 1,
+                    },
+                );
+            }
+
             // 主题开关：**默认明亮（纯白）**，切换立即生效 —— 改全局 MODE 并重建背景缓存，
             // 由事件循环执行（绘制期不改状态）。
-            let r1 = Rect { x: content.x + theme::size::px(theme::size::CONTROL_INSET), y: ry, w: row_w + 12, h: theme::size::px(theme::size::CTRL_H) };
-            toggle_row(buf, w, h, mouse, tr, r1, crate::i18n::pick(lang, "深色模式", "Dark mode"), Some(crate::i18n::pick(lang, "默认关闭（明亮/纯白）", "Off by default (bright / pure white)")), s.dark_mode, SettingsHit::ToggleDark, hits);
+            toggle_in_group(buf, w, h, mouse, tr, r1, crate::i18n::pick(lang, "深色模式", "Dark mode"), Some(crate::i18n::pick(lang, "默认关闭（明亮/纯白）", "Off by default (bright / pure white)")), s.dark_mode, SettingsHit::ToggleDark, hits);
             // §3.4 无障碍：高对比度。紧跟主题开关 —— 它是"看得清"这条线上的第二项。
             // 说明文字直接给出**可验证的依据**（WCAG AA），而不是"更清楚"这种主观话。
-            let r_hc = Rect { x: r1.x, y: r1.y + theme::size::px(56), w: r1.w, h: r1.h };
+            toggle_in_group(buf, w, h, mouse, tr, r_hc, crate::i18n::pick(lang, "高对比度", "High contrast"),
+                       Some(crate::i18n::pick(lang, "WCAG AA 4.5:1", "WCAG AA 4.5:1")),
+                       s.high_contrast, SettingsHit::ToggleContrast, hits);
             // §3.5 语言：**用该语言自己写语言名**（英文界面里出现"英语"两个字是半成品的样子）。
             // 开关语义 = "是否英文"，`Locale` 的值由当前状态算出。
+            let lang_title = crate::i18n::tr("界面语言", "Language");
+            let next_locale = if s.locale == 1 { 0 } else { 1 };
+            toggle_in_group(buf, w, h, mouse, tr, r_lang, lang_title, Some(lang.label()),
+                       s.locale == 1, SettingsHit::Locale(next_locale), hits);
             // §3.4 字号：界面里"存了不用"的又一个 —— 本批接上（缩放做在文本渲染器里）
-            let r_scale = Rect { x: r1.x, y: r1.y + theme::size::px(154), w: r1.w, h: r1.h };
             let scale_hint = crate::i18n::tr(
                 "只缩放文字；行高与边距仍是固定值",
                 "Scales text only; row heights stay fixed (150% is tight)",
             );
             widgets::row(
                 buf, w, h, r_scale,
-                &format!(
-                    "{}：{}%",
-                    crate::i18n::tr("界面字号", "Text size"),
-                    s.ui_scale_pct
-                ),
-                Some(scale_hint),
-                widgets::States::at(r_scale, mouse), Some(tr),
+                crate::i18n::tr("界面字号", "Text size"), Some(scale_hint),
+                widgets::States { hover: false, ..Default::default() }, Some(tr),
+            );
+            // 右侧值胶囊：让"可点击"有形状，而不是整行暗藏一个命中区。
+            let value = format!("{}%", s.ui_scale_pct);
+            let vw = (tr.measure(&value, font::BODY) + 20.0) as i32;
+            let vb = Rect {
+                x: r_scale.x + r_scale.w - vw - theme::size::px(14),
+                y: r_scale.y + theme::size::px(11),
+                w: vw,
+                h: 22,
+            };
+            rounded_rect(buf, w, h, vb, radius::SM, color::hairline(), 0.10);
+            rounded_outline(buf, w, h, vb, radius::SM, color::hairline(), 0.16);
+            tr.draw(
+                buf, w, h,
+                (vb.x + theme::size::px(10)) as f32,
+                tr.vcenter(vb.y as f32, vb.h as f32, font::BODY),
+                &value, font::BODY, color::text(), 0.86,
             );
             hits.push((r_scale, SettingsHit::CycleUiScale));
-            let r_lang = Rect { x: r1.x, y: r1.y + theme::size::px(112), w: r1.w, h: r1.h };
-            let lang = crate::i18n::lang();
-            let lang_title = crate::i18n::tr("界面语言", "Language");
-            // 提示里带上**当前语言名**（用该语言自身拼写）——
-            // 这比只给一个开关更能让人确认"我现在看的是哪种语言"。
-            let lang_hint = format!(
-                "{} · {}",
-                lang.label(),
-                crate::i18n::tr(
-                    "切换后左栏与页标题立即生效",
-                    "Sidebar and titles switch immediately",
-                )
-            );
-            let next_locale = if s.locale == 1 { 0 } else { 1 };
-            toggle_row(buf, w, h, mouse, tr, r_lang, lang_title, Some(lang.label()),
-                       s.locale == 1, SettingsHit::Locale(next_locale), hits);
-            let _ = lang;
-
-            let hc_hint = crate::i18n::pick(lang, "对比度提到 WCAG AA 以上", "Raises contrast to WCAG AA");
-            toggle_row(buf, w, h, mouse, tr, r_hc, crate::i18n::pick(lang, "高对比度", "High contrast"),
-                       Some(crate::i18n::pick(lang, "WCAG AA 4.5:1", "WCAG AA 4.5:1")),
-                       s.high_contrast, SettingsHit::ToggleContrast, hits);
-            // 第一组四行是用 `r1.y + 偏移` 定位的 —— `ry` 必须**手动推到它们下面**，
-            // 否则后面的「当前配色 / 壁纸 / 语言 / 息屏」几节会画在这四行身上。
-            // （由 `scripts/layout-check.py` 的几何断言发现：两个不同控件重叠 26 像素。）
-            ry = r1.y + theme::size::px(154) + r1.h;
-            // 长说明改用**下面单独一行**（行内放不下；改行高会动到那四行的固定偏移布局 ——
-            // 附录 DT 试过三次都改坏，所以这里不动布局，改用页面已有的 ry 流水）。
-            ry += theme::size::px(theme::size::GAP_TIGHT);
-            draw_wrapped(
-                tr, buf, w, h,
-                (content.x + theme::size::px(theme::size::CONTENT_PAD)) as f32,
-                &mut ry,
-                &lang_hint,
-                font::CAPTION, color::text_dim(), 0.85,
-                (content.w - theme::size::px(theme::size::CONTENT_PAD) * 2) as f32,
-            );
-            draw_wrapped(
-                tr, buf, w, h,
-                (content.x + theme::size::px(theme::size::CONTENT_PAD)) as f32,
-                &mut ry,
-                hc_hint,
-                font::CAPTION, color::text_dim(), 0.85,
-                (content.w - theme::size::px(theme::size::CONTENT_PAD) * 2) as f32,
-            );
-            ry += theme::size::px(theme::size::GAP_HUGE);
-            widgets::group_header(buf, w, h, content.x + theme::size::px(theme::size::CONTENT_PAD), ry, crate::i18n::pick(lang, "当前配色", "Current colors"), Some(tr));
-            ry += theme::size::px(theme::size::GROUP_GAP);
+            // 第一组四行现在连续排布 —— `ry` 仍然必须**手动推到它们下面**，
+            // 否则后面的壁纸/息屏会画在这四行身上（layout-check 曾抓到重叠 26px）。
+            ry = r1.y + row_h * 4;
+            ry += theme::size::px(30);
             // 壁纸色板（批次 L-1）：**真的能换** —— 点一下立即生效并落盘。
             // 色板用壁纸自身的配色画，所见即所得（不做"点了才知道什么颜色"的控件）。
             widgets::group_header(buf, w, h, content.x + theme::size::px(theme::size::CONTENT_PAD), ry, crate::i18n::pick(lang, "壁纸", "Wallpaper"), Some(tr));
-            ry += theme::size::px(theme::size::LINE_GAP);
+            ry += theme::size::px(24);
+            // 色板放在一张白色卡片里，而不是六块颜色悬在灰底上。
+            let wp_card = Rect {
+                x: content.x + theme::size::px(theme::size::CONTROL_INSET),
+                y: ry - theme::size::px(8),
+                w: row_w + 12,
+                h: theme::size::px(34) + theme::size::px(16),
+            };
+            rounded_rect(buf, w, h, wp_card, radius::LG, color::surface_2(), 0.99);
+            rounded_outline(buf, w, h, wp_card, radius::LG, color::hairline(), 0.09);
+            // 六张 64×34 的缩略在卡片里居中，而不是缩在左边留一大片空白。
+            let sw_w = 64;
+            let sw_gap = 10;
+            let sw_total = crate::settings::WALLPAPER_COUNT as i32 * sw_w
+                + (crate::settings::WALLPAPER_COUNT as i32 - 1) * sw_gap;
+            let sw_x = wp_card.x + (wp_card.w - sw_total) / 2;
             for i in 0..crate::settings::WALLPAPER_COUNT {
-                let sw = Rect { x: content.x + theme::size::px(theme::size::CONTENT_PAD) + (i as i32) * 46, y: ry, w: 38, h: theme::size::px(theme::size::CTRL_H_SM) };
+                let sw = Rect {
+                    x: sw_x + (i as i32) * (sw_w + sw_gap),
+                    y: ry,
+                    w: sw_w,
+                    h: theme::size::px(34),
+                };
                 let (top, bottom) = wallpaper_colors(i, s.dark_mode);
-                // 竖直两段近似渐变：色板只是"这个壁纸长什么样"的缩略，不必逐像素
-                let half = sw.h / 2;
-                rounded_rect(buf, w, h, Rect { x: sw.x, y: sw.y, w: sw.w, h: half }, 3.0,
-                             top, 1.0);
-                rounded_rect(buf, w, h, Rect { x: sw.x, y: sw.y + half, w: sw.w, h: sw.h - half }, 3.0,
-                             bottom, 1.0);
+                // 色板是壁纸的缩略：用真正的纵向渐变，而不是上下两块纯色拼贴。
+                gradient_tile(buf, w, sw, 4.0, top, bottom, 1.0);
                 // 当前选中：外框高亮（不是"更亮一点"这种看不清的差别）
                 if i == s.wallpaper {
-                    rounded_outline(buf, w, h, sw, 3.0, color::accent(), 0.95);
+                    rounded_outline(buf, w, h, sw, 4.0, color::accent(), 0.95);
                 } else {
-                    rounded_outline(buf, w, h, sw, 3.0, color::hairline(), 0.35);
+                    rounded_outline(buf, w, h, sw, 4.0, color::hairline(), 0.35);
                 }
                 hits.push((sw, SettingsHit::Wallpaper(i)));
             }
-            ry += theme::size::px(theme::size::GAP_WIDE);
+            ry = wp_card.y + wp_card.h + theme::size::px(28);
             // 息屏档位（§3.6）：固定档位按钮，当前档高亮。
             // 0 = 永不 —— 演示与排障时需要它，所以它必须是一个**能选中的档**，
             // 而不是"设了 0 却显示成 5 分钟"这种含糊状态。
             widgets::group_header(buf, w, h, content.x + theme::size::px(theme::size::CONTENT_PAD), ry, crate::i18n::pick(lang, "空闲息屏", "Idle blanking"), Some(tr));
-            ry += theme::size::px(theme::size::LINE_GAP);
+            ry += theme::size::px(24);
+            let idle_card = Rect {
+                x: content.x + theme::size::px(theme::size::CONTROL_INSET),
+                y: ry - theme::size::px(6),
+                w: row_w + 12,
+                h: theme::size::px(theme::size::CTRL_H_SM) + theme::size::px(12),
+            };
+            rounded_rect(buf, w, h, idle_card, radius::LG, color::surface_2(), 0.99);
+            rounded_outline(buf, w, h, idle_card, radius::LG, color::hairline(), 0.09);
             // 档位按钮**按可用宽度**排 —— 不写死 84 像素步长。
             // 写死的话 4 档 × 84 = 336 会超出内容宽度（约 310），右边那档直接压出窗口
             // （由 `scripts/layout-check.py` 的几何断言发现，见审计附录 CL）。
             let n_opts = crate::settings::IDLE_BLANK_OPTIONS.len() as i32;
             let opt_gap = theme::size::px(theme::size::GAP_TIGHT);
-            let opt_avail = row_w + 12; // 与同页其它行一致的内容宽度
+            let opt_avail = row_w; // 卡片内左右各留 12px
             let opt_w = (opt_avail - opt_gap * (n_opts - 1)) / n_opts;
             for (i, min) in crate::settings::IDLE_BLANK_OPTIONS.iter().enumerate() {
                 // 带参数 → 按语言分支（`format!` 的模板必须是字面量）
@@ -1355,7 +1477,7 @@ pub fn draw_settings_content(
                     format!("{min} 分钟")
                 };
                 let b = Rect {
-                    x: content.x + theme::size::px(theme::size::CONTROL_INSET)
+                    x: idle_card.x + theme::size::px(6)
                         + (i as i32) * (opt_w + opt_gap),
                     y: ry,
                     w: opt_w,
@@ -1368,7 +1490,7 @@ pub fn draw_settings_content(
                 }
                 hits.push((b, SettingsHit::IdleBlank(*min)));
             }
-            ry += theme::size::px(theme::size::ROW_TALL);
+            ry = idle_card.y + idle_card.h + theme::size::px(28);
             // 性能 HUD（§5.10）：**默认关**。说明里写清"显示的是真实数字"，
             // 因为本项目对假数据零容忍 —— 用户有权知道这块面板值不值得信。
             let hud = Rect { x: content.x + theme::size::px(theme::size::CONTROL_INSET), y: ry, w: row_w + 12, h: theme::size::px(theme::size::CTRL_H) };
@@ -1844,9 +1966,13 @@ pub fn draw_settings_content(
     // 固定页眉：正文可滚，但大标题与分隔线不跟着滚（Apple 设置的标题是常驻的）。
     // 先在滚动内容之后铺一层与窗口同色的页眉带，盖住滚上来的行，再重画标题。
     let head = Rect { x: viewport.x + sidebar_w, y: viewport.y, w: viewport.w - sidebar_w, h: theme::size::px(56) };
-    fill_rect(buf, w, h, head, color::surface_1(), 1.0);
-    tr.draw_bold(buf, w, h, (content.x + theme::size::px(theme::size::CONTENT_PAD)) as f32, (viewport.y + theme::size::px(18)) as f32, title, font::PAGE_TITLE, color::text(), 0.98);
-    widgets::divider(buf, w, h, Rect { x: content.x + theme::size::px(theme::size::CONTENT_PAD), y: viewport.y + theme::size::px(54), w: (content.w - 48).max(0), h: 1 });
+    // 右侧页眉是独立纸面，左上角要服从窗口圆角；侧栏保持透壁纸的玻璃。
+    fill_clipped(buf, w, h, head, viewport, radius::LG, color::inset(), 1.0);
+    // 标题用正文字体而不是伪粗体：Noto/微软雅黑的 bold 在 22px 下会糊成一团黑，
+    // Apple 的大标题是"字形本身够重"，不是加粗一档。
+    tr.draw_bold(buf, w, h, (content.x + theme::size::px(theme::size::CONTENT_PAD)) as f32, (viewport.y + theme::size::px(15)) as f32, title, font::PAGE_TITLE - 2.0, color::text(), 0.97);
+    // Apple 的设置页没有标题下横线：标题和卡片之间靠留白分层。旧的分隔线
+    // 会把页眉读成 Windows 的"对话框标题栏"，已移除。
     // 右侧滚动指示（仅当正文比视口高）：macOS 的 overlay scrollbar，3px 半透明。
     let content_bottom = hits
         .iter()

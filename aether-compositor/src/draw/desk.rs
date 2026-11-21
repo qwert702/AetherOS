@@ -301,6 +301,9 @@ pub enum ControlHit {
 #[derive(Clone, Copy)]
 pub struct PageCtx<'a> {
     pub mouse: (f32, f32),
+    /// 壁纸层（含窗口投影、不含桌面图标/窗口内容）。侧栏玻璃只采样它：
+    /// 采样整屏 `buf` 会把下层窗口的标题透出来，像贴纸而不是材料。
+    pub backdrop: Option<&'a [u32]>,
     /// 设置页纵向滚动偏移（Apple 设置正文可滚动；左栏固定）
     pub settings_scroll: i32,
     pub tr: Option<&'a TextRenderer>,
@@ -359,6 +362,7 @@ pub fn test_ctx(tr: Option<&TextRenderer>) -> PageCtx<'_> {
     static UPD: OnceLock<crate::updateview::UpdateView> = OnceLock::new();
     PageCtx {
         mouse: (0.0, 0.0),
+        backdrop: None,
         settings_scroll: 0,
         tr,
         settings: crate::settings::Settings::default(),

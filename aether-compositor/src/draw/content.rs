@@ -42,60 +42,93 @@ pub fn draw_window(
 ) {
     // 这里只解构窗口自身要用的两个：其余字段（设置/四个视图）是**原样转发**给
     // `draw_settings_content` 的，解出来只会得到五个"未使用变量"警告。
-    let PageCtx { mouse, tr, .. } = ctx;
+    let PageCtx { mouse, tr, backdrop, .. } = ctx;
     let r = win.rect;
     let title = win.title.as_str();
     let kind = win.kind;
     let body = color::surface_1();
+    let terminal = matches!(kind, WinKind::Terminal);
     // Apple 的窗口不靠"黑渐变"做层次：主体近不透明，标题栏换一档材质，
     // 再靠 1px 描边 + 三层柔影浮起来。半透明只留给菜单栏/Dock/浮层。
     let body_alpha = theme::material::window(active);
-    let title_rgb = color::titlebar();
+    let title_rgb = if terminal { [30, 32, 39] } else { color::titlebar() };
     let t_stop = metric::TITLE_H as f32 / r.h.max(1) as f32;
     let stops = [
-        (0.0, mix(title_rgb, color::HIGHLIGHT, 0.035)),
+        (0.0, mix(title_rgb, color::HIGHLIGHT, if terminal { 0.05 } else { 0.035 })),
         ((t_stop - 0.002).max(0.0), title_rgb),
-        (t_stop, body),
-        (1.0, body),
+        (t_stop, if terminal { TERM_BG } else { body }),
+        (1.0, if terminal { TERM_BG } else { body }),
     ];
 
     // 投影不在这里画：render_frame 已把它烘焙进背景层（窗口几何不变时复用），
-    // 这里只负责窗口主体本身
-    gradient_stops(buf, w, r, radius::LG, &stops, body_alpha);
-
-    // 顶部内高光（玻璃厚度）
-    fill_rect(buf, w, h, Rect { x: r.x + 12, y: r.y + 1, w: r.w - 24, h: 1 }, color::HIGHLIGHT, 0.16);
-    // 标题栏底部发丝线
-    fill_rect(buf, w, h, Rect { x: r.x + 1, y: r.y + metric::TITLE_H, w: r.w - 2, h: 1 }, color::hairline(), 0.07);
-    // 描边：0.5px 的观感用 1px 低 alpha 近似；非活动窗口明显退后
-    rounded_outline(buf, w, h, r, radius::LG, color::hairline(), if active { 0.24 } else { 0.10 });
-
-    // 2026-09-29 P2：**边缘缩放提示**。缩放逻辑一直有（main.rs::topmost_edge 的 6px 抓取带），
-    // 但屏幕上没有任何反馈、光标也不变 —— 用户根本不知道窗口边缘能拖。
-    // 判定带与命中逻辑同宽（6px），刻意不门控 `active`：非活动窗口边缘同样可拖（命中逻辑如此），
-    // 提示必须与行为一致。被上层窗口盖住的部分由绘制顺序自然裁剪。
-    {
-        const GRAB: i32 = 6;
-        let (mx, my) = (mouse.0 as i32, mouse.1 as i32);
-        let (l, rr) = (r.x, r.x + r.w);
-        let (t, b) = (r.y, r.y + r.h);
-        let in_y = my >= t && my <= b;
-        let in_x = mx >= l && mx <= rr;
-        let round = radius::LG as i32;
-        if in_y && (mx - l).abs() <= GRAB {
-            fill_rect(buf, w, h, Rect { x: l, y: t + round, w: 2, h: (r.h - 2 * round).max(0) }, color::accent(), 0.55);
-        } else if in_y && (mx - rr).abs() <= GRAB {
-            fill_rect(buf, w, h, Rect { x: rr - 2, y: t + round, w: 2, h: (r.h - 2 * round).max(0) }, color::accent(), 0.55);
-        } else if in_x && (my - t).abs() <= GRAB {
-            fill_rect(buf, w, h, Rect { x: l + round, y: t, w: (r.w - 2 * round).max(0), h: 2 }, color::accent(), 0.55);
-        } else if in_x && (my - b).abs() <= GRAB {
-            fill_rect(buf, w, h, Rect { x: l + round, y: b - 2, w: (r.w - 2 * round).max(0), h: 2 }, color::accent(), 0.55);
-        }
+    // 这里只负责窗口主体本身。
+    //
+    // Finder / 系统设置是"侧栏通顶"结构：左半是透出壁纸的材质，右半是独立纸面。
+    // 整窗渐变会把这层结构抹平，所以这两种窗口只铺右半边，侧栏交给内容函数做
+    // 半透明材质；红绿灯和边框最后再压在侧栏上。
+    let sidebar_w = match kind {
+        WinKind::Files => files_sidebar_w(r),
+        WinKind::Settings => theme::size::px(metric::SETTINGS_SIDEBAR_W).min(r.w / 2),
+        _ => 0,
+    };
+    if sidebar_w > 0 {
+        let pane = Rect {
+            x: r.x + sidebar_w,
+            y: r.y + 1,
+            w: r.w - sidebar_w - 1,
+            h: r.h - 2,
+        };
+        fill_clipped(buf, w, h, pane, r, radius::LG, body, body_alpha);
+        // 纸面上端一道极轻的冷白：只在右半边，侧栏仍保留玻璃的透光
+        fill_clipped(
+            buf,
+            w,
+            h,
+            Rect { x: pane.x, y: r.y + 1, w: pane.w, h: 42 },
+            r,
+            radius::LG,
+            color::HIGHLIGHT,
+            0.035,
+        );
+    } else {
+        gradient_stops(buf, w, r, radius::LG, &stops, body_alpha);
     }
 
-    // macOS 红绿灯（左上，关 / 最小化 / 最大化）。
-    // 旧版为了命中面积换成了 Windows 三键；现在按 Apple 的观感画圆点，
-    // 但命中区仍是 22×22（圆点 12px 只是视觉尺寸，不是点击尺寸）。
+    let content = Rect { x: r.x + 1, y: r.y + metric::TITLE_H + 1, w: r.w - 2, h: r.h - metric::TITLE_H - 2 };
+    match kind {
+        WinKind::Terminal => draw_term_content(buf, w, h, r, win.term.as_ref(), active, t, tr),
+        WinKind::Music => draw_music_content(buf, w, h, content, r, mouse, tr, music_hits),
+        // Preview 暂时复用文件管理器的纸面底，真正的预览渲染在后续阶段接入
+        WinKind::Files => draw_files_content(
+            buf, w, h, r, r, mouse, tr, fv, cells, up, sidebar_hits, crumb_hits, backdrop,
+        ),
+        WinKind::Preview => draw_preview_content(buf, w, h, content, win.preview.as_ref(), tr),
+        WinKind::Wayland => draw_wayland_content(buf, w, h, content, win.wayland.as_ref()),
+        WinKind::Settings => {
+            // 设置正文可能比窗口高（页面有滚动）。画到整屏暂存层，再把窗口内容矩形
+            // 拷回来 —— 这样滚出窗口的图元不会画到别的窗口/Dock 上，也不需要
+            // 跨函数的全局裁剪状态（那种隐式状态在脏区路径上会漏清理）。
+            let mut scratch = buf.to_vec();
+            draw_settings_content(&mut scratch, w, h, r, ctx, settings_page, settings_hits);
+            copy_rect_rounded(buf, w, h, &scratch, r, r, radius::LG);
+        }
+    }
+    // 正文画完立刻清裁剪：否则后面画的菜单栏/AI 气泡/Dock 会被一起裁掉（附录 DI）。
+    // 外层 tr 是 Option，所以要 if let。
+    if let Some(t) = tr {
+        t.set_clip(None);
+    }
+
+    // 顶部内高光（玻璃厚度）。标准窗口在标题栏下；通顶侧栏的窗口横跨整窗，
+    // 因为侧栏的材质要到内容函数里才铺，必须最后补。
+    fill_rect(buf, w, h, Rect { x: r.x + 12, y: r.y + 1, w: r.w - 24, h: 1 }, color::HIGHLIGHT, if terminal { 0.10 } else { 0.18 });
+    // 标题栏底部发丝线：只有标准窗口有整宽标题栏。Finder 的分隔线由内容面自己画。
+    if sidebar_w == 0 && !terminal {
+        fill_rect(buf, w, h, Rect { x: r.x + 1, y: r.y + metric::TITLE_H, w: r.w - 2, h: 1 }, color::hairline(), 0.06);
+    }
+
+    // 红绿灯与标题放在内容之后：否则通顶侧栏会把它们盖住（这正是旧版最"Windows"
+    // 的地方——内容永远从标题栏下方开始）。
     let cy = r.y + metric::TITLE_H / 2;
     let d = metric::TRAFFIC_D;
     let gap = metric::TRAFFIC_GAP;
@@ -123,6 +156,17 @@ pub fn draw_window(
         let hovered = active && hit.contains(mouse.0, mouse.1);
         let rgb = if active { *col } else { color::traffic_off() };
         rounded_rect(buf, w, h, Rect { x: *cx - d / 2, y: cy - d / 2, w: d, h: d }, d as f32 / 2.0, rgb, if active { 1.0 } else { 0.85 });
+        // 顶部的 1px 反光：纯色圆片在深色标题栏上会像贴纸，Apple 的红绿灯是玻璃珠。
+        if active {
+            fill_rect(
+                buf,
+                w,
+                h,
+                Rect { x: *cx - d / 2 + 3, y: cy - d / 2 + 2, w: (d - 6).max(1), h: 1 },
+                color::HIGHLIGHT,
+                0.32,
+            );
+        }
         rounded_outline(buf, w, h, Rect { x: *cx - d / 2, y: cy - d / 2, w: d, h: d }, d as f32 / 2.0, color::hairline(), 0.22);
         if hovered {
             light_symbol(buf, w, h, *cx, cy, i);
@@ -130,43 +174,58 @@ pub fn draw_window(
     }
     lights_out.push((win_idx, min_rect, zoom_rect, close_rect));
 
-    // 居中标题：macOS 标题是 13px Medium，不是大号粗体
+    // 标题：macOS 标题是 13px Medium，不是大号粗体。
+    // Settings 没有整窗标题；Files 的标题在右侧工具栏（由 draw_files_content 负责）。
     if let Some(tr) = tr {
-        let tw = tr.measure_bold(title, font::BODY);
-        let tx = r.x as f32 + r.w as f32 / 2.0 - tw / 2.0;
-        let ty = tr.vcenter(r.y as f32, metric::TITLE_H as f32, font::BODY);
-        if active {
-            tr.draw_bold(buf, w, h, tx, ty, title, font::BODY, color::text(), 0.96);
-        } else {
-            tr.draw_bold(buf, w, h, tx, ty, title, font::BODY, color::text_dim(), 0.72);
+        if kind != WinKind::Settings && kind != WinKind::Files {
+            let tw = tr.measure_bold(title, font::BODY);
+            let tx = r.x as f32 + r.w as f32 / 2.0 - tw / 2.0;
+            let ty = tr.vcenter(r.y as f32, metric::TITLE_H as f32, font::BODY);
+            if terminal {
+                tr.draw_bold(buf, w, h, tx, ty, title, font::BODY, [240, 242, 246], if active { 0.96 } else { 0.68 });
+            } else if active {
+                tr.draw_bold(buf, w, h, tx, ty, title, font::BODY, color::text(), 0.96);
+            } else {
+                tr.draw_bold(buf, w, h, tx, ty, title, font::BODY, color::text_dim(), 0.72);
+            }
         }
     }
 
-    let content = Rect { x: r.x + 1, y: r.y + metric::TITLE_H + 1, w: r.w - 2, h: r.h - metric::TITLE_H - 2 };
-    match kind {
-        WinKind::Terminal => draw_term_content(buf, w, h, r, win.term.as_ref(), active, t, tr),
-        WinKind::Music => draw_music_content(buf, w, h, content, r, mouse, tr, music_hits),
-        // Preview 暂时复用文件管理器的纸面底，真正的预览渲染在后续阶段接入
-        WinKind::Files => draw_files_content(
-            buf, w, h, content, r, mouse, tr, fv, cells, up, sidebar_hits, crumb_hits,
-        ),
-        WinKind::Preview => draw_preview_content(buf, w, h, content, win.preview.as_ref(), tr),
-        WinKind::Wayland => draw_wayland_content(buf, w, h, content, win.wayland.as_ref()),
-        WinKind::Settings => {
-            // 设置正文可能比窗口高（页面有滚动）。画到整屏暂存层，再把窗口内容矩形
-            // 拷回来 —— 这样滚出窗口的图元不会画到别的窗口/Dock 上，也不需要
-            // 跨函数的全局裁剪状态（那种隐式状态在脏区路径上会漏清理）。
-            let mut scratch = buf.to_vec();
-            draw_settings_content(
-                &mut scratch, w, h, content, ctx, settings_page, settings_hits,
-            );
-            copy_rect_rounded(buf, w, h, &scratch, content, r, radius::LG);
+    // 描边：0.5px 的观感用 1px 低 alpha 近似；非活动窗口明显退后。
+    // 深色下黑色描边等于没画 —— 窗口会直接溶进壁纸；改用一层 0.1 的白边，
+    // 这是 macOS 深色窗口"浮在黑夜上"的那条细线。
+    let dark_edge = !color::is_light() || terminal;
+    let edge_rgb = if dark_edge { color::HIGHLIGHT } else { color::hairline() };
+    let edge_a = if active {
+        if dark_edge { 0.14 } else { 0.24 }
+    } else if dark_edge {
+        0.07
+    } else {
+        0.10
+    };
+    rounded_outline(buf, w, h, r, radius::LG, edge_rgb, edge_a);
+
+    // 2026-09-29 P2：**边缘缩放提示**。缩放逻辑一直有（main.rs::topmost_edge 的 6px 抓取带），
+    // 但屏幕上没有任何反馈、光标也不变 —— 用户根本不知道窗口边缘能拖。
+    // 判定带与命中逻辑同宽（6px），刻意不门控 `active`：非活动窗口边缘同样可拖（命中逻辑如此），
+    // 提示必须与行为一致。被上层窗口盖住的部分由绘制顺序自然裁剪。
+    {
+        const GRAB: i32 = 6;
+        let (mx, my) = (mouse.0 as i32, mouse.1 as i32);
+        let (l, rr) = (r.x, r.x + r.w);
+        let (t, b) = (r.y, r.y + r.h);
+        let in_y = my >= t && my <= b;
+        let in_x = mx >= l && mx <= rr;
+        let round = radius::LG as i32;
+        if in_y && (mx - l).abs() <= GRAB {
+            fill_rect(buf, w, h, Rect { x: l, y: t + round, w: 2, h: (r.h - 2 * round).max(0) }, color::accent(), 0.55);
+        } else if in_y && (mx - rr).abs() <= GRAB {
+            fill_rect(buf, w, h, Rect { x: rr - 2, y: t + round, w: 2, h: (r.h - 2 * round).max(0) }, color::accent(), 0.55);
+        } else if in_x && (my - t).abs() <= GRAB {
+            fill_rect(buf, w, h, Rect { x: l + round, y: t, w: (r.w - 2 * round).max(0), h: 2 }, color::accent(), 0.55);
+        } else if in_x && (my - b).abs() <= GRAB {
+            fill_rect(buf, w, h, Rect { x: l + round, y: b - 2, w: (r.w - 2 * round).max(0), h: 2 }, color::accent(), 0.55);
         }
-    }
-    // 正文画完立刻清裁剪：否则后面画的菜单栏/AI 气泡/Dock 会被一起裁掉（附录 DI）。
-    // 外层 tr 是 Option，所以要 if let。
-    if let Some(t) = tr {
-        t.set_clip(None);
     }
 }
 
@@ -215,7 +274,10 @@ pub fn draw_music_content(buf: &mut [u32], w: usize, h: usize, r: Rect, win: Rec
             rounded_rect(buf, w, h, row, radius::MD, color::hairline(), state::hover());
         }
         let (at, ab) = arts[i % arts.len()];
-        gradient_tile(buf, w, Rect { x: row.x + theme::size::px(theme::size::TIGHT), y: row.y + theme::size::px(5), w: theme::size::px(ART), h: ART }, 7.0, at, ab, 0.95);
+        let art = Rect { x: row.x + theme::size::px(theme::size::TIGHT), y: row.y + theme::size::px(5), w: theme::size::px(ART), h: ART };
+        gradient_tile(buf, w, art, 7.0, at, ab, 0.95);
+        rounded_outline(buf, w, h, art, 7.0, color::HIGHLIGHT, 0.12);
+        fill_rect(buf, w, h, Rect { x: art.x + 3, y: art.y + 1, w: art.w - 6, h: 1 }, color::HIGHLIGHT, 0.20);
 
         let tx = (row.x + theme::size::px(theme::size::TIGHT) + theme::size::px(ART) + theme::size::px(12)) as f32;
         // 给时长让出位置，标题/艺人按剩余宽度截断（窄窗口下不会压到时长上）
@@ -268,17 +330,32 @@ pub fn draw_music_content(buf: &mut [u32], w: usize, h: usize, r: Rect, win: Rec
         h: cover_s,
     };
     shadow(buf, w, h, cover, radius::MD, elevation::elev_1());
-    gradient_tile(buf, w, cover, radius::MD, [104, 178, 226], [56, 104, 176], 0.98);
-    // 封面上的装饰：两道弧形光带（纯几何，呼应品牌极光）
-    for k in 0..2 {
-        let off = k as i32 * 18;
-        for row in 0..cover_s {
-            let t = row as f32 / cover_s as f32;
-            let bend = ((t * 3.0 + k as f32 * 0.7).sin() * 0.5 + 0.5) * (cover_s as f32 * 0.22);
-            let x = cover.x + (cover_s / 6) + bend as i32 + off;
-            fill_rect(buf, w, h, Rect { x, y: cover.y + row, w: cover_s / 3, h: 1 }, color::HIGHLIGHT, 0.10);
+    gradient_tile(buf, w, cover, radius::MD, [46, 118, 202], [8, 22, 60], 0.98);
+    // 封面不是一块蓝渐变。斜向极光带 + 左上冷光 + 暗角 + 颗粒：
+    // 远看是一张有方向的抽象封面，近看有胶片噪点，而不是"未加载"的色块。
+    for yy in 0..cover_s {
+        let t = (yy as f32 + 0.5) / cover_s.max(1) as f32;
+        for xx in 0..cover_s {
+            let nx = (xx as f32 + 0.5) / cover_s.max(1) as f32;
+            let idx = (cover.y + yy) as usize * w + (cover.x + xx) as usize;
+            // 主极光带：从左下扫到右上，宽度 0.14，边缘是高斯不是硬线
+            let band1 = (-((t - (0.92 - 0.58 * nx)) / 0.15).powi(2)).exp();
+            // 副带：更窄、更紫，在中部交叉
+            let band2 = (-((t - (0.18 + 0.55 * nx)) / 0.11).powi(2)).exp();
+            let bloom = (-(((nx - 0.22) / 0.30).powi(2) + ((t - 0.16) / 0.28).powi(2))).exp();
+            blend_pixel(buf, idx, [78, 224, 246], band1 * 0.26);
+            blend_pixel(buf, idx, [138, 104, 244], band2 * 0.20);
+            blend_pixel(buf, idx, [255, 255, 255], bloom * 0.12);
+            let vig = (((nx - 0.5) * 1.25).powi(2) + ((t - 0.5) * 1.15).powi(2)).clamp(0.0, 1.2) * 0.28;
+            blend_pixel(buf, idx, [0, 0, 0], vig);
+            let hash = (xx as u32)
+                .wrapping_mul(0x9E37_79B1)
+                .wrapping_add((yy as u32).wrapping_mul(0x85EB_CA77));
+            let n = (((hash >> 9) & 0xff) as f32 / 255.0 - 0.5) * 6.0;
+            blend_pixel(buf, idx, if n >= 0.0 { [255, 255, 255] } else { [0, 0, 0] }, n.abs() / 255.0);
         }
     }
+    rounded_outline(buf, w, h, cover, radius::MD, color::HIGHLIGHT, 0.16);
     fill_rect(buf, w, h, Rect { x: cover.x + 6, y: cover.y + 1, w: cover_s - 12, h: 1 }, color::HIGHLIGHT, 0.22);
 
     let cx = panel.x as f32 + panel.w as f32 / 2.0;
@@ -431,7 +508,7 @@ pub fn draw_term_content(
     }
 }
 
-/// 文件窗口内容：侧栏（深底座）→ 内容面（纸面）→ 状态条（深底座）三层。
+/// 文件窗口内容：Finder 式通顶侧栏 → 右侧工具栏 → 内容纸面 → 路径条。
 #[allow(clippy::too_many_arguments)]
 pub fn draw_files_content(
     buf: &mut [u32],
@@ -446,27 +523,97 @@ pub fn draw_files_content(
     up: &mut Rect,
     sidebar_hits: &mut Vec<(Rect, usize)>,
     crumb_hits: &mut Vec<(Rect, String)>,
+    backdrop: Option<&[u32]>,
 ) {
     // §3.5：本函数的文案双语
     let lang = crate::i18n::lang();
     *up = Rect { x: 0, y: 0, w: 0, h: 0 };
-    const SIDEBAR_W: i32 = 150;
-    const STATUS_H: i32 = 26;
+    let sidebar_w = files_sidebar_w(win);
+    let sidebar = Rect { x: r.x, y: r.y, w: sidebar_w, h: r.h };
+    let pane_x = r.x + sidebar_w;
 
-    // 侧栏：比窗口体暗一档
-    let sidebar = Rect { x: r.x, y: r.y, w: SIDEBAR_W.min(r.w / 2), h: r.h };
-    fill_clipped(buf, w, h, sidebar, win, radius::LG, color::inset(), 0.66);
+    // 侧栏：真正的半透明材质，壁纸颜色从底下透出来；右侧一整条发丝线，
+    // 这是 Finder 的结构，不是"在窗口里挖一块灰区"。
+    if let Some(src) = backdrop {
+        fill_clipped_glass(
+            buf, w, h, sidebar, win, radius::LG, src,
+            theme::material::sidebar_base(), theme::material::sidebar_tint(),
+        );
+    } else {
+        fill_clipped(buf, w, h, sidebar, win, radius::LG, theme::material::sidebar_base(), theme::material::sidebar());
+    }
+    // 顶部 1px 玻璃高光：材质需要一个"上边缘"，否则侧栏和窗口底是同一种灰。
+    fill_rect(buf, w, h, Rect { x: sidebar.x + 10, y: r.y + 1, w: (sidebar.w - 20).max(0), h: 1 }, color::HIGHLIGHT, 0.14);
+    fill_clipped(
+        buf,
+        w,
+        h,
+        Rect { x: sidebar.x, y: sidebar.y + 1, w: sidebar.w, h: (sidebar.h * 2 / 3).max(0) },
+        win,
+        radius::LG,
+        color::HIGHLIGHT,
+        0.04,
+    );
+    fill_rect(buf, w, h, Rect { x: pane_x - 1, y: r.y + 1, w: 1, h: r.h - 2 }, color::hairline(), 0.13);
 
-    // 内容面：比窗口体亮半档的"纸面"——三层明度差是纵深感的全部来源。
-    // 几何走 `files_grid_rect`，与键盘导航用的是同一份计算
-    let area_x = sidebar.x + sidebar.w;
-    let surface = files_grid_rect(win);
-    fill_clipped(buf, w, h, surface, win, radius::LG, color::surface_2(), 0.42);
-    fill_rect(buf, w, h, Rect { x: area_x, y: r.y + 1, w: 1, h: r.h - 2 }, color::hairline(), 0.08);
+    // 右侧工具栏：Finder 的标题、返回/前进、搜索都在右半边，侧栏没有横条切断
+    let toolbar_h = theme::size::px(metric::FILE_TOOLBAR_H);
+    let status_h = theme::size::px(metric::FILE_STATUS_H);
+    let toolbar = Rect { x: pane_x, y: r.y + 1, w: r.w - sidebar_w - 1, h: toolbar_h - 1 };
+    fill_clipped(buf, w, h, toolbar, win, radius::LG, color::surface_1(), 0.10);
+    fill_rect(buf, w, h, Rect { x: pane_x, y: toolbar.y + toolbar.h - 1, w: toolbar.w, h: 1 }, color::hairline(), 0.07);
 
     if let Some(tr) = tr {
+        // 返回/前进：Finder 工具栏最左边，非当前可用状态压低透明度
+        let cy = toolbar.y + toolbar.h / 2;
+        chevron_glyph(buf, w, h, pane_x + 20, cy, 5, -1, color::text_dim(), 0.72);
+        chevron_glyph(buf, w, h, pane_x + 44, cy, 5, 1, color::text_faint(), 0.45);
+
+        // 标题居中于内容面（不是整窗），13px semibold
+        let folder = fv
+            .cwd
+            .trim_end_matches(['/', '\\'])
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(if crate::i18n::is_en() { "Files" } else { "文件" })
+            .to_string();
+        let tw = tr.measure_bold(&folder, font::BODY);
+        let title_x = (pane_x as f32 + ((r.w - sidebar_w) as f32 - tw) / 2.0).max((pane_x + 64) as f32);
+        tr.draw_bold(
+            buf, w, h, title_x,
+            tr.vcenter(toolbar.y as f32, toolbar.h as f32, font::BODY),
+            &folder, font::BODY, color::text(), 0.92,
+        );
+
+        // 搜索框：Finder 工具栏右端。没有输入逻辑时只做视觉锚点，不抢内容区。
+        let sw = 160.min((toolbar.w / 3).max(0));
+        if sw >= 80 {
+            let search = Rect { x: toolbar.x + toolbar.w - sw - 12, y: cy - 13, w: sw, h: 26 };
+            rounded_rect(buf, w, h, search, radius::SM + 2.0, color::inset(), 0.86);
+            rounded_outline(buf, w, h, search, radius::SM + 2.0, color::hairline(), 0.12);
+            let mx = search.x + 12;
+            rounded_outline(buf, w, h, Rect { x: mx - 4, y: cy - 4, w: 8, h: 8 }, 4.0, color::text_faint(), 0.55);
+            fill_rect(buf, w, h, Rect { x: mx + 3, y: cy + 3, w: 5, h: 1 }, color::text_faint(), 0.55);
+            draw_text(
+                tr, buf, w, h, (search.x + 22) as f32,
+                tr.vcenter(search.y as f32, search.h as f32, font::LABEL),
+                crate::i18n::pick(lang, "搜索", "Search"), font::LABEL, color::text_faint(), 0.8,
+            );
+        }
+
+        // 搜索框下方的个人收藏标题
+        let header_y = r.y + metric::TITLE_H + theme::size::px(8);
+        draw_text(
+            tr, buf, w, h,
+            (r.x + theme::size::px(14)) as f32,
+            header_y as f32,
+            crate::i18n::pick(lang, "个人收藏", "Favorites"), font::LABEL,
+            color::text_faint(), 0.78,
+        );
+
         // 顶部"← 上级目录"：没有它就只能进不能出，导航不成立
-        let mut base = r.y + theme::size::px(theme::size::TIGHT);
+        let mut base = header_y + theme::size::px(22);
         if !path_is_root(fv.cwd) {
             let row = Rect { x: r.x + theme::size::px(theme::size::PAD_SM), y: base, w: sidebar.w - 16, h: theme::size::px(theme::size::CTRL_H_XS) };
             let hovered = row.contains(mouse.0, mouse.1);
@@ -491,14 +638,15 @@ pub fn draw_files_content(
             let row = Rect { x: r.x + theme::size::px(theme::size::PAD_SM), y, w: sidebar.w - 16, h: theme::size::px(theme::size::CTRL_H_XS) };
             sidebar_hits.push((row, i));
             if selected {
-                rounded_rect(buf, w, h, row, radius::MD, color::accent(), 0.15);
-                rounded_outline(buf, w, h, row, radius::MD, color::accent(), 0.18);
+                rounded_rect(buf, w, h, row, radius::MD, color::accent(), 0.16);
             } else if row.contains(mouse.0, mouse.1) {
                 rounded_rect(buf, w, h, row, radius::MD, color::hairline(), state::hover());
             }
+            // Finder 侧栏不是"一串纯文字"：每行有蓝色小文件夹图标
+            draw_folder_icon(buf, w, h, row.x + 10, row.y + (row.h - 18) / 2, 18);
             draw_text(
                 tr, buf, w, h,
-                (row.x + 14) as f32,
+                (row.x + 34) as f32,
                 tr.vcenter(row.y as f32, row.h as f32, font::BODY),
                 label, font::BODY,
                 if selected { color::text() } else { color::text_dim() },
@@ -507,12 +655,25 @@ pub fn draw_files_content(
         }
     }
 
+    let surface = files_grid_rect(win);
+    // 纸面已由 draw_window 铺好；这里只加极轻的冷白，让网格区与工具栏有层次，
+    // 不再用一整块 0.42 的白把侧栏和纸面糊成同一层。
+    fill_clipped(
+        buf,
+        w,
+        h,
+        Rect { x: surface.x, y: surface.y, w: surface.w, h: surface.h },
+        win,
+        radius::LG,
+        color::HIGHLIGHT,
+        0.02,
+    );
     let shown = draw_icon_grid(buf, w, h, surface, win, mouse, tr, fv.entries, fv.selected, fv.scroll, cells);
 
-    // 状态条：贴窗口底角
-    let status = Rect { x: r.x, y: r.y + r.h - STATUS_H, w: r.w, h: STATUS_H };
-    fill_clipped(buf, w, h, status, win, radius::LG, color::inset(), 0.62);
-    fill_rect(buf, w, h, Rect { x: r.x + 1, y: status.y, w: r.w - 2, h: 1 }, color::hairline(), 0.08);
+    // 状态条 = 路径条：只属于右侧内容面，底部右圆角由窗口形状裁出
+    let status = Rect { x: pane_x, y: r.y + r.h - status_h, w: r.w - sidebar_w - 1, h: status_h };
+    fill_clipped(buf, w, h, status, win, radius::LG, color::inset(), 0.52);
+    fill_rect(buf, w, h, Rect { x: pane_x, y: status.y, w: status.w, h: 1 }, color::hairline(), 0.09);
     if let Some(tr) = tr {
         // 读目录失败时优先显示原因 —— 否则用户看到的是"空目录"，与"没权限"无法区分
         let left = match fv.error {
@@ -588,12 +749,12 @@ pub fn draw_files_content(
 
 /// 图标网格：图标 + 标签（无卡片外框——"框里再放块"是廉价感的来源之一）。
 /// 行列数按可用空间自适应，把窗口填满，不留下大片死灰。返回实际画出的项数。
-pub(crate) const GRID_ICON: i32 = 46;
-pub(crate) const GRID_CELL_W: i32 = 96;
-pub(crate) const GRID_CELL_H: i32 = 84;
-pub(crate) const GRID_GAP_X: i32 = 10;
-pub(crate) const GRID_GAP_Y: i32 = 12;
-pub(crate) const GRID_PAD: i32 = 14;
+pub(crate) const GRID_ICON: i32 = 62;
+pub(crate) const GRID_CELL_W: i32 = 108;
+pub(crate) const GRID_CELL_H: i32 = 90;
+pub(crate) const GRID_GAP_X: i32 = 2;
+pub(crate) const GRID_GAP_Y: i32 = 6;
+pub(crate) const GRID_PAD: i32 = 8;
 
 /// 图标网格的几何。渲染与键盘导航**共用同一份计算** —— 否则"方向键移动几列"
 /// 和"画出来几列"迟早会对不上（两处各写一套几何是这类 bug 的温床）。
@@ -629,17 +790,25 @@ impl GridLayout {
 
 /// 文件窗口的网格区（= 内容面，去掉侧栏与状态条）。
 /// main.rs 的键盘导航要拿它算页大小，所以必须与绘制共用。
+/// Finder 侧栏宽度。绘制、网格布局、键盘翻页必须共用这一份，
+/// 否则"看得见的区域"和"能选中的区域"会错位。
+pub fn files_sidebar_w(win: Rect) -> i32 {
+    theme::size::px(metric::FILES_SIDEBAR_W).min(win.w / 2)
+}
+
+/// 文件窗口右侧内容面的纸面区域（不含 Finder 工具栏和底部状态条）。
+///
+/// 键盘导航按这个矩形算每页可见多少项；绘制网格也用它。侧栏通顶后，
+/// 内容不再从整窗 titlebar 下方开始，而是从右侧工具栏下方开始。
 pub fn files_grid_rect(win: Rect) -> Rect {
-    const SIDEBAR_W: i32 = 150;
-    const STATUS_H: i32 = 26;
-    let content_y = win.y + metric::TITLE_H + 1;
-    let content_h = win.h - metric::TITLE_H - 2;
-    let x0 = win.x + 1 + SIDEBAR_W.min((win.w - 2) / 2);
+    let toolbar_h = theme::size::px(metric::FILE_TOOLBAR_H);
+    let status_h = theme::size::px(metric::FILE_STATUS_H);
+    let x0 = win.x + files_sidebar_w(win);
     Rect {
         x: x0,
-        y: content_y,
-        w: (win.x + win.w - 1 - x0).max(0),
-        h: (content_h - STATUS_H).max(0),
+        y: win.y + toolbar_h,
+        w: (win.x + win.w - x0).max(0),
+        h: (win.h - toolbar_h - status_h).max(0),
     }
 }
 
@@ -729,7 +898,7 @@ pub fn draw_icon_grid(buf: &mut [u32], w: usize, h: usize, area: Rect, win: Rect
             fill_clipped(buf, w, h, cell, win, radius::LG, color::hairline(), state::hover());
         }
         let icon_x = cell.x + (GRID_CELL_W - GRID_ICON) / 2;
-        let icon_y = cell.y + 8;
+        let icon_y = cell.y + 6;
         if entries[i].is_dir {
             draw_folder_icon(buf, w, h, icon_x, icon_y, GRID_ICON);
         } else {
@@ -737,13 +906,13 @@ pub fn draw_icon_grid(buf: &mut [u32], w: usize, h: usize, area: Rect, win: Rect
         }
 
         let label_y = icon_y + GRID_ICON + 4;
-        let shown = ellipsize(tr, &entries[i].name, font::LABEL, (GRID_CELL_W - 10) as f32);
-        let lw = tr.measure(&shown, font::LABEL);
+        let shown = ellipsize(tr, &entries[i].name, font::CAPTION, (GRID_CELL_W - 10) as f32);
+        let lw = tr.measure(&shown, font::CAPTION);
         draw_text(
             tr, buf, w, h,
             cell.x as f32 + (GRID_CELL_W as f32 - lw) / 2.0,
-            tr.vcenter(label_y as f32, theme::size::px(14) as f32, font::LABEL),
-            &shown, font::LABEL,
+            tr.vcenter(label_y as f32, theme::size::px(15) as f32, font::CAPTION),
+            &shown, font::CAPTION,
             if is_sel || hovered { color::text() } else { color::text_dim() },
             if is_sel { 1.0 } else if hovered { 0.98 } else { 0.94 },
         );
