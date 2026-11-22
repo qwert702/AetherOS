@@ -1738,13 +1738,21 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
             } else if let Some((_, idx)) = renderer.file_cells.iter().find(|(r, _)| r.contains(mouse.0, mouse.1)).copied() {
                 // 文件管理器图标：点一次选中，再点一次打开。
                 // 用"二次点击"而不是双击，是为了不引入双击计时器（那会让单击延迟生效）。
+                //
+                // **必须只看一次性 click_pending，不能把 mouse_down 当作点击**：
+                // mouse_down 是电平信号，按住期间每帧为真。一次普通点击按住约 100ms，
+                // 渲染循环会跑好几帧 —— 第 1 帧选中，之后每帧都 open_entry，
+                // 一次点击就会叠出一串预览窗口（用户实测截图里的 arch 多窗）。
+                // 这个分支同时负责"吃掉命中"，所以按住时仍进入，但不重复触发动作。
                 open_menu = None;
-                if desktop.selected == Some(idx) {
-                    if let Some(msg) = open_entry(&mut desktop, idx) {
-                        push_toast(&mut toast, &mut renderer.notifs, msg, notifications::Kind::Info);
+                if click_pending {
+                    if desktop.selected == Some(idx) {
+                        if let Some(msg) = open_entry(&mut desktop, idx) {
+                            push_toast(&mut toast, &mut renderer.notifs, msg, notifications::Kind::Info);
+                        }
+                    } else {
+                        desktop.selected = Some(idx);
                     }
-                } else {
-                    desktop.selected = Some(idx);
                 }
             } else {
                 open_menu = None;

@@ -187,46 +187,96 @@ pub(crate) const PREVIEW_MAX_BYTES: u64 = 64 * 1024;
 /// 预览最多渲染的行数（超出部分只显示提示）
 pub(crate) const PREVIEW_MAX_LINES: usize = 400;
 
+/// 判断读到的字节是否像二进制。
+///
+/// 不能用 `String::from_utf8` 单独下结论：文件被截断在 64KB 时，
+/// 末尾可能只是一个不完整的多字节字符，那是"截断"不是"二进制"。
+/// NUL 或控制字符占比过高才判定为二进制。
+fn looks_binary(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut control = 0usize;
+    for &b in bytes {
+        match b {
+            0 => return true,
+            b'\n' | b'\r' | b'\t' | 0x08 | 0x0b | 0x0c => {}
+            1..=7 | 14..=31 | 127 => control += 1,
+            _ => {}
+        }
+    }
+    control * 100 > bytes.len() * 5
+}
+
 /// 读取一个文件用于预览。二进制文件与超大文件都要给出明确原因，
 /// 不能静默显示空白 —— 那和"文件是空的"无法区分。
+///
+/// 大文件**只读前 64KB** 并在窗口内标"未全部载入"，而不是直接拒绝：
+/// 用户点开一个 754.6KB 的 ELF，首先要看到的是"这是二进制文件"，
+/// 不是一句误导性的"文件过大"。
 pub fn read_preview(path: &str) -> PreviewData {
+    use std::io::Read;
     let meta = std::fs::metadata(path);
     if let Ok(m) = &meta {
         if m.is_dir() {
             return PreviewData { path: path.into(), lines: Vec::new(), error: Some(PreviewError::IsDir), truncated: false, scroll: Default::default() };
         }
-        if m.len() > PREVIEW_MAX_BYTES {
+    }
+    let total_len = meta.as_ref().ok().map(|m| m.len());
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) => {
             return PreviewData {
                 path: path.into(),
                 lines: Vec::new(),
-                error: Some(PreviewError::TooLarge(
-                    FsEntry { name: String::new(), is_dir: false, size: m.len() }.size_label(),
-                )),
+                error: Some(PreviewError::Io(e.to_string())),
                 truncated: false,
                 scroll: Default::default(),
             };
         }
-    }
-    match std::fs::read(path) {
-        Ok(bytes) => {
-            // 非 UTF-8 多半是二进制：不要用 lossy 糊一屏乱码，直接说明
-            let text = match String::from_utf8(bytes) {
-                Ok(t) => t,
-                Err(_) => {
-                    return PreviewData { path: path.into(), lines: Vec::new(), error: Some(PreviewError::Binary), truncated: false, scroll: Default::default() };
-                }
-            };
-            let mut lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
-            let truncated = lines.len() > PREVIEW_MAX_LINES;
-            if truncated {
-                lines.truncate(PREVIEW_MAX_LINES);
-            }
-            PreviewData { path: path.into(), lines, error: None, truncated, scroll: Default::default() }
-        }
-        Err(e) => PreviewData {
+    };
+    let mut bytes = Vec::with_capacity(PREVIEW_MAX_BYTES as usize);
+    let mut limited = file.take(PREVIEW_MAX_BYTES);
+    if let Err(e) = limited.read_to_end(&mut bytes) {
+        return PreviewData {
             path: path.into(),
             lines: Vec::new(),
-            error: Some(PreviewError::Io(e.to_string())), truncated: false, scroll: Default::default() },
+            error: Some(PreviewError::Io(e.to_string())),
+            truncated: false,
+            scroll: Default::default(),
+        };
+    }
+    if looks_binary(&bytes) {
+        return PreviewData { path: path.into(), lines: Vec::new(), error: Some(PreviewError::Binary), truncated: false, scroll: Default::default() };
+    }
+    // 读满 64KB 时可能是文件被截断在 UTF-8 字符中间：只保留能解码的前缀；
+    // 若中间就有非法字节（error_len 为 Some），仍按二进制处理。
+    let text = match String::from_utf8(bytes.clone()) {
+        Ok(t) => t,
+        Err(e) => {
+            let utf8 = e.utf8_error();
+            let cut_at_eof = utf8.error_len().is_none()
+                && total_len.map(|n| n > bytes.len() as u64).unwrap_or(false);
+            if cut_at_eof {
+                let valid = utf8.valid_up_to();
+                String::from_utf8_lossy(&bytes[..valid]).into_owned()
+            } else {
+                return PreviewData { path: path.into(), lines: Vec::new(), error: Some(PreviewError::Binary), truncated: false, scroll: Default::default() };
+            }
+        }
+    };
+    let mut lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
+    let line_truncated = lines.len() > PREVIEW_MAX_LINES;
+    if line_truncated {
+        lines.truncate(PREVIEW_MAX_LINES);
+    }
+    let byte_truncated = total_len.map(|n| n > bytes.len() as u64).unwrap_or(false);
+    PreviewData {
+        path: path.into(),
+        lines,
+        error: None,
+        truncated: line_truncated || byte_truncated,
+        scroll: Default::default(),
     }
 }
 

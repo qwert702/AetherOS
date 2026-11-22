@@ -577,6 +577,9 @@ pub(crate) fn preview_main() -> anyhow::Result<()> {
     let mut confirm: Option<(ConfirmRequest, String)> = None;
     let mut ai_status = draw::AiStatus::Local;
     let mut thinking = false;
+    // 鼠标按下的边沿信号：`down` 是电平（按住期间每帧为真），
+    // 离散动作（选中/打开文件、点按钮）只能用 `clicked`，否则一次按住会重复触发。
+    let mut prev_down = false;
 
     // §5.1 撤销栈：**预览循环也要有**（两个循环都会应用 AI 动作，
     // 只给其中一个接线正是会产生静默不一致的那类改动）
@@ -591,6 +594,10 @@ pub(crate) fn preview_main() -> anyhow::Result<()> {
             .get_mouse_pos(minifb::MouseMode::Discard)
             .unwrap_or((0.0, 0.0));
         let down = window.get_mouse_down(minifb::MouseButton::Left);
+        // 按下边沿：只在"这一帧刚按下"时为真。`down` 留给拖拽/缩放，
+        // 文件格等离散动作看 `clicked`，避免按住时每帧都打开一次。
+        let clicked = down && !prev_down;
+        prev_down = down;
 
         // 终端会话维护（读 PTY / 同步 winsize）—— 每帧一次
         maintain_terminals(&mut desktop, tr.as_ref());
@@ -1164,12 +1171,15 @@ pub(crate) fn preview_main() -> anyhow::Result<()> {
             // 3.5 文件管理器图标 → 点一次选中，再点一次打开
             else if let Some((_, idx)) = renderer.file_cells.iter().find(|(r, _)| r.contains(mx, my)).copied() {
                 open_menu = None;
-                if desktop.selected == Some(idx) {
-                    if let Some(msg) = open_entry(&mut desktop, idx) {
-                        push_toast(&mut toast, &mut renderer.notifs, msg, notifications::Kind::Info);
+                // 只在按下边沿触发；按住期间 `down` 持续为真，不能拿它当点击。
+                if clicked {
+                    if desktop.selected == Some(idx) {
+                        if let Some(msg) = open_entry(&mut desktop, idx) {
+                            push_toast(&mut toast, &mut renderer.notifs, msg, notifications::Kind::Info);
+                        }
+                    } else {
+                        desktop.selected = Some(idx);
                     }
-                } else {
-                    desktop.selected = Some(idx);
                 }
             }
             // 4. 窗口标题栏 → 置顶 + 开始拖拽

@@ -2316,14 +2316,35 @@ pub(crate) fn open_entry(desktop: &mut Desktop, idx: usize) -> Option<ToastMsg> 
         sync_files_title(desktop);
         None
     } else {
+        let path = draw::join_path(&desktop.cwd, &ent.name);
+        // 同一路径已经开着预览 → 把它提到最前，而不是再开一个。
+        // 这是第二道保险：文件格的 click_pending 已保证一次点击只触发一次，
+        // 但键盘回车、命令面板等入口也可能重复请求同一文件。
+        if let Some(pos) = desktop.wins.iter().position(|w| {
+            w.kind == draw::WinKind::Preview
+                && w.preview.as_ref().map(|p| p.path == path).unwrap_or(false)
+        }) {
+            let win = desktop.wins.remove(pos);
+            desktop.wins.push(win);
+            desktop.active = desktop.wins.len() - 1;
+            return None;
+        }
         if desktop.wins.len() >= 8 {
             return Some(toast_msg("窗口数量已达上限（8）", "Window limit reached (8)"));
         }
-        let path = draw::join_path(&desktop.cwd, &ent.name);
         let data = draw::read_preview(&path);
         let failed = data.error.is_some();
+        // 多个不同文件的预览不要精确叠在同一坐标：按已有预览数做 26px 级联。
+        // 只影响新窗口落点，不改用户已经拖动过的旧窗口。
+        let cascade = desktop
+            .wins
+            .iter()
+            .filter(|w| w.kind == draw::WinKind::Preview)
+            .count()
+            .min(5) as i32
+            * 26;
         let win = Win {
-            rect: Rect { x: 240, y: 110, w: 620, h: 420 },
+            rect: Rect { x: 240 + cascade, y: 110 + cascade, w: 620, h: 420 },
             target: None,
             title: ent.name.clone(),
             kind: draw::WinKind::Preview,
