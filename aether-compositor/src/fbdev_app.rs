@@ -56,6 +56,10 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
     let mut drag: Option<(usize, f32, f32)> = None;
     // 缩放中的窗口：(索引, 边, 按下时的原始矩形)
     let mut resize: Option<(usize, Edge, draw::Rect)> = None;
+    // 终端拖选是否已经开始：和 `drag` 一样是**持续手势**，只在按下时启动，
+    // 松手结束 —— 不能拿 `focused_terminal && mouse_down` 当状态，否则终端
+    // 窗口的标题栏和关闭按钮会被拖选分支吃掉。
+    let mut term_dragging = false;
     let mut snap_zone = layout::Snap::None;
 
     // §5.4 虚拟桌面。**被停放的窗口不在 `desktop.wins` 里** —— 这是本设计的要点：
@@ -283,6 +287,7 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                 }
                 input::UiEvent::MouseUp => {
                     mouse_down = false;
+                    term_dragging = false;
                 let was_drag = drag.is_some();
                 if let Some((i, _, _)) = drag.take() {
                     if snap_zone != layout::Snap::None {
@@ -1102,12 +1107,38 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                 } else {
                     resize = None; // 松手结束
                 }
-            } else if let Some(hit) = renderer
-                .settings_hits
-                .iter()
-                .find(|(rr, _)| rr.contains(mouse.0, mouse.1))
-                .map(|(_, id)| *id)
-            {
+            } else if term_dragging && mouse_down {
+                // 按住并移动 = 继续拖选。`term_dragging` 只在终端内容区按下时置位，
+                // 这样终端窗口的标题栏/关闭键仍能正常命中。
+                terminal_drag_select(&mut desktop, tr.as_ref(), mouse.0, mouse.1, false);
+            } else if let Some((i, lx, ly)) = drag {
+                // 窗口数组可能在拖拽中被修改（如 AI 关窗），索引失效即取消拖拽
+                match desktop.wins.get_mut(i) {
+                    Some(win) => {
+                        win.rect.x += (mouse.0 - lx) as i32;
+                        win.rect.y = (win.rect.y + (mouse.1 - ly) as i32).max(layout::TOP_BAR);
+                        snap_zone = if win.floating {
+                            layout::detect(mouse.0, mouse.1, w, h)
+                        } else {
+                            layout::Snap::None
+                        };
+                        drag = Some((i, mouse.0, mouse.1));
+                    }
+                    None => {
+                        drag = None;
+                        snap_zone = layout::Snap::None;
+                    }
+                }
+            } else if click_pending {
+                // 下面全是**离散动作**：只在按下的那一帧执行一次。
+                // `mouse_down` 是电平，按住期间每帧为真；拿它当点击会让设置开关、
+                // 菜单项、Dock 图标、窗口三键在一次按压里重复触发。
+                if let Some(hit) = renderer
+                    .settings_hits
+                    .iter()
+                    .find(|(rr, _)| rr.contains(mouse.0, mouse.1))
+                    .map(|(_, id)| *id)
+                {
                 // 设置中心（P3）：绘制期登记命中，这里改状态并**立即落盘**。
                 // 只对"当前活动窗口是设置"生效 —— 否则背后那个设置窗口会被隔空点中。
                 let is_settings = desktop
@@ -1588,27 +1619,6 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                         push_toast(&mut toast, &mut renderer.notifs, toast_msg_1("设置未能写入磁盘：{}", "Settings could not be written to disk: {}", e), notifications::Kind::Err);
                     }
                 }
-            } else if focused_terminal(&desktop) && mouse_down {
-                // 按住并移动 = 继续拖选
-                terminal_drag_select(&mut desktop, tr.as_ref(), mouse.0, mouse.1, false);
-            } else if let Some((i, lx, ly)) = drag {
-                // 窗口数组可能在拖拽中被修改（如 AI 关窗），索引失效即取消拖拽
-                match desktop.wins.get_mut(i) {
-                    Some(win) => {
-                        win.rect.x += (mouse.0 - lx) as i32;
-                        win.rect.y = (win.rect.y + (mouse.1 - ly) as i32).max(layout::TOP_BAR);
-                        snap_zone = if win.floating {
-                            layout::detect(mouse.0, mouse.1, w, h)
-                        } else {
-                            layout::Snap::None
-                        };
-                        drag = Some((i, mouse.0, mouse.1));
-                    }
-                    None => {
-                        drag = None;
-                        snap_zone = layout::Snap::None;
-                    }
-                }
             } else if let Some((idx, min, zoom, close)) = renderer
                 .window_lights
                 .iter()
@@ -1649,7 +1659,9 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                 // 终端内容区：按下 = 开始拖选（不再走"点标题拖窗口"的分支）
                 open_menu = None;
                 drag = None;
-                terminal_drag_select(&mut desktop, tr.as_ref(), mouse.0, mouse.1, true);
+                if terminal_drag_select(&mut desktop, tr.as_ref(), mouse.0, mouse.1, true) {
+                    term_dragging = true;
+                }
             } else if let Some((idx, edge)) = topmost_edge(&desktop, mouse.0, mouse.1) {
                 // 窗口边缘 → 缩放（标题栏仍归拖动，所以上边不参与）
                 open_menu = None;
@@ -1681,14 +1693,15 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                 // 图标区间：内建 0..DOCK_BUILTINS → 已装应用 → 最后是"安装"向导（仅 Live ISO）
                 match dock_action(icon, &renderer.installed_apps, live_installer) {
                     DockAction::Builtin(i) => {
-                        // 先看有没有**已最小化**的同类窗口：有就恢复，而不是再开一个
-                        // （否则用户点了没反应，会以为最小化把窗口弄丢了）
+                        // 已有同类窗口就抬到前面（最小化的先恢复），别再叠一个：
+                        // 以前只找“已最小化”的窗口，点一次 Dock 会多开一个同样的窗口，
+                        // 连续点几次就变成一叠 Files/Music，看起来像点一次开了很多个。
                         let title = APP_TITLES.get(i).copied().unwrap_or("");
-                        let mini = desktop
+                        let existing = desktop
                             .wins
                             .iter()
-                            .position(|w| w.title == title && is_minimized(w));
-                        match mini {
+                            .rposition(|w| w.title == title);
+                        match existing {
                             Some(idx) => {
                                 restore_if_minimized(&mut desktop, idx);
                                 desktop.active = idx;
@@ -1774,6 +1787,7 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                         break;
                     }
                 }
+            }
             }
         }
 

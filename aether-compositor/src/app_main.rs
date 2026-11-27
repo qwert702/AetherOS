@@ -580,6 +580,9 @@ pub(crate) fn preview_main() -> anyhow::Result<()> {
     // 鼠标按下的边沿信号：`down` 是电平（按住期间每帧为真），
     // 离散动作（选中/打开文件、点按钮）只能用 `clicked`，否则一次按住会重复触发。
     let mut prev_down = false;
+    // 终端拖选是否已经真正开始：只在这一手势里持续，松手结束。
+    // 不能只看“终端有焦点 + 鼠标按下”，否则终端窗口的标题栏/红灯会被拖选分支吃掉。
+    let mut term_dragging = false;
 
     // §5.1 撤销栈：**预览循环也要有**（两个循环都会应用 AI 动作，
     // 只给其中一个接线正是会产生静默不一致的那类改动）
@@ -1012,7 +1015,7 @@ pub(crate) fn preview_main() -> anyhow::Result<()> {
                 } else {
                     resize = None;
                 }
-            } else if focused_terminal(&desktop) && down {
+            } else if term_dragging && down {
                 terminal_drag_select(&mut desktop, tr.as_ref(), mx, my, false);
             } else if let Some((i, lx, ly)) = drag {
                 // 拖拽进行中：移动窗口 + 更新吸附区
@@ -1035,13 +1038,15 @@ pub(crate) fn preview_main() -> anyhow::Result<()> {
                         layout::Snap::None
                     };
                 }
-            } else if let Some((idx, min, zoom, close)) = renderer
-                .window_lights
-                .iter()
-                .rev() // 后画的窗口在上层，命中优先
-                .find(|(_, mn, z, c)| mn.contains(mx, my) || z.contains(mx, my) || c.contains(mx, my))
-                .copied()
-            {
+            } else if clicked {
+                // 离散动作只在按下的那一帧执行一次（按住时 down 每帧为真）。
+                if let Some((idx, min, zoom, close)) = renderer
+                    .window_lights
+                    .iter()
+                    .rev() // 后画的窗口在上层，命中优先
+                    .find(|(_, mn, z, c)| mn.contains(mx, my) || z.contains(mx, my) || c.contains(mx, my))
+                    .copied()
+                {
                 // Windows 三键（预览路径与 fbdev 路径同一套语义）
                 let msg = if min.contains(mx, my) {
                     minimize_window(&mut desktop, idx)
@@ -1072,7 +1077,9 @@ pub(crate) fn preview_main() -> anyhow::Result<()> {
             {
                 open_menu = None;
                 drag = None;
-                terminal_drag_select(&mut desktop, tr.as_ref(), mx, my, true);
+                if terminal_drag_select(&mut desktop, tr.as_ref(), mx, my, true) {
+                    term_dragging = true;
+                }
             } else if let Some((idx, edge)) = topmost_edge(&desktop, mx, my) {
                 open_menu = None;
                 resize = begin_resize(&mut desktop, idx, edge);
@@ -1109,14 +1116,14 @@ pub(crate) fn preview_main() -> anyhow::Result<()> {
                 // 这条路径是开发机预览（minifb），不是 Live ISO，所以没有安装向导
                 match dock_action(icon, &renderer.installed_apps, false) {
                     DockAction::Builtin(i) => {
-                        // 先看有没有**已最小化**的同类窗口：有就恢复，而不是再开一个
-                        // （否则用户点了没反应，会以为最小化把窗口弄丢了）
+                        // 已有同类窗口就抬到前面（最小化的先恢复），别再叠一个。
+                        // 预览路径以前只找“已最小化”的窗口，点 Dock 会不断多开同样的窗口。
                         let title = APP_TITLES.get(i).copied().unwrap_or("");
-                        let mini = desktop
+                        let existing = desktop
                             .wins
                             .iter()
-                            .position(|w| w.title == title && is_minimized(w));
-                        match mini {
+                            .rposition(|w| w.title == title);
+                        match existing {
                             Some(idx) => {
                                 restore_if_minimized(&mut desktop, idx);
                                 desktop.active = idx;
@@ -1200,7 +1207,9 @@ pub(crate) fn preview_main() -> anyhow::Result<()> {
                     }
                 }
             }
+            }
         } else {
+            term_dragging = false;
             if let Some((i, _, _)) = drag.take() {
                 if snap_zone != layout::Snap::None {
                     if let Some(win) = desktop.wins.get_mut(i) {
