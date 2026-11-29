@@ -114,7 +114,7 @@ pub(crate) fn read_line_capped<R: BufRead + ?Sized>(
 ) -> std::io::Result<String> {
     let mut line = String::new();
     let n = (&mut *reader).take(max as u64).read_line(&mut line)?;
-    if n as usize >= max && !line.ends_with('\n') {
+    if n >= max && !line.ends_with('\n') {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             pick_zh_en_1(
@@ -390,7 +390,6 @@ pub(crate) fn fetch_peripherals(tx: mpsc::Sender<AiEvent>) {
     {
         // 非 Linux 不连 aetherd —— 如实报"检测不到"，而不是假装成功
         let _ = tx.send(AiEvent::PeripheralsLoaded { list: Vec::new() });
-        return;
     }
     #[cfg(target_os = "linux")]
     std::thread::spawn(move || {
@@ -417,7 +416,6 @@ pub(crate) fn fetch_users(tx: mpsc::Sender<AiEvent>) {
             ok: false,
             message: "账户列表需要 aetherd（本平台不连它）".to_string(),
         });
-        return;
     }
     #[cfg(target_os = "linux")]
     std::thread::spawn(move || {
@@ -511,7 +509,6 @@ pub(crate) fn submit_password(
         );
         renderer.pass_form.feedback = Some(msg.text().to_string());
         push_toast(toast, &mut renderer.notifs, msg, notifications::Kind::Err);
-        return;
     }
     #[cfg(target_os = "linux")]
     std::thread::spawn(move || {
@@ -1263,6 +1260,7 @@ pub(crate) enum UndoStep {
     /// 打开了窗口：记稳定 id（撤销 = 关掉它）。
     /// 下标仍保留作诊断/兼容，但**撤销只认 id**——文件窗口进入目录后标题会变，
     /// 下标也会被抬前/关窗重排；按标题或下标都可能关错窗口。
+    #[allow(dead_code)] // idx / title 按上面的理由保留，生产路径只读 id
     OpenedWindow { idx: usize, id: u64, title: String },
     /// 关掉了窗口。**可以撤销** —— 窗口（连同它的活会话）被移进了"最近关闭"托盘，
     /// 撤销就是把它放回原位。`id` 是稳定身份，托盘里同名窗口不会串。
@@ -1334,6 +1332,7 @@ impl UndoStack {
         }
         self.steps.push_back(UndoEntry { space: self.current_space, step });
     }
+    #[allow(dead_code)] // 仅单测按步数逐条弹出用；生产走 undo 的按 id 分支
     pub(crate) fn pop(&mut self) -> Option<UndoStep> {
         self.steps.pop_back().map(|e| e.step)
     }
@@ -2123,6 +2122,8 @@ pub(crate) fn control_center_click(
 /// 只看“拖拽状态存在过”会把**原地点击标题栏**也当成拖拽，导致松手时不产生
 /// `click_pending`：真机上窗口三键/标题栏上的点击会全部失灵（预览路径不走这条）。
 /// 必须同时满足“存在拖拽”且“指针确实移动超过阈值”。
+// 生产调用点在 fbdev_app（Linux 专用）；Windows 预览只有单测会调用它。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn drag_counts_as_gesture(had_drag: bool, drag_moved: bool) -> bool {
     had_drag && drag_moved
 }

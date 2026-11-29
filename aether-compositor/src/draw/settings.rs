@@ -478,7 +478,7 @@ pub fn draw_settings_content(
                 "Levels: L0 read-only / L1 needs confirmation / L2 high-risk needs explicit confirmation. Changing the policy needs IPC and user confirmation (next step).",
             );
             let lv_w = (content.w - theme::size::px(theme::size::CONTENT_PAD) * 2) as f32;
-            for (li, seg) in tr.wrap(&lv, font::CAPTION, lv_w, 3).iter().enumerate() {
+            for (li, seg) in tr.wrap(lv, font::CAPTION, lv_w, 3).iter().enumerate() {
                 tr.draw(
                     buf,
                     w,
@@ -1042,7 +1042,7 @@ pub fn draw_settings_content(
                 h,
                 (content.x + theme::size::px(theme::size::CONTENT_PAD)) as f32,
                 &mut ry,
-                &tip,
+                tip,
                 font::CAPTION,
                 color::text_dim(),
                 0.85,
@@ -1138,7 +1138,7 @@ pub fn draw_settings_content(
                 h,
                 (content.x + theme::size::px(theme::size::CONTENT_PAD)) as f32,
                 &mut ry,
-                &tip,
+                tip,
                 font::CAPTION,
                 color::text_dim(),
                 0.85,

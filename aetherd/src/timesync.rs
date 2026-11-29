@@ -87,7 +87,7 @@ pub fn parse_response(buf: &[u8]) -> Result<NtpTime, String> {
     if mode != 4 && mode != 5 {
         return Err(format!("模式 {mode} 不是服务器响应（应为 4 或 5）"));
     }
-    if vn < 3 || vn > 4 {
+    if !(3..=4).contains(&vn) {
         return Err(format!("版本 {vn} 不认识"));
     }
     // **kiss-o'-death**：stratum 0 的时间戳毫无意义，必须当错误

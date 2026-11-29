@@ -708,9 +708,8 @@ mod view_tests {
 
         install_builtin(&catalog, &root, "demo").unwrap();
         assert!(root.join("demo").join("bin/demo").is_file());
-        assert_eq!(
-            std::fs::read_to_string(root.join("demo").join(MANIFEST_NAME)).unwrap().contains("demo"),
-            true
+        assert!(
+            std::fs::read_to_string(root.join("demo").join(MANIFEST_NAME)).unwrap().contains("demo")
         );
         // 已装过：不能悄悄覆盖
         assert!(install_builtin(&catalog, &root, "demo").is_err());

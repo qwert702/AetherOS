@@ -779,7 +779,7 @@ impl Renderer {
             ui.ai_status.label_en(),
         );
         let ai_w = tr.measure(ai_label, font::CAPTION);
-        let ai_x = clock_x as f32 - 20.0 - ai_w;
+        let ai_x = clock_x - 20.0 - ai_w;
         let cluster = Rect {
             x: ai_x as i32 - 18,
             y: 2,
@@ -825,13 +825,13 @@ impl Renderer {
         let x = (self.status_cluster.x + self.status_cluster.w - theme::size::px(PANEL_W)).max(8);
         let panel = Rect {
             x,
-            y: metric::MENUBAR_H as i32 + 6,
+            y: metric::MENUBAR_H + 6,
             w: PANEL_W,
             // 面板高度：跟着缩放，但**夹在屏幕可用高度内**（不让它跑出屏幕）。
             // 150% 下内容仍装不下（需滚动或两栏，见审计附录 CZ）——
             // 这里保证的是「面板本身不出屏」，不是「内容一定放得下」。
             h: theme::size::px(PANEL_H).min(
-                (h as i32 - (metric::MENUBAR_H as i32 + theme::size::px(6)) - theme::size::px(8))
+                (h as i32 - (metric::MENUBAR_H + theme::size::px(6)) - theme::size::px(8))
                     .max(theme::size::px(120)),
             ),
         };
@@ -1236,7 +1236,7 @@ impl Renderer {
         const CELL_H: i32 = ICON + 34;
         self.desktop_icons.clear();
         let x = 26;
-        let mut y = metric::MENUBAR_H as i32 + 20;
+        let mut y = metric::MENUBAR_H + 20;
         // 序号与 `open_app` 的映射一致：0 文件 / 1 终端 / 4 设置
         for (idx, name) in [
             (0usize, strings::win_label(strings::WIN_FILES)),
@@ -1625,7 +1625,7 @@ impl Renderer {
             }
             let tw = tr.measure(c.echo_input, font::BODY);
             if ((t * 2.0) as i32) % 2 == 0 {
-                fill_rect(buf, w, h, Rect { x: (field.x + theme::size::px(theme::size::TIGHT)) as i32 + tw as i32, y: field.y + 10, w: 2, h: 18 }, color::accent(), 0.9);
+                fill_rect(buf, w, h, Rect { x: (field.x + theme::size::px(theme::size::TIGHT)) + tw as i32, y: field.y + 10, w: 2, h: 18 }, color::accent(), 0.9);
             }
             self.confirm_echo = field;
             y += theme::size::px(50);

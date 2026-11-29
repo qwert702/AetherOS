@@ -258,7 +258,7 @@ impl Settings {
     ///
     /// 版本号保持 1：批次 I 只是**追加**字段，旧二进制读新文件会忽略未知键、
     /// 新二进制读旧文件走默认值 —— 两个方向都兼容，没有需要迁移的语义变化。
-    pub fn to_json(&self) -> String {
+    pub fn to_json(self) -> String {
         let v = json!({
             "version": 1,
             "tz_offset_min": self.tz_offset_min,
@@ -986,7 +986,7 @@ mod tests {
         assert_eq!(Settings::from_json(r#"{"ui_scale_pct": 9999}"#).ui_scale_pct, 150);
         // 类型不对 → 回落默认（而不是 panic 或取到 0）
         assert_eq!(Settings::from_json(r#"{"wallpaper": "花"}"#).wallpaper, 0);
-        assert_eq!(Settings::from_json(r#"{"notify_sound": "是"}"#).notify_sound, true);
+        assert!(Settings::from_json(r#"{"notify_sound": "是"}"#).notify_sound);
     }
 
     /// 缩放的允许档位只有三档，且 `snap_scale` 必须覆盖整条数轴（不产生越界值）。
@@ -1154,7 +1154,7 @@ mod restart_action_tests {
     #[test]
     fn restart_hit_is_an_action_not_state() {
         let mut st = Settings::default();
-        let before = st.clone();
+        let before = st;
         let mut page = 3usize;
         for unit in ["network", "aetherd"] {
             apply_hit(&mut st, &mut page, SettingsHit::RestartService(unit));
@@ -1173,7 +1173,7 @@ mod restart_action_tests {
     #[test]
     fn power_and_logout_hits_are_actions_not_state() {
         let mut st = Settings::default();
-        let before = st.clone();
+        let before = st;
         let mut page = 2usize;
         for hit in [
             SettingsHit::Power(aether_ipc::PowerAction::PowerOff),
@@ -1353,7 +1353,7 @@ mod restart_action_tests {
         apply_hit(&mut st, &mut page, SettingsHit::ToggleRecordNotifications);
         assert!(st.record_notifications);
         // 清空是**动作类**：不该改动任何设置状态（否则"点清空"会顺手改开关）
-        let before = st.clone();
+        let before = st;
         apply_hit(&mut st, &mut page, SettingsHit::ClearNotifications);
         assert_eq!(st, before, "清空历史不得改动设置状态");
 
@@ -1520,7 +1520,7 @@ fn dns_field_edits_like_a_text_box() {
         assert_eq!(f.text, "中");
         assert_eq!(f.cursor.pos(), 1);
         // 关键：不能 panic、不能产生非法 UTF-8（String 保证，但插入位置算错会 panic）
-        assert_eq!(f.validate().is_err(), true);
+        assert!(f.validate().is_err());
     }
 
     /// §3.4：高对比度开关要能改、能存、能读回来（与深色模式同一条路径）。
@@ -1559,7 +1559,7 @@ fn dns_field_edits_like_a_text_box() {
                 p.title
             );
             // 英文名不该和中文名一模一样（那多半是没翻、直接复制过来的）
-            if p.title.chars().any(|c| !c.is_ascii()) {
+            if !p.title.is_ascii() {
                 assert_ne!(p.title, p.title_en, "第 {i} 页的英文名与中文名相同");
             }
             // 两种语言都能取到

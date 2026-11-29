@@ -535,7 +535,7 @@ mod tests {
         let peak = |cue: Cue| {
             let w = cue_wav_with(SoundTheme::Classic, cue);
             let pcm = &w[44..];
-            pcm.chunks_exact(2)
+            pcm.as_chunks::<2>().0.iter()
                 .map(|b| i16::from_le_bytes([b[0], b[1]]).unsigned_abs())
                 .max()
                 .unwrap_or(0)
@@ -619,7 +619,7 @@ mod tests {
             assert_eq!(declared, wav.len() - 44, "{}：长度字段要对得上", theme.label());
             // 每个主题都必须真的出声（呼吸主题是低通噪声，峰值同样要过线）
             let peak = wav[44..]
-                .chunks_exact(2)
+                .as_chunks::<2>().0.iter()
                 .map(|b| i16::from_le_bytes([b[0], b[1]]).unsigned_abs())
                 .max()
                 .unwrap_or(0);

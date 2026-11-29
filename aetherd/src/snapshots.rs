@@ -324,7 +324,7 @@ fn to_json(m: &Manifest) -> String {
         s.push_str(&format!("\"bytes\": {}, ", e.bytes));
         s.push_str(&format!("\"existed\": {}, ", e.existed));
         s.push_str(&format!("\"mode\": {}", e.mode));
-        s.push_str("}");
+        s.push('}');
         if i + 1 < m.entries.len() {
             s.push(',');
         }

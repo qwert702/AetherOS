@@ -6,11 +6,16 @@ use super::*;
 pub struct FsEntry {
     pub name: String,
     pub is_dir: bool,
+    /// 目录视图（macOS 图标网格）不显示大小，但排序/详情面板仍需要它，
+    /// 所以读取时照旧填上；这里只是暂时没有渲染方消费。
+    #[allow(dead_code)]
     pub size: u64,
 }
 
 impl FsEntry {
     /// 人类可读的大小（目录不显示大小）。
+    /// 目前只在单测与详情面板的改造前版本里用到，保留以免每次都要重写一遍。
+    #[allow(dead_code)]
     pub fn size_label(&self) -> String {
         if self.is_dir {
             return "—".into();
@@ -119,6 +124,8 @@ pub enum PreviewError {
     /// 目标是目录
     IsDir,
     /// 文件太大（带**已经格式化好的**大小文字，避免这一层再依赖 `text::human_bytes` 之外的规则）
+    /// 生产路径目前由 `read_preview` 的尺寸阈值直接返回文案，这个变体留给单测与后续分流。
+    #[allow(dead_code)]
     TooLarge(String),
     /// 看起来是二进制
     Binary,

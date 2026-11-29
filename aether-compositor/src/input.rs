@@ -503,11 +503,10 @@ fn translate(raw: &RawEvent, mods: &mut Mods) -> Vec<UiEvent> {
                 // 2026-09-29 实测修复：原来用**裸数字 1–4**，于是这几个数字在**任何输入框里都
                 // 打不出来** —— 终端里连 `wget http://10.0.2.2/...` 都敲不了（`2` 被当成
                 // "切两列布局"直接吞掉），AI 输入框同理。全局吞键绝不能占用裸字母数字。
-                KEY_1..=KEY_0 if mods.alt && !mods.shift && !mods.ctrl => {
-                    if raw.code <= KEY_1 + 3 {
+                KEY_1..=KEY_0 if mods.alt && !mods.shift && !mods.ctrl
+                    && raw.code <= KEY_1 + 3 => {
                         return vec![UiEvent::LayoutKey((raw.code - KEY_1 + 1) as usize)];
                     }
-                }
                 _ => {}
             }
             let Some(base) = key_char(raw.code) else {
@@ -734,15 +733,15 @@ mod tests {
     #[test]
     fn shift_digits_still_produce_symbols() {
         let sh = Mods { shift: true, ..Default::default() };
-        assert_eq!(tm(3, 1, sh.clone()), vec![UiEvent::Char('@')]);
+        assert_eq!(tm(3, 1, sh), vec![UiEvent::Char('@')]);
         assert_eq!(tm(2, 1, sh), vec![UiEvent::Char('!')]);
     }
 
     #[test]
     fn alt_digits_switch_layout() {
         let alt = Mods { alt: true, ..Default::default() };
-        assert!(matches!(tm(2, 1, alt.clone())[0], UiEvent::LayoutKey(1)));
-        assert!(matches!(tm(5, 1, alt.clone())[0], UiEvent::LayoutKey(4)));
+        assert!(matches!(tm(2, 1, alt)[0], UiEvent::LayoutKey(1)));
+        assert!(matches!(tm(5, 1, alt)[0], UiEvent::LayoutKey(4)));
         // Alt+5 不是布局键，也不能漏成普通字符（否则 Alt 组合会往终端灌字）
         assert!(tm(6, 1, alt).is_empty(), "Alt+5 不该产生字符");
     }

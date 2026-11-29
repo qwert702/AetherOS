@@ -106,14 +106,14 @@ fn put_arg(out: &mut Vec<u8>, arg: &Arg) {
             out.extend_from_slice(&(with_nul as u32).to_le_bytes());
             out.extend_from_slice(s.as_bytes());
             out.push(0);
-            while out.len() % 4 != 0 {
+            while !out.len().is_multiple_of(4) {
                 out.push(0);
             }
         }
         Arg::Array(bytes) => {
             out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
             out.extend_from_slice(bytes);
-            while out.len() % 4 != 0 {
+            while !out.len().is_multiple_of(4) {
                 out.push(0);
             }
         }
@@ -161,7 +161,7 @@ pub fn complete_prefix_len(buf: &[u8]) -> usize {
     while off + 8 <= buf.len() {
         let word = u32::from_le_bytes([buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7]]);
         let size = (word >> 16) as usize;
-        if size < 8 || size % 4 != 0 || off + size > buf.len() {
+        if size < 8 || !size.is_multiple_of(4) || off + size > buf.len() {
             break;
         }
         off += size;

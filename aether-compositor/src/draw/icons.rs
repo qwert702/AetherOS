@@ -752,7 +752,7 @@ pub fn draw_file_icon(buf: &mut [u32], w: usize, h: usize, x: i32, y: i32, size:
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn draw_cursor(buf: &mut [u32], w: usize, h: usize, mx: f32, my: f32) {
     let (cx, cy) = (mx.round() as i32, my.round() as i32);
-    let inside = |x: i32, y: i32| x >= 0 && x <= 10 && y >= x && y <= 15 - x / 2;
+    let inside = |x: i32, y: i32| (0..=10).contains(&x) && y >= x && y <= 15 - x / 2;
     for dy in -1..=16 {
         for dx in -1..=11 {
             let (x, y) = (cx + dx, cy + dy);

@@ -175,7 +175,7 @@ pub const XDG_TOPLEVEL: Interface = Interface {
 ///
 /// **没有 `wl_seat` / `wl_output`** —— spike 不做输入与多显示器（见 mod 头注释）。
 /// 客户端（如 wlr-randr）若因此报缺接口，那是范围划定，不是 bug。
-pub const GLOBALS: &[(&Interface, &'static str, u32)] = &[
+pub const GLOBALS: &[(&Interface, &str, u32)] = &[
     (&WL_COMPOSITOR, "wl_compositor", 4),
     (&WL_SHM, "wl_shm", 1),
     (&XDG_WM_BASE, "xdg_wm_base", 1),

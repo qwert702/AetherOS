@@ -549,7 +549,7 @@ mod tests {
             "禁用控件不该显示 hover"
         );
         assert!(States::at_maybe_disabled(r, (5.0, 5.0), false).hover);
-        assert!(States::none().disabled == false);
+        assert!(!States::none().disabled);
     }
 
     #[test]

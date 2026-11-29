@@ -149,7 +149,7 @@ pub fn sha512(data: &[u8]) -> [u8; 64] {
         tail.push(0);
     }
     tail.extend_from_slice(&bit_len.to_be_bytes());
-    for c in tail.chunks_exact(128) {
+    for c in tail.as_chunks::<128>().0 {
         let mut b = [0u8; 128];
         b.copy_from_slice(c);
         compress(&mut h, &b);
@@ -374,7 +374,7 @@ mod tests {
             assert_eq!(hex, want, "SHA-512({msg:?}) 不符");
         }
         // 跨块：长度 > 128 字节时填充与分块都要正确
-        let long = sha512(&vec![b'a'; 200]);
+        let long = sha512(&[b'a'; 200]);
         assert_ne!(long, [0u8; 64]);
     }
 

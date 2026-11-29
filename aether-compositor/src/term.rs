@@ -355,7 +355,7 @@ pub fn bytes_for(key: TermKey) -> Vec<u8> {
         // Ctrl+A = 0x01 … Ctrl+Z = 0x1A（Ctrl+[ 是 ESC，也照此规则）
         TermKey::Ctrl(c) => {
             let lc = c.to_ascii_lowercase();
-            if ('a'..='z').contains(&lc) {
+            if lc.is_ascii_lowercase() {
                 vec![(lc as u8) - b'a' + 1]
             } else if lc == '[' {
                 vec![0x1B]

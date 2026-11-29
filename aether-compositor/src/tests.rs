@@ -94,10 +94,10 @@ mod control_center_tests {
             let mut r = std::io::BufReader::new(std::io::Cursor::new(s.as_bytes().to_vec()));
             read_line_capped(&mut r, MAX)
         };
-        let exact = "a".repeat(MAX as usize - 1) + "\n";
+        let exact = "a".repeat(MAX - 1) + "\n";
         assert!(read(&exact).is_ok(), "恰好 MAX 且带换行应通过");
-        assert!(read(&"a".repeat(MAX as usize)).is_err(), "无换行的满额行必须报错");
-        assert!(read(&("a".repeat(MAX as usize) + "\n")).is_err(), "超过 MAX 必须被拒");
+        assert!(read(&"a".repeat(MAX)).is_err(), "无换行的满额行必须报错");
+        assert!(read(&("a".repeat(MAX) + "\n")).is_err(), "超过 MAX 必须被拒");
         assert_eq!(read("").unwrap(), "");
     }
 

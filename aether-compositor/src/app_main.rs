@@ -776,13 +776,12 @@ pub(crate) fn preview_main() -> anyhow::Result<()> {
                         }
                     }
                 }
-                minifb::Key::Key4 if alt => {
-                    if record_layout_change(&mut undo, &desktop, Layout::Monocle) {
+                minifb::Key::Key4 if alt
+                    && record_layout_change(&mut undo, &desktop, Layout::Monocle) => {
                         if let Some(msg) = set_layout(&mut desktop, Layout::Monocle) {
                             push_toast(&mut toast, &mut renderer.notifs, msg, notifications::Kind::Info);
                         }
                     }
-                }
                 _ => {}
             }
         }

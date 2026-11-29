@@ -160,7 +160,7 @@ pub fn build_items(
     for (i, t) in app_titles.iter().enumerate() {
         out.push(Item {
             title: (*t).to_string(),
-            hint: format!("{}", Kind::App.label()),
+            hint: Kind::App.label().to_string(),
             kind: Kind::App,
             target: Target::OpenApp(i),
         });
@@ -499,7 +499,7 @@ mod tests {
         // 设置的副标题要带英文名（英文界面下也能搜到）
         assert!(items[2].hint.contains("Appearance"));
         assert_eq!(items[4].target, Target::OpenFile(0));
-        assert_eq!(items[5].hint.contains("文件夹"), true, "目录要标出来");
+        assert!(items[5].hint.contains("文件夹"), "目录要标出来");
     }
 
     /// 真数据装配后，用**真实查询**验一遍端到端（跨三个来源）。

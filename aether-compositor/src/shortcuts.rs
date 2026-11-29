@@ -143,7 +143,9 @@ pub const SHORTCUTS: &[Shortcut] = &[
         keys: "Alt+1…4（键位翻译）",
         desc: "布局快捷键改为 Alt 组合（2026-09-29）",
         desc_en: "Layout keys moved to Alt combos (2026-09-29)",
-        probe: "mods.alt && !mods.shift && !mods.ctrl =>",
+        // 探针只取守卫里的修饰键条件：后面的「=> {」会被 rustfmt/clippy 折行，
+        // 而守卫本身（Alt 且非 Shift/Ctrl）才是"落点存在"的证据。
+        probe: "mods.alt && !mods.shift && !mods.ctrl",
         in_input: true,
     },
     Shortcut {
@@ -165,19 +167,25 @@ mod tests {
     /// 而没改这张表，这条测试就会变红 —— 这正是它存在的意义。
     #[test]
     fn every_listed_shortcut_is_actually_wired_in_the_source() {
+        // 探针比对前把空白压平成单个空格：否则 rustfmt / clippy 只是把守卫折了一行，
+        // 测试就会误报"总览页撒谎"，而那和快捷键是否真的接上毫无关系。
+        fn squashed(s: &str) -> String {
+            s.split_whitespace().collect::<Vec<_>>().join(" ")
+        }
         // 事件循环在 2026-10-24 拆到 app_main.rs / fbdev_app.rs；三处都扫，避免拆分后探针静默失效。
-        let main_src = concat!(
+        let main_src = squashed(concat!(
             include_str!("main.rs"),
             "\n",
             include_str!("app_main.rs"),
             "\n",
             include_str!("fbdev_app.rs")
-        );
-        let input_src = include_str!("input.rs");
+        ));
+        let input_src = squashed(include_str!("input.rs"));
         for s in SHORTCUTS {
-            let hay = if s.in_input { input_src } else { main_src };
+            let hay = if s.in_input { input_src.as_str() } else { main_src.as_str() };
+            let probe = squashed(s.probe);
             assert!(
-                hay.contains(s.probe),
+                hay.contains(&probe),
                 "快捷键 {}（{}）声称的落点「{}」在{}里找不到 —— 总览页会撒谎",
                 s.keys,
                 s.desc,

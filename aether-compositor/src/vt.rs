@@ -195,7 +195,7 @@ impl Screen {
                     self.cur_x = 0;
                     self.wrap_pending = false;
                 }
-                0x0A | 0x0B | 0x0C => self.line_feed(),
+                0x0A..=0x0C => self.line_feed(),
                 0x08 => {
                     // 退格：不跨行（xterm 行为）
                     self.cur_x = self.cur_x.saturating_sub(1);
