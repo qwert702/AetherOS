@@ -20,13 +20,79 @@ from __future__ import annotations
 import argparse
 import html
 import json
+import os
+import shutil
+import ssl
+import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "site" / "data.json"
+
+# 本机（Windows）实测：服务端证书链四段全部在有效期内（叶子 2026-11-20 → 2027-02-18），
+# 但 Python 的 OpenSSL 会去 `Cert:\CurrentUser\CA` 里挑一张 **2025-09-16 已过期**的
+# ISRG Root X2 当签发者，于是报 "certificate has expired"，15 项检查在第一次取响应时全灭。
+# 处理方式：仅当失败原因是证书校验时，回退到系统 TLS 栈（curl/Schannel）重取一次 ——
+# 仍然是**真实校验**，只是换一个信任库；并在结果里如实标注，不静默放过。
+_CERT_ERROR_MARKERS = ("CERTIFICATE_VERIFY_FAILED", "certificate has expired",
+                       "certificate verify failed")
+_NOTES: list[str] = []
+
+
+def _is_cert_error(exc: BaseException) -> bool:
+    if isinstance(exc, ssl.SSLCertVerificationError):
+        return True
+    if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, ssl.SSLError):
+        return True
+    text = str(exc)
+    return any(m in text for m in _CERT_ERROR_MARKERS)
+
+
+def fetch(url: str, timeout: float) -> tuple[int, dict[str, str], str]:
+    req = urllib.request.Request(url, headers={"User-Agent": "AetherOS-site-health/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read().decode("utf-8", errors="replace")
+            return resp.status, {k.lower(): v for k, v in resp.headers.items()}, body
+    except (urllib.error.URLError, ssl.SSLError, OSError) as exc:
+        if not (url.startswith("https://") and _is_cert_error(exc)):
+            raise
+        status, headers, body = _fetch_with_system_tls(url, timeout)
+        if not _NOTES:
+            _NOTES.append(
+                "urllib 证书校验失败（本机 CA 存储含过期的 ISRG Root X2），"
+                f"已回退系统栈重取并成功：{type(exc).__name__}"
+            )
+        return status, headers, body
+
+
+def _fetch_with_system_tls(url: str, timeout: float) -> tuple[int, dict[str, str], str]:
+    exe = shutil.which("curl")
+    if not exe:
+        raise RuntimeError("证书校验失败，且本机没有 curl 可回退系统 TLS 栈")
+    with tempfile.TemporaryDirectory() as tmp:
+        hdr = os.path.join(tmp, "headers.txt")
+        body_path = os.path.join(tmp, "body.txt")
+        proc = subprocess.run(
+            [exe, "-sS", "-L", "--max-time", str(int(timeout)), "-D", hdr,
+             "-o", body_path, "-w", "%{http_code}", url],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"curl 失败（exit {proc.returncode}）：{proc.stderr.strip()}")
+        status = int(proc.stdout.strip().splitlines()[-1])
+        body = Path(body_path).read_text(encoding="utf-8", errors="replace")
+        headers: dict[str, str] = {}
+        for line in Path(hdr).read_text(encoding="utf-8", errors="replace").splitlines():
+            if ":" in line and not line.startswith("HTTP/"):
+                k, v = line.split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+        return status, headers, body
+
 
 PAGES = {
     "/": ("rust_lines", "rust_files", "tests", "iso_size", "version", "iso_date"),
@@ -47,13 +113,6 @@ SECURITY_HEADERS = (
     "Referrer-Policy",
     "Permissions-Policy",
 )
-
-
-def fetch(url: str, timeout: float) -> tuple[int, dict[str, str], str]:
-    req = urllib.request.Request(url, headers={"User-Agent": "AetherOS-site-health/1.0"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        body = resp.read().decode("utf-8", errors="replace")
-        return resp.status, {k.lower(): v for k, v in resp.headers.items()}, body
 
 
 def main() -> int:
@@ -110,6 +169,10 @@ def main() -> int:
                     headers.get(name.lower(), "缺失"))
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             add("安全头", False, f"取响应失败: {exc}")
+
+    # 回退说明：只有真的发生过才出现，且标明"仍是系统栈真实校验"
+    for note in _NOTES:
+        add("TLS 校验后端", True, note)
 
     failed = [r for r in results if not r["ok"]]
     if args.json:
