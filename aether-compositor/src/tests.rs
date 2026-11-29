@@ -338,7 +338,10 @@ mod desktop_icon_tests {
             msg.text()
         );
         assert!(is_minimized(&d.wins[1]), "最小化后必须在屏外");
-        assert!(d.wins[1].floating, "最小化必须脱离平铺，否则下一帧布局又把它拉回屏幕");
+        assert!(
+            !d.wins[1].floating,
+            "平铺窗口最小化后仍保留布局归属，恢复时才能重新落位"
+        );
         assert!(d.wins[1].target.is_none());
         assert!(!d.wins[1].rect.contains(640.0, 400.0), "屏外窗口不该被点中");
         // 重复最小化是空操作
@@ -347,7 +350,14 @@ mod desktop_icon_tests {
         assert!(restore_if_minimized(&mut d, 1));
         assert_eq!(d.wins[1].rect, before, "恢复必须回到原来的位置与大小");
         assert!(!is_minimized(&d.wins[1]));
+        assert!(!d.wins[1].floating, "平铺窗口恢复后仍归布局管理");
         assert!(!restore_if_minimized(&mut d, 1), "未最小化的窗口恢复是空操作");
+        // 浮动窗口最小化再恢复，应继续保持浮动
+        d.wins[1].floating = true;
+        minimize_window(&mut d, 1);
+        assert!(d.wins[1].floating, "最小化期间保留原归属");
+        assert!(restore_if_minimized(&mut d, 1));
+        assert!(d.wins[1].floating, "浮动窗口恢复后仍浮动");
     }
 }
 
@@ -360,12 +370,16 @@ mod window_mgmt_tests {
 
     fn mkwin(title: &str, kind: WinKind) -> Win {
         Win {
+            id: new_win_id(),
             rect: Rect { x: 100, y: 100, w: 600, h: 400 },
             target: None,
             title: title.to_string(),
             kind,
+            app: None,
             floating: false,
             restore: None,
+            restore_floating: false,
+            minimized_rect: None,
             preview: None,
             term: None,
             wayland: None,
@@ -406,6 +420,24 @@ mod window_mgmt_tests {
         close_window(&mut d, 2);
         assert_eq!(d.wins.len(), 2);
         assert!(d.active < d.wins.len(), "active={} len={}", d.active, d.wins.len());
+    }
+
+    /// 三键判定必须是“最小化 → 关闭 → 最大化”的一份实现。
+    /// 预览路径曾经把 close 分支复制两遍，第一遍执行的是最小化：
+    /// 点红灯会把窗口挪出屏幕，而不是关掉。
+    #[test]
+    fn window_light_actions_are_unambiguous() {
+        let min = Rect { x: 10, y: 10, w: 12, h: 12 };
+        let zoom = Rect { x: 26, y: 10, w: 12, h: 12 };
+        let close = Rect { x: 42, y: 10, w: 12, h: 12 };
+        let center = |r: Rect| (r.x as f32 + r.w as f32 / 2.0, r.y as f32 + r.h as f32 / 2.0);
+        let (mx, my) = center(min);
+        assert_eq!(window_light_action(&min, &zoom, &close, mx, my), Some(WindowLightAction::Minimize));
+        let (mx, my) = center(close);
+        assert_eq!(window_light_action(&min, &zoom, &close, mx, my), Some(WindowLightAction::Close));
+        let (mx, my) = center(zoom);
+        assert_eq!(window_light_action(&min, &zoom, &close, mx, my), Some(WindowLightAction::Zoom));
+        assert_eq!(window_light_action(&min, &zoom, &close, 0.0, 0.0), None);
     }
 
     #[test]
@@ -462,6 +494,30 @@ mod window_mgmt_tests {
         toggle_zoom(&mut d, 0, work);
         assert_eq!(d.wins[0].target, Some(before));
         assert_eq!(d.wins[0].restore, None);
+        assert!(!d.wins[0].floating, "平铺窗口恢复最大化后必须回到布局");
+        // 浮动窗口最大化再恢复，仍保持浮动
+        d.wins[0].floating = true;
+        toggle_zoom(&mut d, 0, work);
+        toggle_zoom(&mut d, 0, work);
+        assert!(d.wins[0].floating, "浮动窗口恢复后仍浮动");
+    }
+
+    #[test]
+    fn maximize_then_minimize_keeps_zoom_restore_rect() {
+        let mut d = desk(1);
+        let before = d.wins[0].rect;
+        let work = Rect { x: 16, y: 42, w: 1248, h: 602 };
+        toggle_zoom(&mut d, 0, work);
+        // 主循环的缓动已把矩形落到 work（测试里直接模拟结算后的状态）
+        d.wins[0].rect = work;
+        d.wins[0].target = None;
+        minimize_window(&mut d, 0).expect("最大化窗口也应能最小化");
+        assert!(is_minimized(&d.wins[0]));
+        assert_eq!(d.wins[0].restore, Some(before), "最小化不能覆盖最大化的原始矩形");
+        restore_if_minimized(&mut d, 0);
+        assert_eq!(d.wins[0].rect, work, "从 Dock 恢复的应是最大化后的矩形");
+        toggle_zoom(&mut d, 0, work);
+        assert_eq!(d.wins[0].target, Some(before), "绿灯仍应回到最大化前");
     }
 
     /// Alt+Tab 切到已最小化的窗口时**必须恢复它**（Windows 语义）。
@@ -471,27 +527,24 @@ mod window_mgmt_tests {
     #[test]
     fn tab_restores_minimized_target() {
         let mut d = desk(3);
-        d.active = 0;
-        minimize_window(&mut d, 1).expect("最小化应成功");
-        assert!(is_minimized(&d.wins[1]));
+        d.active = 2; // 正常状态下焦点在最新/最上层窗口
+        minimize_window(&mut d, 0).expect("最小化应成功");
+        assert!(is_minimized(&d.wins[0]));
         apply_nav(&mut d, input::NavKey::Tab);
-        assert_eq!(d.active, 1, "应切到下一个窗口");
-        assert!(!is_minimized(&d.wins[1]), "切到已最小化的窗口必须把它恢复");
-        // 再切一次（目标是正常窗口）不应产生副作用
-        apply_nav(&mut d, input::NavKey::Tab);
-        assert_eq!(d.active, 2);
-        assert!(!is_minimized(&d.wins[2]));
+        assert_eq!(d.wins[d.active].title, "w0", "应切到下一个窗口并抬到最前");
+        assert!(!is_minimized(&d.wins[d.active]), "切到已最小化的窗口必须把它恢复");
+        assert_eq!(d.active, d.wins.len() - 1, "焦点窗口必须同时是最上层");
     }
 
     #[test]
     fn tab_cycles_focus_including_wrap() {
         let mut d = desk(3);
-        d.active = 0;
-        apply_nav(&mut d, input::NavKey::Tab);
-        assert_eq!(d.active, 1);
-        apply_nav(&mut d, input::NavKey::Tab);
-        apply_nav(&mut d, input::NavKey::Tab);
-        assert_eq!(d.active, 0, "应回绕到第一个");
+        d.active = 2; // 焦点在最上层，Tab 依次轮换到底层窗口
+        for expected in ["w0", "w1", "w2"] {
+            apply_nav(&mut d, input::NavKey::Tab);
+            assert_eq!(d.wins[d.active].title, expected);
+            assert_eq!(d.active, d.wins.len() - 1, "轮换后焦点窗口必须在最上层");
+        }
         // 只有一个窗口时不切换（否则会出现"看不出发生了什么"的静默行为）
         let mut one = desk(1);
         assert!(apply_nav(&mut one, input::NavKey::Tab).is_none());
@@ -553,6 +606,23 @@ mod window_mgmt_tests {
     /// （这个测试原名叫 `delete_is_deliberately_not_implemented`，是 4.1 落地之前留下的，
     /// 名字已经和事实相反 —— 它容易被读成"Delete 没做"，从而误导文档。2026-09-28 改名。）
     #[test]
+    fn delete_is_ignored_when_active_window_is_not_files() {
+        let mut d = desk(1); // Terminal
+        d.selected = Some(0);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        assert!(
+            request_delete(&d, &tx).is_none(),
+            "终端/设置里的 Delete 不能拿文件管理器的残留选中项发删除请求"
+        );
+        // 最小化的文件窗口也不该接收删除
+        let mut f = files_desk(2);
+        f.wins[0].app = Some(draw::AppId::Builtin(0));
+        f.selected = Some(0);
+        minimize_window(&mut f, 0);
+        assert!(request_delete(&f, &tx).is_none());
+    }
+
+    #[test]
     fn apply_nav_must_not_handle_delete_locally() {
         let mut d = files_desk(3);
         d.selected = Some(1);
@@ -607,17 +677,172 @@ mod window_mgmt_tests {
     fn term_desk() -> Desktop {
         let mut d = desk(1);
         d.wins[0] = Win {
+            id: new_win_id(),
             rect: Rect { x: 100, y: 100, w: 600, h: 400 },
             target: None,
             title: "终端".into(),
             kind: WinKind::Terminal,
+            app: None,
             floating: false,
             restore: None,
+            restore_floating: false,
+            minimized_rect: None,
             preview: None,
             term: Some(term::Terminal::spawn(40, 8, None)),
         wayland: None,
         };
         d
+    }
+
+    #[test]
+    fn find_app_window_uses_stable_identity_after_title_change() {
+        // 文件管理器进入目录后标题会变成目录名；英文界面标题也不是中文常量。
+        // Dock 若按标题查，就会误判“没有同类窗口”而重复开窗。
+        let mut d = desk(1);
+        d.wins[0].app = Some(draw::AppId::Builtin(0));
+        d.wins[0].title = "bin".into();
+        assert_eq!(find_app_window(&d, &draw::AppId::Builtin(0)), Some(0));
+        assert_eq!(find_app_window(&d, &draw::AppId::Builtin(2)), None);
+    }
+
+    #[test]
+    fn activate_window_raises_to_top_and_keeps_caller_active() {
+        let mut d = desk(3); // w0, w1, w2；active=2
+        assert!(activate_window(&mut d, 0));
+        assert_eq!(d.active, 2);
+        assert_eq!(d.wins[2].title, "w0");
+    }
+
+    #[test]
+    fn open_or_focus_reuses_existing_builtin_window() {
+        let mut d = desk(1);
+        d.wins[0].app = Some(draw::AppId::Builtin(4)); // 设置
+        d.wins[0].title = "设置".into();
+        let msg = open_or_focus_builtin(&mut d, 4);
+        assert!(msg.is_none());
+        assert_eq!(d.wins.len(), 1, "已有设置窗口时不能再开一个");
+        assert_eq!(d.active, 0);
+    }
+
+    #[test]
+    fn minimizing_active_window_moves_focus_to_visible_window() {
+        let mut d = desk(2); // active=1
+        let msg = minimize_window(&mut d, 1);
+        assert!(msg.is_some());
+        assert!(is_minimized(&d.wins[1]));
+        assert_eq!(d.active, 0, "焦点必须离开被最小化的窗口");
+        assert!(!is_minimized(&d.wins[0]));
+    }
+
+    #[test]
+    fn minimizing_inactive_window_keeps_focus_unchanged() {
+        let mut d = desk(2); // active=1
+        let msg = minimize_window(&mut d, 0);
+        assert!(msg.is_some());
+        assert!(is_minimized(&d.wins[0]));
+        assert_eq!(d.active, 1);
+    }
+
+    #[test]
+    fn focus_visible_fixes_hidden_active_after_space_switch() {
+        let mut d = desk(2);
+        minimize_window(&mut d, 1);
+        // 模拟切桌面回来后恢复的 active 指向最小化窗口
+        d.active = 1;
+        assert!(focus_topmost_visible(&mut d));
+        assert_eq!(d.active, 0);
+        // 全部最小化时保持原焦点，不能越界
+        minimize_window(&mut d, 0);
+        d.active = 0;
+        assert!(!focus_topmost_visible(&mut d));
+    }
+
+    #[test]
+    fn minimized_active_window_does_not_receive_keyboard_targets() {
+        let mut d = desk(1); // Terminal
+        minimize_window(&mut d, 0);
+        assert!(!focused_terminal(&d), "最小化终端不该继续吃键盘");
+        assert!(active_files_grid(&d).is_none());
+        let mut f = files_desk(1);
+        minimize_window(&mut f, 0);
+        assert!(active_files_grid(&f).is_none(), "最小化文件窗口不该响应方向键");
+    }
+
+    /// shell `exit` 后窗口仍在，但它已经没有输入对象：全局快捷键必须回来。
+    /// 修之前 `focused_terminal` 只看 `term.is_some()`，死终端会吞掉 Ctrl+K/Ctrl+W。
+    #[test]
+    fn exited_terminal_releases_keyboard() {
+        let mut d = desk(1);
+        d.wins[0].term = Some(crate::term::Terminal::spawn(80, 24, None));
+        {
+            let term = d.wins[0].term.as_mut().expect("desk(1) 应是终端窗口");
+            term.set_status_for_test(crate::term::TermStatus::Running);
+        }
+        assert!(focused_terminal(&d), "运行中的终端应拿到键盘");
+        {
+            let term = d.wins[0].term.as_mut().expect("desk(1) 应是终端窗口");
+            term.set_status_for_test(crate::term::TermStatus::Exited(0));
+        }
+        assert!(!focused_terminal(&d), "shell 已退出后不该继续吃键盘");
+    }
+
+    /// 命令面板打开时，不归它的输入事件必须保持面板打开（吞掉即可，不能替用户按 Esc）。
+    /// 修之前未识别事件兜底成 Escape，鼠标移动/按下都会把面板关掉。
+    #[test]
+    fn palette_ignores_non_palette_events() {
+        use crate::input::{NavKey, UiEvent};
+        use crate::palette::PaletteKey;
+        assert_eq!(
+            palette_key_of(&UiEvent::Char('a')),
+            Some(PaletteKey::Char('a'))
+        );
+        assert_eq!(
+            palette_key_of(&UiEvent::MouseMove { dx: 1, dy: 0 }),
+            None,
+            "鼠标移动不该被当成 Escape"
+        );
+        assert_eq!(palette_key_of(&UiEvent::MouseDown), None);
+        assert_eq!(palette_key_of(&UiEvent::Ctrl('k', false)), None);
+        assert_eq!(palette_key_of(&UiEvent::Nav(NavKey::Tab)), None);
+        // 但指针事件本身必须放行到鼠标分支：否则 palette_hit / 点外关闭都是死代码。
+        assert!(palette_pointer_passthrough(&UiEvent::MouseMove { dx: 1, dy: 0 }));
+        assert!(palette_pointer_passthrough(&UiEvent::MouseDown));
+        assert!(palette_pointer_passthrough(&UiEvent::MouseUp));
+        assert!(!palette_pointer_passthrough(&UiEvent::Wheel { dy: 1 }));
+    }
+
+    #[test]
+    fn switching_layout_clears_stale_maximize_restore() {
+        let mut d = desk(1);
+        let work = Rect { x: 16, y: 42, w: 1248, h: 602 };
+        toggle_zoom(&mut d, 0, work);
+        assert_eq!(d.wins[0].restore, Some(Rect { x: 100, y: 100, w: 600, h: 400 }));
+        set_layout(&mut d, Layout::Monocle);
+        assert_eq!(d.wins[0].restore, None, "切布局后不该再“恢复”到旧最大化矩形");
+        assert!(!d.wins[0].floating);
+    }
+
+    #[test]
+    fn resizing_or_dragging_clears_stale_maximize_restore() {
+        let mut d = desk(1);
+        let work = Rect { x: 16, y: 42, w: 1248, h: 602 };
+        toggle_zoom(&mut d, 0, work);
+        assert!(d.wins[0].restore.is_some(), "应处于最大化态");
+        let orig = d.wins[0].rect;
+        apply_resize(&mut d.wins[0], Edge::BottomRight, orig, 900.0, 700.0);
+        assert_eq!(d.wins[0].restore, None, "手动改尺寸后不应再“恢复”成旧矩形");
+        assert!(d.wins[0].floating);
+    }
+
+
+    #[test]
+    fn switching_layout_does_not_resurrect_minimized_window() {
+        let mut d = desk(2);
+        minimize_window(&mut d, 1);
+        assert!(is_minimized(&d.wins[1]));
+        set_layout(&mut d, Layout::Monocle);
+        assert!(is_minimized(&d.wins[1]), "切布局不能把最小化窗口拉回屏幕");
+        assert!(!d.wins[1].floating, "最小化窗口保留原布局归属，不需要伪造 floating");
     }
 
     #[test]
@@ -632,6 +857,25 @@ mod window_mgmt_tests {
         assert_eq!(edge_at(&w, 400.0, 300.0), None);
         assert_eq!(edge_at(&w, 400.0, 100.0), None, "上边必须留给拖动");
         assert_eq!(edge_at(&w, 400.0, 600.0), None, "窗口外远端不算边缘");
+    }
+
+    #[test]
+    fn topmost_edge_skips_covered_window_edge() {
+        let mut d = desk(2);
+        d.wins[0].rect = Rect { x: 100, y: 100, w: 600, h: 400 };
+        d.wins[1].rect = Rect { x: 600, y: 600, w: 600, h: 400 };
+        assert_eq!(topmost_edge(&d, 698.0, 498.0), Some((0, Edge::BottomRight)));
+        // 上层窗口盖住这个点之后，下层窗口的边带必须让位
+        d.wins[1].rect = Rect { x: 600, y: 300, w: 600, h: 400 };
+        assert_eq!(topmost_edge(&d, 698.0, 498.0), None);
+    }
+
+    #[test]
+    fn title_click_without_movement_is_not_a_drag_gesture() {
+        assert!(!drag_counts_as_gesture(true, false), "原地点击标题栏必须算点击");
+        assert!(!drag_counts_as_gesture(false, false));
+        assert!(drag_counts_as_gesture(true, true), "真正移动过才算拖拽");
+        assert!(!drag_counts_as_gesture(false, true), "没有拖拽状态时移动不算窗口拖拽");
     }
 
     #[test]
@@ -676,13 +920,36 @@ mod window_mgmt_tests {
     }
 
     #[test]
-    fn begin_resize_detaches_from_tiling() {
+    fn begin_resize_raises_window_to_active_top() {
+        let mut d = desk(2);
+        let r = begin_resize(&mut d, 0, Edge::BottomRight).expect("应能开始缩放");
+        assert_eq!(r.0, 1, "被缩放的窗口应被抬到数组末尾");
+        assert_eq!(d.active, 1, "活动窗口必须是被缩放的那个");
+        assert_eq!(d.wins[1].rect, r.2, "返回的矩形要跟着窗口一起移动");
+    }
+
+    #[test]
+    fn begin_resize_keeps_layout_until_actually_moved() {
         let mut d = desk(1);
         let r = begin_resize(&mut d, 0, Edge::BottomRight).expect("应能开始缩放");
         assert_eq!(r.0, 0);
-        assert!(d.wins[0].floating, "缩放必须脱离平铺，否则下一帧被布局改回");
-        assert_eq!(d.wins[0].target, None);
+        assert!(!d.wins[0].floating, "只点一下边缘不应脱离平铺");
         assert_eq!(d.active, 0);
+        // 真的拖动后才脱离布局
+        apply_resize(&mut d.wins[r.0], Edge::BottomRight, r.2, 500.0, 500.0);
+        assert!(d.wins[0].floating, "拖动缩放必须脱离平铺，否则下一帧被布局改回");
+        assert_eq!(d.wins[0].target, None);
+    }
+
+    /// 事件循环在按住边缘时每帧都会调 `apply_resize`。如果只看“鼠标仍按着”，
+    /// 一次原地按下-松手也会被当成拖动，把窗口摘出平铺并清掉最大化恢复状态。
+    /// 这条门禁必须按**起点到当前点的位移**判断，而不是按按钮状态。
+    #[test]
+    fn resize_starts_only_after_real_pointer_movement() {
+        let origin = (500.0f32, 500.0f32);
+        assert!(!resize_should_apply(origin, (500.0, 500.0)), "原地按住不应开始缩放");
+        assert!(!resize_should_apply(origin, (502.0, 501.0)), "手抖在阈值内不应开始缩放");
+        assert!(resize_should_apply(origin, (505.0, 500.0)), "超过阈值才应开始缩放");
     }
 
     #[test]
@@ -729,6 +996,35 @@ mod window_mgmt_tests {
         assert!(msg.is_some(), "失败要有反馈");
         assert_eq!(d.cwd, before, "导航失败不应把用户丢到读不了的目录");
         assert!(d.dir_error.is_some(), "失败原因要能显示在界面上");
+    }
+
+    /// 文件格双击进目录也属于“换目录”，必须和侧栏/面包屑一样重置滚动。
+    /// 修之前 `open_entry` 只重置 selected，不重置 scroll；从滚动到底部的列表
+    /// 进入一个只有几项的子目录，会停在空白页，看起来像目录为空。
+    #[test]
+    fn open_entry_resets_scroll_when_entering_directory() {
+        let root = std::env::temp_dir().join(format!("aether-open-entry-{}", std::process::id()));
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).expect("应能创建测试目录");
+        let mut d = files_desk(1);
+        d.cwd = root.to_string_lossy().to_string();
+        d.entries = vec![FsEntry {
+            name: "sub".into(),
+            is_dir: true,
+            size: 0,
+        }];
+        d.scroll = 7;
+        let msg = open_entry(&mut d, 0);
+        assert!(msg.is_none(), "进入可读子目录不应报错：{msg:?}");
+        // 不断言分隔符：`draw::join_path` 统一用 `/`（Linux 目标），Windows 上
+        // 拼出来是混合分隔符，但指向同一个目录。用规范化路径比对才跨平台可靠。
+        assert_eq!(
+            std::fs::canonicalize(&d.cwd).expect("进入后的目录应存在"),
+            std::fs::canonicalize(&sub).expect("子目录应存在"),
+            "应进入子目录"
+        );
+        assert_eq!(d.scroll, 0, "进入子目录后滚动位置必须归零");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -995,6 +1291,28 @@ mod wayland_sync_tests {
         assert_eq!(n.len(), 2, "清未读不该删历史");
     }
 
+    /// 打开通知中心失败时不能清未读：窗口已满只看到“达到上限”，
+    /// 一条通知都没看见，未读标记却凭这次失败点击消失，用户会以为通知丢了。
+    #[test]
+    fn notifications_do_not_clear_unread_when_window_limit_blocks_open() {
+        let mut d = demo_desktop();
+        while d.wins.len() < 8 {
+            let _ = open_app(&mut d, 0);
+        }
+        assert_eq!(d.wins.len(), 8);
+        let mut n = notifications::Notifications::new();
+        n.push(
+            ToastMsg::new("网络已连接", "Network connected"),
+            notifications::Kind::Ok,
+            3600,
+        );
+        assert_eq!(n.unread(), 1);
+        let msg = open_notifications(&mut d, &mut n, 480).expect("窗口满时应给出提示");
+        assert!(msg.for_lang(crate::i18n::Lang::Zh).contains("上限"));
+        assert_eq!(d.wins.len(), 8, "提示不能偷偷塞进第 9 个窗口");
+        assert_eq!(n.unread(), 1, "通知根本没打开，未读不能被清掉");
+    }
+
     /// 自查补强：控制中心的**行距必须来自布局常量**，不能是硬编码数字。
     ///
     /// 为什么需要这条（而不是原来那条"高度公式自洽"的测试）：原来那条两边都从同一组
@@ -1028,10 +1346,100 @@ mod wayland_sync_tests {
         );
     }
 
+    /// 撤销布局 / 撤销关窗都会调用 `snap_now()`。它必须尊重最小化和浮动：
+    /// 否则撤销一次布局会把屏外的最小化窗口拉回桌面，或把浮动窗口塞进网格。
+    #[test]
+    fn snap_now_does_not_resurrect_minimized_or_reflow_floating() {
+        let mut d = demo_desktop();
+        minimize_window(&mut d, 0);
+        let minimized_before = d.wins[0].rect;
+        assert!(is_minimized(&d.wins[0]));
+
+        d.wins[1].floating = true;
+        d.wins[1].target = None;
+        let floating_before = d.wins[1].rect;
+
+        snap_now(&mut d, Layout::Monocle);
+        assert_eq!(d.wins[0].rect, minimized_before, "最小化窗口不能被 snap_now 拉回屏内");
+        assert!(is_minimized(&d.wins[0]));
+        assert_eq!(d.wins[1].rect, floating_before, "浮动窗口不能被 snap_now 改写矩形");
+    }
+
+
+    /// AI 的 `layout_set` 也必须走 `set_layout`：不能把最小化窗口的
+    /// `floating` 清零，否则恢复后它会被平铺回网格。
+    #[test]
+    fn layout_set_keeps_minimized_window_out_of_grid() {
+        let mut d = demo_desktop();
+        minimize_window(&mut d, 0);
+        let x_before = d.wins[0].rect.x;
+        let floating_before = d.wins[0].floating;
+        let mut u = UndoStack::new();
+        let args = serde_json::json!({ "layout": "three_col" });
+        let _ = apply_action(&mut d, "layout_set", &args, &mut u);
+        assert_eq!(d.wins[0].rect.x, x_before, "最小化窗口不能被布局操作拉回屏内");
+        assert_eq!(d.wins[0].floating, floating_before, "最小化窗口保留原布局归属");
+    }
+
+    /// “切到当前布局”不是一次状态变更：不能压一个空撤销步。
+    /// 否则用户按 Ctrl+Z 会先“撤销”一次什么都没发生的动作，看起来像撤销失灵。
+    #[test]
+    fn layout_set_to_same_layout_records_no_undo_step() {
+        let mut d = demo_desktop();
+        assert_eq!(d.layout, Layout::TwoCol);
+        let mut u = UndoStack::new();
+        let args = serde_json::json!({ "layout": "two_col" });
+        let msg = apply_action(&mut d, "layout_set", &args, &mut u).expect("应给出说明");
+        assert!(msg.for_lang(crate::i18n::Lang::Zh).contains("没有变化"), "{:?}", msg.for_lang(crate::i18n::Lang::Zh));
+        assert_eq!(u.len(), 0, "同布局不能压空撤销步");
+    }
+
+    /// 菜单切换布局与 AI/键盘走同一条可撤销路径：
+    /// 同样一个“切成三列”，从菜单点与从 Alt+3 不该得到不同的 Ctrl+Z 结果。
+    #[test]
+    fn menu_layout_change_is_undoable_and_same_layout_is_noop() {
+        let mut d = demo_desktop();
+        let before = d.layout;
+        let mut u = UndoStack::new();
+        let (_t, _r) = run_menu_item(&mut d, &mut u, 2, 1);
+        assert_eq!(d.layout, Layout::ThreeCol);
+        assert_eq!(u.len(), 1, "菜单切布局也必须记撤销步");
+
+        let msg = undo_last(&mut d, &mut u).expect("应能撤销菜单布局");
+        assert!(msg.for_lang(crate::i18n::Lang::Zh).contains("布局"));
+        assert_eq!(d.layout, before, "撤销后应回到原布局");
+
+        // 当前已经是 TwoCol，再点“两列”不应产生一个空撤销步
+        let (_t, _r) = run_menu_item(&mut d, &mut u, 2, 0);
+        assert_eq!(u.len(), 0, "同布局的菜单项不能压空撤销步");
+    }
+
+    /// 撤销“刚打开的窗口”必须认稳定 id：文件窗口进目录后标题会变，
+    /// 抬前/关窗又会让下标漂移，只按标题/下标都可能关错别的窗口。
+    #[test]
+    fn undo_opened_uses_stable_id_after_title_and_order_change() {
+        let mut d = demo_desktop();
+        let mut u = UndoStack::new();
+        let n0 = d.wins.len();
+        let args = serde_json::json!({ "app": "终端" });
+        let _ = apply_action(&mut d, "open_app", &args, &mut u);
+        let id = d.wins.last().expect("应有新窗口").id;
+        // 标题改成目录名，并把另一个窗口抬到最前，制造 id 之外的两条线索都失真
+        d.wins.last_mut().unwrap().title = "另一个目录".into();
+        activate_window(&mut d, 0);
+        let msg = undo_last(&mut d, &mut u).expect("应能撤销");
+        assert_eq!(d.wins.len(), n0, "应按 id 找到并关掉刚打开的窗口");
+        assert!(d.wins.iter().all(|w| w.id != id), "不该把别的窗口关掉");
+        assert!(msg.for_lang(crate::i18n::Lang::Zh).contains("撤销"));
+    }
+
     /// §5.1：撤销"改布局"必须连**浮动标志**一起还原。
     ///
     /// 只还原布局是不够的：正向动作会把所有窗口的 `floating` 清掉，
     /// 于是原本浮动的窗口会继续被平铺 —— 用户会认为"撤销没生效"。
+    ///
+    /// 同样不能只还原标志：从 Float 切到平铺后窗口已经被挪到网格位置，
+    /// 撤销时若不把矩形/目标/最大化恢复状态带回来，窗口会停在错误位置。
     #[test]
     fn undo_restores_layout_and_floating_flags() {
         let mut d = demo_desktop();
@@ -1041,7 +1449,7 @@ mod wayland_sync_tests {
         if let Some(w) = d.wins.first_mut() {
             w.floating = true;
         }
-        let floats_before: Vec<bool> = d.wins.iter().map(|w| w.floating).collect();
+        let floats_before: Vec<(u64, bool)> = d.wins.iter().map(|w| (w.id, w.floating)).collect();
 
         let args = serde_json::json!({ "layout": "monocle" });
         let _ = apply_action(&mut d, "layout_set", &args, &mut u);
@@ -1049,13 +1457,21 @@ mod wayland_sync_tests {
         assert!(d.wins.iter().all(|w| !w.floating), "正向动作应清掉浮动标志");
         assert_eq!(u.len(), 1);
 
+        // 撤销之前把窗口抬前，让数组下标与记录时不同：浮动标志必须按 id 还原，
+        // 不能按下标“贴”到另一个窗口上。
+        activate_window(&mut d, 0);
+
         let msg = undo_last(&mut d, &mut u).expect("应有可撤销的动作");
         assert_eq!(d.layout.label(), before, "撤销应还原布局");
-        assert_eq!(
-            d.wins.iter().map(|w| w.floating).collect::<Vec<_>>(),
-            floats_before,
-            "撤销应还原每个窗口的浮动标志"
-        );
+        for (id, was_floating) in &floats_before {
+            let now = d
+                .wins
+                .iter()
+                .find(|w| w.id == *id)
+                .map(|w| w.floating)
+                .expect("窗口不该在撤销布局时消失");
+            assert_eq!(now, *was_floating, "id={id} 的浮动标志应还原");
+        }
         assert!(
             msg.for_lang(crate::i18n::Lang::Zh).contains("布局"),
             "提示应说明撤了什么：{}",
@@ -1063,6 +1479,194 @@ mod wayland_sync_tests {
         );
         // 栈已空 → 再撤销没有可做的
         assert!(undo_last(&mut d, &mut u).is_none(), "空栈应返回 None");
+    }
+
+    /// 撤销改布局必须还原**几何**，不能只还原 floating 标志：
+    /// 从 Float 切到平铺后窗口被 `snap_now`/布局环挪到网格位置；
+    /// 只恢复标志会让它“浮动地”停在前一个布局的格子里。
+    ///
+    /// 这条同时钉住最大化恢复状态：正向 `set_layout` 会清 `restore`，
+    /// 撤销必须把 `restore`/`restore_floating` 带回来，绿灯才能回到原尺寸。
+    #[test]
+    fn undo_layout_restores_geometry_and_maximize_restore_state() {
+        let mut d = demo_desktop();
+        d.wins.truncate(2);
+        d.active = 1;
+        let mut u = UndoStack::new();
+        d.layout = Layout::TwoCol;
+        // 第一扇：用户手动摆好的浮动窗口，正在向 target 缓动。
+        d.wins[0].floating = true;
+        d.wins[0].rect = Rect { x: 321, y: 222, w: 500, h: 333 };
+        d.wins[0].target = Some(Rect { x: 400, y: 250, w: 600, h: 400 });
+        // 第二扇：最大化态（floating=true + restore 记住原矩形）。
+        d.wins[1].floating = true;
+        d.wins[1].rect = Rect { x: 16, y: 48, w: 1200, h: 700 };
+        d.wins[1].restore = Some(Rect { x: 200, y: 100, w: 700, h: 500 });
+        d.wins[1].restore_floating = false;
+        let before: Vec<(u64, Rect, Option<Rect>, bool, Option<Rect>, bool)> = d
+            .wins
+            .iter()
+            .map(|w| (w.id, w.rect, w.target, w.floating, w.restore, w.restore_floating))
+            .collect();
+
+        let args = serde_json::json!({ "layout": "float" });
+        let _ = apply_action(&mut d, "layout_set", &args, &mut u);
+        assert_eq!(d.layout, Layout::Float);
+        assert!(d.wins.iter().all(|w| !w.floating), "正向动作应清掉浮动标志");
+        assert!(
+            d.wins.iter().all(|w| w.restore.is_none()),
+            "正向动作应清掉最大化恢复状态"
+        );
+
+        let msg = undo_last(&mut d, &mut u).expect("应有可撤销的布局动作");
+        assert!(msg.for_lang(crate::i18n::Lang::Zh).contains("布局"));
+        for (id, rect, target, floating, restore, restore_floating) in before {
+            let w = d.wins.iter().find(|w| w.id == id).expect("窗口不该消失");
+            assert_eq!(w.rect, rect, "id={id} 的矩形必须回到撤销前的位置");
+            assert_eq!(w.target, target, "id={id} 的动画目标也要还原");
+            assert_eq!(w.floating, floating, "id={id} 的浮动归属必须还原");
+            assert_eq!(w.restore, restore, "id={id} 的最大化恢复矩形必须还原");
+            assert_eq!(w.restore_floating, restore_floating, "id={id} 的恢复归属必须还原");
+        }
+    }
+
+    /// 菜单「关闭窗口」与红灯/Ctrl+W 必须同语义：
+    /// 窗口进“最近关闭”托盘（活会话不释放），并记一步 Ctrl+Z 可撤销。
+    #[test]
+    fn menu_close_keeps_window_in_tray_and_is_undoable() {
+        let mut d = demo_desktop();
+        d.wins.truncate(2);
+        d.active = 1;
+        let mut u = UndoStack::new();
+        let id = d.wins[1].id;
+        let (_toast, _reply) = run_menu_item(&mut d, &mut u, 0, 1);
+        assert_eq!(d.wins.len(), 1, "菜单关窗应真的关掉当前窗口");
+        assert_eq!(u.closed.len(), 1, "被关的窗口应进托盘，而不是被释放");
+        assert_eq!(u.closed[0].id, id, "托盘里应是同一扇窗口");
+        assert_eq!(u.len(), 1, "应记录一步可撤销");
+
+        let msg = undo_last(&mut d, &mut u).expect("应能撤销菜单关窗");
+        assert!(msg.for_lang(crate::i18n::Lang::Zh).contains("重新打开"));
+        assert_eq!(d.wins.len(), 2);
+        assert!(d.wins.iter().any(|w| w.id == id), "撤销应放回同一扇窗口");
+    }
+
+    /// 菜单关**最后一个**窗口也要与红灯/Ctrl+W 一致：允许关到空桌面，
+    /// 且同样可撤销。旧实现要求“至少保留一个”，换个关窗入口就得到不同结果。
+    #[test]
+    fn menu_close_can_close_last_window_and_undo_it() {
+        let mut d = demo_desktop();
+        d.wins.truncate(1);
+        d.active = 0;
+        let mut u = UndoStack::new();
+        let id = d.wins[0].id;
+        let (_toast, _reply) = run_menu_item(&mut d, &mut u, 0, 1);
+        assert!(d.wins.is_empty(), "菜单应允许关掉最后一个窗口");
+        assert_eq!(u.closed.len(), 1);
+        let _ = undo_last(&mut d, &mut u).expect("应能撤销");
+        assert_eq!(d.wins.len(), 1);
+        assert_eq!(d.wins[0].id, id);
+    }
+
+    /// 窗口已满 8 个时撤销关窗会被拒绝；**这一步必须留在栈顶**，
+    /// 否则用户关掉一扇窗腾出位置后，Ctrl+Z 会跳过这次关闭去撤销更早的动作。
+    #[test]
+    fn failed_undo_close_stays_on_stack_for_retry() {
+        let mut d = demo_desktop();
+        while d.wins.len() < 8 {
+            let _ = open_app(&mut d, 0);
+        }
+        assert_eq!(d.wins.len(), 8, "先把窗口开满");
+        let mut u = UndoStack::new();
+        let idx = d.active;
+        let (at, _closed_toast, win) = close_window(&mut d, idx).expect("应关掉一扇窗口");
+        let id = win.id;
+        let title = win.title.clone();
+        let _ = u.keep_closed(win);
+        u.push(UndoStep::ClosedWindow { at, id, title });
+        assert_eq!(d.wins.len(), 7);
+        assert_eq!(u.len(), 1);
+
+        // 再开一扇到 8：第一次撤销被窗口上限拒绝
+        let _ = open_app(&mut d, 0);
+        assert_eq!(d.wins.len(), 8);
+        let msg = undo_last(&mut d, &mut u).expect("被拒绝也应给出说明");
+        assert!(msg.for_lang(crate::i18n::Lang::Zh).contains("上限"));
+        assert_eq!(d.wins.len(), 8, "被拒绝时不能真的塞进第 9 个窗口");
+        assert_eq!(u.len(), 1, "被拒绝的撤销步必须放回栈顶，不能静默丢失");
+        assert_eq!(u.closed.len(), 1, "被拒绝的窗口必须留在托盘，不能释放");
+
+        // 腾出一个位置后，同一步应当还能重试成功
+        d.wins.pop();
+        d.active = d.wins.len().saturating_sub(1);
+        let msg = undo_last(&mut d, &mut u).expect("重试应成功");
+        assert!(msg.for_lang(crate::i18n::Lang::Zh).contains("重新打开"));
+        assert_eq!(d.wins.len(), 8);
+        assert!(d.wins.iter().any(|w| w.id == id), "重试应放回同一扇窗口");
+        assert!(u.closed.is_empty(), "成功后托盘应清空该窗口");
+    }
+
+    /// 撤销是全局 Ctrl+Z，但窗口属于各自的虚拟桌面：
+    /// 在桌面 2 按 Ctrl+Z 不能把桌面 1 关掉的窗口塞进桌面 2。跨桌面时如实拒绝，
+    /// 并把这一步留在栈顶；切回原桌面后仍能撤销。
+    #[test]
+    fn undo_refuses_step_from_another_space_and_keeps_it_for_retry() {
+        let mut d = demo_desktop();
+        let mut u = UndoStack::new();
+        let mut sp: spaces::Spaces<draw::Win> = spaces::Spaces::new();
+        let idx = d.active;
+        let (at, _toast, win) = close_window(&mut d, idx).expect("应关掉一扇窗口");
+        let id = win.id;
+        let title = win.title.clone();
+        let _ = u.keep_closed(win);
+        u.push(UndoStep::ClosedWindow { at, id, title });
+        let n_after_close = d.wins.len();
+
+        assert!(sp.switch(1, &mut d.wins, &mut d.active));
+        u.current_space = sp.current();
+        let wins_on_space1 = d.wins.len();
+        let msg = undo_last(&mut d, &mut u).expect("应给出拒绝说明");
+        assert!(msg.for_lang(crate::i18n::Lang::Zh).contains("另一个桌面"));
+        assert_eq!(d.wins.len(), wins_on_space1, "被拒绝的撤销不能改动当前桌面");
+        assert_eq!(u.len(), 1, "跨桌面的撤销步必须留在栈里");
+        assert_eq!(u.closed.len(), 1, "窗口必须留在托盘里");
+
+        assert!(sp.switch(0, &mut d.wins, &mut d.active));
+        u.current_space = sp.current();
+        assert_eq!(d.wins.len(), n_after_close, "切回来应看到原来的窗口");
+        let msg = undo_last(&mut d, &mut u).expect("切回原桌面后应能撤销");
+        assert!(msg.for_lang(crate::i18n::Lang::Zh).contains("重新打开"));
+        assert!(d.wins.iter().any(|w| w.id == id), "应放回同一扇窗口");
+        assert_eq!(u.closed.len(), 0);
+    }
+
+    /// 设置窗口必须停在浮动 AI 条上方，而不是压在全局输入框上。
+    ///
+    /// round7 的 720×552 在 800 高屏上留 44px，但把侧栏压到了 17–21px 行高；
+    /// 直接抬到 620 会盖住 AI 条（AI 条顶端 = 屏高 − BOTTOM_DOCK − AI_BAR_H − INSET_SM）。
+    /// 这里锁住"高度上限来自 AI 条，而不是拍一个固定数"。
+    #[test]
+    fn settings_window_clears_the_ai_bar() {
+        let mut d = demo_desktop();
+        let mut u = UndoStack::new();
+        let _ = apply_action(&mut d, "open_app", &serde_json::json!({ "app": "设置" }), &mut u);
+        let w = d
+            .wins
+            .iter()
+            .find(|w| matches!(w.kind, crate::draw::WinKind::Settings))
+            .expect("设置窗口应已打开");
+        let ai_top = d.screen.1
+            - draw::theme::metric::BOTTOM_DOCK
+            - draw::theme::size::px(draw::theme::size::AI_BAR_H)
+            - draw::theme::size::px(draw::theme::size::INSET_SM);
+        assert!(
+            w.rect.y + w.rect.h <= ai_top - 8,
+            "设置窗口底边 {} 压到 AI 条（顶端 {}，需留 8px）；窗口 {:?}",
+            w.rect.y + w.rect.h,
+            ai_top,
+            w.rect
+        );
+        assert!(w.rect.h >= 540, "760 高屏下不应再缩回 552 以下：{:?}", w.rect);
     }
 
     /// §5.1：撤销"开窗"必须关掉**刚打开的那个**。
@@ -1101,6 +1705,7 @@ mod wayland_sync_tests {
         let _ = apply_action(&mut d, "layout_set", &args, &mut u);
         let layout_after_change = d.layout.label();
         let wins_before = d.wins.len();
+        let closed_id = d.wins[d.active].id;
         let _ = apply_action(&mut d, "close_active", &serde_json::json!({}), &mut u);
         assert_eq!(u.len(), 2);
         assert_eq!(d.wins.len(), wins_before - 1, "关窗确实关掉了一个窗口");
@@ -1114,6 +1719,10 @@ mod wayland_sync_tests {
             msg.text()
         );
         assert_eq!(d.wins.len(), wins_before, "窗口应当回来了");
+        assert!(
+            d.wins.iter().any(|w| w.id == closed_id),
+            "撤销应当放回**同一个**窗口（id 不能变）"
+        );
         assert!(
             u.closed.is_empty(),
             "托盘里那个窗口应当被取走（不能留在托盘里越积越多）"
@@ -1133,13 +1742,13 @@ mod wayland_sync_tests {
     fn undo_stack_is_bounded() {
         let mut u = UndoStack::new();
         for i in 0..(UNDO_CAP + 5) {
-            u.push(UndoStep::OpenedWindow(i));
+            u.push(UndoStep::OpenedWindow { idx: i, id: i as u64, title: format!("w{i}") });
         }
         assert_eq!(u.len(), UNDO_CAP, "栈不得超过上限");
         // 弹出顺序 = 从新到旧：第一个弹出的是最新压入的，最后一个是最早留下的
         let mut popped = Vec::new();
-        while let Some(UndoStep::OpenedWindow(i)) = u.pop() {
-            popped.push(i);
+        while let Some(UndoStep::OpenedWindow { idx, .. }) = u.pop() {
+            popped.push(idx);
         }
         assert_eq!(popped.len(), UNDO_CAP, "应恰好弹出上限那么多步");
         assert_eq!(popped[0], UNDO_CAP + 5 - 1, "最新的应在栈顶（先弹出）");
