@@ -75,9 +75,26 @@ jobs:
         with:
           python-version: "3.11"
 
-      # E4：文档/站点/发布事实聚合门禁。--offline 跳过线上站点巡检；
-      # release-readiness 在干净 checkout（无 ISO）上按脚本自身语义判红，
-      # 不在这里吞掉——红灯即提示需要先构建 / 挂上 ISO artifact。
+      # 干净 checkout 里没有 ISO，而 `release-readiness` 要验证的正是「发布出去的那份
+      # 镜像」：大小、SHA256、offset 510 的 isohybrid 签名。此前这里每次必红
+      # （从 4c3e801 起长期红），红灯变成噪音，CI 信号等于失效。
+      # 现在按 site/release.json 的 tag/asset 把已发布资产取回来再验 —— 验的还是发布物本身，
+      # 不是本地随手构建的东西。
+      - name: 取回 release.json 声明的已发布 ISO
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=$(python -c "import json;print(json.load(open('site/release.json'))['tag'])")
+          asset=$(python -c "import json;print(json.load(open('site/release.json'))['asset'])")
+          echo "tag=$tag asset=$asset"
+          mkdir -p dist
+          curl -fSL --retry 4 --retry-delay 2 --connect-timeout 30 --max-time 600 \
+            -o "dist/$asset" \
+            "https://github.com/${GITHUB_REPOSITORY}/releases/download/$tag/$asset"
+          ls -l "dist/$asset"
+
+      # E4：文档/站点/发布事实聚合门禁。--offline 跳过线上站点巡检。
+      # ISO 已在上一取得，`release-readiness` 会按 asset 名精确匹配它（不再拿别的镜像顶替）。
       - name: 跑离线发布门禁
         shell: bash
         run: |
