@@ -37,16 +37,26 @@ def sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def find_iso() -> Path | None:
-    candidates = [ROOT / "aetheros-0.1-amd64.iso"]
-    for d in (ROOT / "dist", ROOT / "dist" / "archive"):
-        if d.is_dir():
-            candidates.extend(sorted(d.glob("*.iso")))
-    existing = [p for p in candidates if p.is_file()]
-    if not existing:
-        return None
-    # 优先根目录的“当前产物”，否则选最新的文件
-    return max(existing, key=lambda p: (p.parent == ROOT, p.stat().st_mtime))
+def find_iso(asset: str | None = None) -> Path | None:
+    """找待检查的 ISO。
+
+    本函数此前是"目录里任意一个 *.iso 取最新那个"，于是 `dist/` 里躺过三份
+    镜像时会**随手拿一份去和 release.json 比**：既是误判（拿未 isohybrid 的旧镜像
+    报 `offset 510 = 0000`），也可能误绿（恰好拿中同名的另一份构建）。
+    现在优先精确匹配 release.json 声明的 `asset` 文件名；匹配不到就返回 None，
+    由调用方如实说明"缺的是哪一份"，而不是用别的文件顶替。
+    """
+    dirs = [ROOT, ROOT / "dist", ROOT / "dist" / "archive", ROOT / "dist" / "candidate"]
+    if asset:
+        for d in dirs:
+            p = d / asset
+            if p.is_file():
+                return p
+    # 兼容旧布局：根目录的固定名产物（发布前手搓的那份）
+    legacy = ROOT / "aetheros-0.1-amd64.iso"
+    if legacy.is_file():
+        return legacy
+    return None
 
 
 def main() -> int:
@@ -73,9 +83,12 @@ def main() -> int:
         add(f"release/site {key}", str(rv) == str(dv),
             f"release={rv!r} site={dv!r}")
 
-    iso = args.iso or find_iso()
+    iso = args.iso or find_iso(release.get("asset"))
     if iso is None or not iso.is_file():
-        add("ISO 文件", False, "找不到 ISO；用 --iso 指定或先构建")
+        want = release.get("asset", "（release.json 未声明 asset）")
+        add("ISO 文件", False,
+            f"本地没有 release.json 声明的那份镜像：{want}；"
+            f"用 --iso 指定、或重新构建、或从 Release 下载该资产")
         iso = None
     else:
         size = iso.stat().st_size
