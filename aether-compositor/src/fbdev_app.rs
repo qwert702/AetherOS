@@ -37,6 +37,9 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
     // 之后由 refresh_apps_throttled 每 ~3 秒重扫 —— 这样"让 AI 装一个应用"之后，
     // Dock 上会自己冒出来，不必重启合成器。
     renderer.installed_apps = load_installed_apps(&apps_root());
+    // 商店目录也只在启动时读一次；进页面/点“重新扫描”才会再读。
+    // 这样应用商店不是空壳，第一次打开就有内容。
+    renderer.store.refresh(&crate::store::catalog_dir(), &apps_root());
     let mut last_apps_scan = Instant::now();
     let (input_tx, input_rx) = mpsc::channel();
     input::spawn(input_tx);
@@ -53,9 +56,22 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
     let mut mouse_down = false;
     // 本帧待处理的点击（按下-抬起可能同帧到达）
     let mut click_pending = false;
+    let mut press_at = (0.0f32, 0.0f32);
     let mut drag: Option<(usize, f32, f32)> = None;
+    // 与预览路径同一条吸附门禁：标题栏可能一开始就落在吸附区
+    //（设置窗口 y=32..70 正好在 top 区），普通点击不能被当成拖到顶部。
+    let mut drag_origin = (0.0f32, 0.0f32);
+    let mut drag_moved = false;
+    // 标题栏/终端内容按下后原地松手（没有真正拖动）算一次点击，而不是一次拖拽。
+    // 否则三键/标题栏上的点击会被 `was_drag` 吃掉 —— 真机上窗口按钮会完全失灵。
+    // 这个标志还负责在松手时压掉窗口边缘的缩放判定。
+    let mut suppress_edge_on_click_release = false;
     // 缩放中的窗口：(索引, 边, 按下时的原始矩形)
     let mut resize: Option<(usize, Edge, draw::Rect)> = None;
+    // 与预览路径同一道门禁：只有在边缘真的移动超过阈值才进入缩放，
+    // 否则“按下-原地松手”会让窗口脱离平铺并丢掉最大化恢复状态。
+    let mut resize_origin: Option<(f32, f32)> = None;
+    let mut resize_moved = false;
     // 终端拖选是否已经开始：和 `drag` 一样是**持续手势**，只在按下时启动，
     // 松手结束 —— 不能拿 `focused_terminal && mouse_down` 当状态，否则终端
     // 窗口的标题栏和关闭按钮会被拖选分支吃掉。
@@ -171,16 +187,24 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
             }
             // §5.5：命令面板是**模态**的 —— 打开期间所有按键都归它，
             // 未识别的键也**吞掉**（否则 Ctrl+K 打开面板后按 w 会把背后的窗口关掉）。
-            if matches!(route, KeyRoute::Palette) {
-                match crate::palette::handle_key(&mut renderer.palette, &palette_key_of(&ev)) {
-                    crate::palette::PaletteAction::Run(target) => {
-                        // 先关面板再执行：执行可能开窗口/切页，留着面板会挡住结果
-                        renderer.palette.close();
-                        run_palette_target(&mut desktop, &mut renderer, target, &mut toast);
+            //
+            // 但**指针事件要放行**：`palette_hit` 与"点面板外关闭"都在 MouseUp
+            // 分支里，若这里连 MouseUp 也 `continue`，面板就永远点不到也点不关。
+            // MouseMove 也必须放行，否则面板一开鼠标就冻住。Wheel 仍归面板吞掉。
+            if matches!(route, KeyRoute::Palette) && !palette_pointer_passthrough(&ev) {
+                // 不归面板的事件必须**保持面板打开并吞掉**。以前 `palette_key_of`
+                // 把未识别事件兜底成 Escape，于是鼠标移动/按下、Shift、F1 都会关面板。
+                if let Some(key) = palette_key_of(&ev) {
+                    match crate::palette::handle_key(&mut renderer.palette, &key) {
+                        crate::palette::PaletteAction::Run(target) => {
+                            // 先关面板再执行：执行可能开窗口/切页，留着面板会挡住结果
+                            renderer.palette.close();
+                            run_palette_target(&mut desktop, &mut renderer, target, &mut toast);
+                        }
+                        crate::palette::PaletteAction::Close => renderer.palette.close(),
+                        // Handled / Ignored 都是"吞掉"
+                        _ => {}
                     }
-                    crate::palette::PaletteAction::Close => renderer.palette.close(),
-                    // Handled / Ignored 都是"吞掉"
-                    _ => {}
                 }
                 continue;
             }
@@ -213,14 +237,6 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                     let spd = renderer.settings.mouse_speed_pct as f32 / 100.0;
                     mouse.0 = (mouse.0 + dx as f32 * spd).clamp(0.0, (w - 1) as f32);
                     mouse.1 = (mouse.1 + dy as f32 * spd).clamp(0.0, (h - 1) as f32);
-                {
-                    use std::sync::atomic::{AtomicU64, Ordering};
-                    static N: AtomicU64 = AtomicU64::new(0);
-                    let n = N.fetch_add(1, Ordering::Relaxed) + 1;
-                    if n <= 5 || n % 100 == 0 {
-                        eprintln!("[cursor] REL 第 {n} 次：({:.0},{:.0}) +({dx},{dy}) 屏 {w}x{h}", mouse.0, mouse.1);
-                    }
-                }
                 }
                 // 绝对指针（USB 手写板）：按设备量程线性映射到屏幕像素。
                 // 量程退化（max<=min）直接忽略 —— 不做除零。
@@ -232,17 +248,14 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                             .clamp(0.0, (w - 1) as f32);
                         mouse.1 = ((y - min_y) as f32 / span_y * (h - 1) as f32)
                             .clamp(0.0, (h - 1) as f32);
-                        {
-                            use std::sync::atomic::{AtomicU64, Ordering};
-                            static N: AtomicU64 = AtomicU64::new(0);
-                            let n = N.fetch_add(1, Ordering::Relaxed) + 1;
-                            if n <= 5 || n % 100 == 0 {
-                                eprintln!("[cursor] ABS 第 {n} 次：({:.0},{:.0}) 屏 {w}x{h}", mouse.0, mouse.1);
-                            }
-                        }
                     }
                 }
-                input::UiEvent::MouseDown => mouse_down = true,
+                input::UiEvent::MouseDown => {
+                    mouse_down = true;
+                    // 记录按下点：松手若已离开这个点太远，就不是一次点击，
+                    // 不能拿松手坐标去命中 Dock/菜单/窗口三键（拖到别处会误触）。
+                    press_at = (mouse.0, mouse.1);
+                }
                 input::UiEvent::Wheel { dy } => {
                     // P1：滚轮此前**完全没有映射**（长列表只能一页页翻）。
                     // 归"当前活动窗口"的内容：文件网格滚动。
@@ -258,9 +271,13 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                             .clamp(0, max);
                     } else {
                         let active_win = desktop.wins.get(desktop.active);
-                        let active_is_settings = active_win
-                            .map(|x| matches!(&x.kind, crate::draw::WinKind::Settings))
+                        let pointer_over_active = active_win
+                            .map(|w| !is_minimized(w) && w.rect.contains(mouse.0, mouse.1))
                             .unwrap_or(false);
+                        let active_is_settings = pointer_over_active
+                            && active_win
+                                .map(|x| matches!(&x.kind, crate::draw::WinKind::Settings))
+                                .unwrap_or(false);
                         if active_is_settings {
                             let viewport_h = active_win
                                 .map(|w| (w.rect.h - draw::theme::metric::TITLE_H - 2).max(0))
@@ -269,10 +286,25 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                             renderer.settings_scroll = (renderer.settings_scroll
                                 - dy * widgets::WHEEL_LINES as i32 * draw::theme::size::px(16))
                                 .clamp(0, max_scroll);
+                        } else if pointer_over_active
+                            && active_win
+                                .map(|x| matches!(&x.kind, crate::draw::WinKind::Preview))
+                                .unwrap_or(false)
+                        {
+                            // 预览正文：滚轮按行滚动（PageUp/Down 之外的第二条路）
+                            if let Some((scroll, total, visible)) = focused_preview(&mut desktop) {
+                                scroll.clamp(total, visible);
+                                scroll.line(
+                                    -(dy as isize) * widgets::WHEEL_LINES as isize,
+                                    total,
+                                    visible,
+                                );
+                            }
                         } else {
-                            let active_is_files = active_win
-                                .map(|x| matches!(&x.kind, crate::draw::WinKind::Files))
-                                .unwrap_or(false);
+                            let active_is_files = pointer_over_active
+                                && active_win
+                                    .map(|x| matches!(&x.kind, crate::draw::WinKind::Files))
+                                    .unwrap_or(false);
                             if active_is_files {
                                 desktop.scroll = widgets::scroll_apply(
                                     desktop.scroll,
@@ -287,16 +319,32 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                 }
                 input::UiEvent::MouseUp => {
                     mouse_down = false;
+                    // 终端拖选结束：如果指针已经移出终端正文，松手时不能再按边缘缩放。
+                    // 这个标记必须在这里（按下时设置的标记活不到松手，见下面）。
+                    if term_dragging {
+                        suppress_edge_on_click_release = true;
+                    }
                     term_dragging = false;
-                let was_drag = drag.is_some();
+                let had_drag = drag.is_some();
+                // 只有**真的移动过**才算拖拽；按下即松手要留给三键/标题栏点击。
+                // 没有起拖的普通按压也要求松手点别离按下点太远：
+                // 从桌面空白拖到 Dock 再松手不能当成点了 Dock。
+                let press_moved =
+                    (mouse.0 - press_at.0).abs() + (mouse.1 - press_at.1).abs() > 4.0;
+                let was_drag =
+                    drag_counts_as_gesture(had_drag, drag_moved) || press_moved;
+                if had_drag && !drag_moved {
+                    suppress_edge_on_click_release = true;
+                }
                 if let Some((i, _, _)) = drag.take() {
-                    if snap_zone != layout::Snap::None {
+                    if drag_moved && snap_zone != layout::Snap::None {
                         if let Some(win) = desktop.wins.get_mut(i) {
                             win.target = Some(layout::rect(snap_zone, layout::work_area(w, h)));
                             push_toast(&mut toast, &mut renderer.notifs, toast_msg_lang(|l| snap_zone.label_in(l).to_string()), notifications::Kind::Info);
                         }
                     }
                 }
+                    drag_moved = false;
                     snap_zone = layout::Snap::None;
                     // 非拖拽的按下-抬起 = 一次点击。QMP/真机都可能把 down+up
                     // 打进同一批事件，在帧间锁存，否则快速点击会被吞掉。
@@ -328,6 +376,10 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                                 renderer.palette.close();
                                 run_palette_target(&mut desktop, &mut renderer, target, &mut toast);
                             }
+                        } else if renderer.palette.open {
+                            // 命令面板是模态覆盖层：点面板外只关闭它，不把点击漏给底层窗口。
+                            // 否则点一下空白处会顺手抬升/拖动背后的窗口，面板却还开着。
+                            renderer.palette.close();
                         } else {
                             click_pending = true;
                         }
@@ -343,6 +395,13 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                     match input::super_intent(c, shift, spaces.count()) {
                         // 锁屏：最高优先级（顺序由 `super_intent` 的测试守着）
                         input::SuperIntent::Lock => {
+                            // 锁屏会吞掉后续鼠标事件；必须结束当前手势，
+                            // 否则解锁后第一次按下会拿旧起点把窗口瞬移。
+                            drag = None;
+                            resize = None;
+                            drag_moved = false;
+                            term_dragging = false;
+                            snap_zone = layout::Snap::None;
                             renderer.lock.lock();
                             tty_log("屏幕已锁定（Super+L）");
                         }
@@ -351,7 +410,14 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                             // 窗口数组变了：拖拽与吸附预览必须一起清掉
                             //（那些状态属于上一个空间的窗口 —— 与关窗同一类问题）
                             if spaces.move_active(i, &mut desktop.wins, &mut desktop.active) {
+                                // 搬走窗口后 active 可能落到一个已最小化的窗口
+                                focus_topmost_visible(&mut desktop);
+                                let active = desktop.active;
+                                activate_window(&mut desktop, active);
                                 drag = None;
+                                resize = None;
+                                drag_moved = false;
+                                term_dragging = false;
                                 snap_zone = layout::Snap::None;
                                 push_toast(
                                     &mut toast,
@@ -371,7 +437,18 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                         // 切到第 N 个桌面
                         input::SuperIntent::SwitchSpace(i) => {
                             if spaces.switch(i, &mut desktop.wins, &mut desktop.active) {
+                                // 撤销栈是全局的：先同步当前桌面号，之后压入的每一步
+                                // 才会带上正确的归属章，Ctrl+Z 也不会跨桌面乱套。
+                                undo.current_space = spaces.current();
+                                // 切回来时若焦点窗口还最小化着，焦点交给可见窗口，
+                                // 否则键盘会继续送进幕后（用户以为卡死）。
+                                focus_topmost_visible(&mut desktop);
+                                let active = desktop.active;
+                                activate_window(&mut desktop, active);
                                 drag = None;
+                                resize = None;
+                                drag_moved = false;
+                                term_dragging = false;
                                 snap_zone = layout::Snap::None;
                                 // 自检：切完之后"当前空间那一格必须是空的"（不变量）。
                                 // 只在调试构建里查，代价为零；真出问题时能立刻指出是哪一步破坏的。
@@ -514,14 +591,29 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                 input::UiEvent::LayoutKey(n) => {
                     // `layout::for_key` 是**纯函数**（有单测）：越界/0 都不 panic，
                     // 且与 `Layout::ALL` 同源 —— 见它的注释（批次 AP-1）
-                    if let Some(msg) = set_layout(&mut desktop, layout::for_key(n)) {
-                        push_toast(&mut toast, &mut renderer.notifs, msg, notifications::Kind::Info);
+                    let lay = layout::for_key(n);
+                    // 键盘与菜单、AI 一样记撤销步：不能只有某个入口改布局可撤销。
+                    if record_layout_change(&mut undo, &desktop, lay) {
+                        if let Some(msg) = set_layout(&mut desktop, lay) {
+                            // 切布局会重排窗口目标；正在拖拽/缩放的手势必须结束
+                            drag = None;
+                            resize = None;
+                            drag_moved = false;
+                            snap_zone = layout::Snap::None;
+                            push_toast(&mut toast, &mut renderer.notifs, msg, notifications::Kind::Info);
+                        }
                     }
                 }
                 input::UiEvent::Ctrl(c, shift) => {
                     // §5.1 撤销：`Ctrl+Z` 在这里直接处理（不进 `apply_ctrl` ——
                     // 撤销要访问撤销栈，而 `apply_ctrl` 的签名里没有它）
                     if c == 'z' && !shift {
+                        // 撤销可能增删/重排窗口：先放弃当前手势，避免失效下标
+                        drag = None;
+                        resize = None;
+                        drag_moved = false;
+                        term_dragging = false;
+                        snap_zone = layout::Snap::None;
                         if let Some(msg) = undo_last(&mut desktop, &mut undo) {
                             push_toast(&mut toast, &mut renderer.notifs, msg, notifications::Kind::Info);
                         }
@@ -531,6 +623,12 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                     // 打开时**快照**三个来源（应用 / 设置页 / 当前目录条目）：
                     // 面板开着的时候文件列表变了，也不该让候选在脚下变动。
                     if c == 'k' && !shift {
+                        // 面板是模态覆盖层：打开时结束当前手势，避免鼠标还在拖窗口
+                        drag = None;
+                        resize = None;
+                        drag_moved = false;
+                        term_dragging = false;
+                        snap_zone = layout::Snap::None;
                         let items = palette_items(&desktop);
                         renderer.palette.open_with(items);
                         continue;
@@ -542,14 +640,17 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                     let closed = matches!(intent, CtrlIntent::CloseWindow);
                     match apply_ctrl(&mut desktop, c, shift) {
                         CtrlOutcome::Closed { at, message, win } => {
-                            // 关窗改动了窗口数组：拖拽与吸附预览必须清掉
+                            // 关窗改动了窗口数组：拖拽/缩放/吸附预览必须清掉
                             drag = None;
+                            resize = None;
+                            drag_moved = false;
                             snap_zone = layout::Snap::None;
                             // §5.1：窗口进"最近关闭"托盘（**不释放**），并记一步可撤销。
                             // 托盘满时最旧的那个被丢 —— 它那一步撤销会如实报"无法撤销"。
                             let title = win.title.clone();
+                            let id = win.id;
                             let _ = undo.keep_closed(*win);
-                            undo.push(UndoStep::ClosedWindow { at, title });
+                            undo.push(UndoStep::ClosedWindow { at, id, title });
                             push_toast(
                                 &mut toast,
                                 &mut renderer.notifs,
@@ -560,6 +661,8 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                         CtrlOutcome::Message(msg) => {
                             if closed {
                                 drag = None;
+                                resize = None;
+                                drag_moved = false;
                                 snap_zone = layout::Snap::None;
                             }
                             push_toast(&mut toast, &mut renderer.notifs, msg, notifications::Kind::Info);
@@ -883,11 +986,27 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                     ai_reply = Some((format!("⚠ {text}"), draw::BubbleKind::Ai, Instant::now()));
                 }
                 AiEvent::Action(name, args) => {
+                    // 这些动作会增删/重排窗口：正在拖拽或缩放时的下标会失效，
+                    // 必须在应用动作前放弃手势，避免下一次 MouseMove 作用到别的窗口。
+                    if matches!(name.as_str(), "open_app" | "close_active" | "layout_set") {
+                        drag = None;
+                        resize = None;
+                        drag_moved = false;
+                        term_dragging = false;
+                        snap_zone = layout::Snap::None;
+                    }
                     if let Some(msg) = apply_action(&mut desktop, &name, &args, &mut undo) {
                         push_toast(&mut toast, &mut renderer.notifs, toast_msg_1("Aether 执行 · {}", "Aether ran · {}", msg.text()), notifications::Kind::Info);
                     }
                 }
                 AiEvent::Confirm(req) => {
+                    // 确认弹窗是模态：出现时结束正在进行的拖拽/缩放，
+                    // 否则松手会继续把窗口拖到弹窗底下。
+                    drag = None;
+                    resize = None;
+                    drag_moved = false;
+                    term_dragging = false;
+                    snap_zone = layout::Snap::None;
                     tty_log(&format!("权限确认请求: {} L{}", req.tool, req.level));
                     thinking = false;
                     confirm = Some((*req, String::new()));
@@ -963,10 +1082,11 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
         }
 
         // ---- 3. 鼠标交互 ----
-        let press = mouse_down || click_pending;
+        // 模态弹窗/向导都只在按下边沿执行：`mouse_down` 是电平，按住会每帧
+        // 重复检查（回显不匹配时曾连续弹 toast）。
         // 3.0 权限确认弹窗是模态，独占命中（允许一次 / 拒绝）
         if confirm.is_some() {
-            if press {
+            if click_pending {
                 let hit = renderer
                     .confirm_buttons
                     .iter()
@@ -994,7 +1114,7 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                 }
             }
         } else if installer.open {
-            if press && !installer.running {
+            if click_pending && !installer.running {
                 if renderer.installer_close.contains(mouse.0, mouse.1) {
                     // 关闭向导：Esc 之外的**可见**入口（用户反馈"点开就关不掉"）
                     installer.open = false;
@@ -1064,8 +1184,18 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                         let cur = spaces.current();
                         if spaces.remove_space(cur, &mut desktop.wins, &mut desktop.active) {
                             renderer.space_count = spaces.count();
-                            // 窗口数组与当前空间都变了：拖拽与吸附预览必须一起清掉
+                            // 删除桌面可能让 current 前移（删的是当前桌面之前的空桌面），
+                            // 撤销栈的归属章必须跟着更新。
+                            undo.current_space = spaces.current();
+                            // 删除当前空桌面会切到另一个空间：焦点仍需落在最上层可见窗口
+                            focus_topmost_visible(&mut desktop);
+                            let active = desktop.active;
+                            activate_window(&mut desktop, active);
+                            // 窗口数组与当前空间都变了：拖拽/缩放/吸附预览必须一起清掉
                             drag = None;
+                            resize = None;
+                            drag_moved = false;
+                            term_dragging = false;
                             snap_zone = layout::Snap::None;
                             push_toast(
                                 &mut toast,
@@ -1096,16 +1226,52 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
             // 桌面图标：打开对应应用。
             // **必须用一次性信号 `click_pending`，不能用 `press`（= mouse_down || click_pending）**：
             // `mouse_down` 是电平信号，按住期间每帧为真 —— 曾经导致"点一下文件图标弹出一大堆窗口"。
-        } else if mouse_down || click_pending {
+        } else if (mouse_down || click_pending)
+            // 命令面板/安装向导是模态覆盖层：按下时不能把事件漏给底层窗口拖动/抬升。
+            && !renderer.setup.open
+            && !renderer.palette.open
+        {
+            // Dock 与菜单栏是覆盖层：焦点/边缘判定不能被底下窗口抢走
+            let over_dock = renderer.dock_icons.iter().any(|r| r.contains(mouse.0, mouse.1));
+            let over_dropdown = renderer
+                .dropdown
+                .as_ref()
+                .map(|(items, _)| items.iter().any(|r| r.contains(mouse.0, mouse.1)))
+                .unwrap_or(false);
+            // 终端正文属于内容区，不是窗口边缘；即使按下-抬起同帧也不能在松手时起缩放
+            let over_terminal = focused_terminal(&desktop)
+                && active_term_contains(&desktop, tr.as_ref(), mouse.0, mouse.1);
+            // 边缘缩放只在**按住**时起。`click_pending` 是松手信号：如果松手也走
+            // 这里，`begin_resize` 会在 MouseUp 之后重新把 `resize` 装上，
+            // 下一次在任意位置按下都会拿旧窗口/旧边继续缩放（点一下边缘就“粘住”）。
+            let edge_hit = if !mouse_down
+                || suppress_edge_on_click_release
+                || over_terminal
+                || mouse.1 < layout::TOP_BAR as f32
+                || over_dock
+                || over_dropdown
+            {
+                None
+            } else {
+                topmost_edge(&desktop, mouse.0, mouse.1)
+            };
             if let Some((idx, edge, orig)) = resize {
                 if mouse_down {
-                    if let Some(w) = desktop.wins.get_mut(idx) {
-                        apply_resize(w, edge, orig, mouse.0, mouse.1);
-                    } else {
-                        resize = None; // 窗口被关掉了
+                    let started = resize_origin.unwrap_or((mouse.0, mouse.1));
+                    if resize_moved || resize_should_apply(started, (mouse.0, mouse.1)) {
+                        resize_moved = true;
+                        if let Some(w) = desktop.wins.get_mut(idx) {
+                            apply_resize(w, edge, orig, mouse.0, mouse.1);
+                        } else {
+                            resize = None; // 窗口被关掉了
+                            resize_origin = None;
+                            resize_moved = false;
+                        }
                     }
                 } else {
                     resize = None; // 松手结束
+                    resize_origin = None;
+                    resize_moved = false;
                 }
             } else if term_dragging && mouse_down {
                 // 按住并移动 = 继续拖选。`term_dragging` 只在终端内容区按下时置位，
@@ -1115,9 +1281,26 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                 // 窗口数组可能在拖拽中被修改（如 AI 关窗），索引失效即取消拖拽
                 match desktop.wins.get_mut(i) {
                     Some(win) => {
-                        win.rect.x += (mouse.0 - lx) as i32;
-                        win.rect.y = (win.rect.y + (mouse.1 - ly) as i32).max(layout::TOP_BAR);
-                        snap_zone = if win.floating {
+                        // 至少留 96px 在屏内，且标题栏不能拖到屏幕底部以下
+                        win.rect.x = (win.rect.x + (mouse.0 - lx) as i32)
+                            .clamp(96 - win.rect.w, w as i32 - 96);
+                        win.rect.y = (win.rect.y + (mouse.1 - ly) as i32)
+                            .clamp(layout::TOP_BAR, h as i32 - metric::TITLE_HIT_H);
+                        if (mouse.0 - drag_origin.0).abs() + (mouse.1 - drag_origin.1).abs() > 4.0 {
+                            drag_moved = true;
+                        }
+                        // 真拖起来才脱离平铺；单击标题栏保持原来的布局归属。
+                        if drag_moved {
+                            if !win.floating {
+                                win.floating = true;
+                                win.target = None;
+                            }
+                            // 最大化窗口被拖走就不再是最大化；否则绿灯会“恢复”到旧矩形。
+                            win.restore = None;
+                            win.restore_floating = false;
+                            win.minimized_rect = None;
+                        }
+                        snap_zone = if drag_moved && win.floating {
                             layout::detect(mouse.0, mouse.1, w, h)
                         } else {
                             layout::Snap::None
@@ -1126,6 +1309,7 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                     }
                     None => {
                         drag = None;
+                        drag_moved = false;
                         snap_zone = layout::Snap::None;
                     }
                 }
@@ -1155,7 +1339,7 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                     }
                     // 动作类命中：打开内建应用（「应用」页的行）
                     if let settings::SettingsHit::OpenApp(i) = hit {
-                        if let Some(msg) = open_app(&mut desktop, i) {
+                        if let Some(msg) = open_or_focus_builtin(&mut desktop, i) {
                             push_toast(&mut toast, &mut renderer.notifs, msg, notifications::Kind::Info);
                         }
                     }
@@ -1397,7 +1581,7 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                         if is_store && !renderer.store.is_scanned() {
                             // 两份都由商店自己读（版本语义只在一处确定 —— 见 P-1 那个 bug）
                             renderer.store.refresh(
-                                std::path::Path::new(store::CATALOG_DIR),
+                                crate::store::catalog_dir().as_path(),
                                 &apps_root(),
                             );
                         }
@@ -1405,7 +1589,7 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                     // §5.11：重新扫描
                     if let settings::SettingsHit::RefreshStore = hit {
                         renderer.store.refresh(
-                            std::path::Path::new(store::CATALOG_DIR),
+                            crate::store::catalog_dir().as_path(),
                             &apps_root(),
                         );
                         push_toast(
@@ -1452,49 +1636,57 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                             ),
                         }
                     }
-                    // §5.11：安装。走**与 AI 工具调用、整盘安装完全同一条通路**
-                    // （`send_tool_call` → 闸门判 L2 → 确认卡片 → 用户允许后执行）——
-                    // 商店不是"绕过权限的快捷方式"，它只是同一个动作的另一个入口。
+                    // §5.11：安装镜像内置商店的应用。
+                    //
+                    // 这类包随 ISO 一起发行、放在只读的 `/var/lib/aether/store`，
+                    // 由合成器按“目录第一层 + id 合法 + 无符号链接 + entry 相对路径”
+                    // 校验后复制到 `/var/apps`；第三方下载包仍走 aetherd 的签名安装。
+                    // 这里不弹“AI 工具确认”卡片：点击“安装”本身就是明确动作，
+                    // 再让用户确认一次只会把商店做成两层对话框。
                     if let settings::SettingsHit::InstallApp(i) = hit {
-                        match renderer.store.path_of(i) {
-                            Some(path) if renderer.store.action_of(i).map(|a| a.actionable()).unwrap_or(false) => {
-                                let tx = ai_tx.clone();
-                                let arg = path.display().to_string();
-                                push_toast(
-                                    &mut toast,
-                                    &mut renderer.notifs,
-                                    // 注意：助手按值收参数，所以这里要 `clone()` —— 直接把 `items()[i].name`
-                        // 传进去会**移动**它（只能在 Linux 上编译时才暴露，musl 检查抓到过）
-                        toast_msg_1(
-                            "正在请求安装：{}",
-                            "Requesting install: {}",
-                            renderer.store.items()[i].name.clone(),
-                        ),
-                                    notifications::Kind::Info,
-                                );
-                                // `send_tool_call` 会阻塞等回执（最长 300 秒），必须在独立线程里
-                                std::thread::spawn(move || {
-                                    if let Err(e) = send_tool_call(
-                                        "app_install".to_string(),
-                                        serde_json::json!({ "path": arg }),
-                                        None,
-                                        ConfirmOrigin::Store,
-                                        &tx,
-                                    ) {
-                                        let _ = tx.send(AiEvent::ToolDone {
-                                            ok: false,
-                                            output: format!("请求安装失败：{e}"),
-                                            origin: ConfirmOrigin::Store,
-                                        });
+                        let actionable = renderer
+                            .store
+                            .action_of(i)
+                            .map(|a| a.actionable())
+                            .unwrap_or(false);
+                        if actionable {
+                            let (id, name) = if let Some(it) = renderer.store.items().get(i) {
+                                (it.id.clone(), it.name.clone())
+                            } else {
+                                (String::new(), String::new())
+                            };
+                            if !id.is_empty() {
+                                match crate::store::install_builtin(
+                                    crate::store::catalog_dir().as_path(),
+                                    &apps_root(),
+                                    &id,
+                                ) {
+                                    Ok(()) => {
+                                        let root = apps_root();
+                                        renderer.store.refresh_installed(&root);
+                                        renderer.installed_apps = load_installed_apps(&root);
+                                        push_toast(
+                                            &mut toast,
+                                            &mut renderer.notifs,
+                                            toast_msg_1("已安装：{}", "Installed: {}", name),
+                                            notifications::Kind::Ok,
+                                        );
                                     }
-                                });
+                                    Err(e) => push_toast(
+                                        &mut toast,
+                                        &mut renderer.notifs,
+                                        toast_msg_1("安装失败：{}", "Install failed: {}", e),
+                                        notifications::Kind::Err,
+                                    ),
+                                }
                             }
-                            _ => push_toast(
+                        } else {
+                            push_toast(
                                 &mut toast,
                                 &mut renderer.notifs,
-                                    toast_msg("这一项已安装（或不可安装）", "This item is already installed (or cannot be installed)"),
+                                toast_msg("这一项已经安装，或当前不可安装", "This item is already installed, or cannot be installed"),
                                 notifications::Kind::Info,
-                            ),
+                            );
                         }
                     }
                     // §5.3：点击一行 → 循环到下一个策略。**先标记 pending 再发请求**：
@@ -1627,99 +1819,125 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                     mn.contains(mouse.0, mouse.1) || z.contains(mouse.0, mouse.1) || c.contains(mouse.0, mouse.1)
                 })
                 .copied()
+                // 命中区带的是稳定 id：异步关窗/抬前会让下标漂移，不能再按旧下标操作
+                .and_then(|(id, mn, z, c)| {
+                    desktop
+                        .wins
+                        .iter()
+                        .position(|w| w.id == id)
+                        .map(|idx| (idx, mn, z, c))
+                })
+                .filter(|(idx, _, _, _)| topmost_window_at(&desktop, mouse.0, mouse.1) == Some(*idx))
             {
                 // Windows 三键：最小化 / 最大化 / 关闭（**三键全部接线**）
-                let msg = if min.contains(mouse.0, mouse.1) {
-                    minimize_window(&mut desktop, idx)
-                } else if close.contains(mouse.0, mouse.1) {
-                    // §5.1：红灯关窗也要**可撤销**（fbdev 路径与预览路径同一套）——
-                    // 三条关窗路径若各写一份，就会出现「用哪种方式关的决定能不能撤销」。
-                    match close_window(&mut desktop, idx) {
-                        Some((at, message, win)) => {
-                            let title = win.title.clone();
-                            let _ = undo.keep_closed(win);
-                            undo.push(UndoStep::ClosedWindow { at, title });
-                            Some(message)
-                        }
-                        None => None,
+                // 最小化/最大化前先激活被点的窗口；关窗不激活，
+                // 这样撤销关闭时还能插回原来的层序位置。
+                let msg = match window_light_action(&min, &zoom, &close, mouse.0, mouse.1) {
+                    Some(WindowLightAction::Minimize) => {
+                        activate_window(&mut desktop, idx);
+                        minimize_window(&mut desktop, idx)
                     }
-                } else if zoom.contains(mouse.0, mouse.1) {
-                    toggle_zoom(&mut desktop, idx, layout::work_area(w, h))
-                } else {
-                    None
+                    Some(WindowLightAction::Close) => {
+                        // §5.1：红灯关窗也要**可撤销**（fbdev 路径与预览路径同一套）——
+                        // 三条关窗路径若各写一份，就会出现「用哪种方式关的决定能不能撤销」。
+                        match close_window(&mut desktop, idx) {
+                            Some((at, message, win)) => {
+                                let title = win.title.clone();
+                                let id = win.id;
+                                let _ = undo.keep_closed(win);
+                                undo.push(UndoStep::ClosedWindow { at, id, title });
+                                Some(message)
+                            }
+                            None => None,
+                        }
+                    }
+                    Some(WindowLightAction::Zoom) => {
+                        activate_window(&mut desktop, idx);
+                        toggle_zoom(&mut desktop, idx, layout::work_area(w, h))
+                    }
+                    None => None,
                 };
                 drag = None;
                 snap_zone = layout::Snap::None;
                 if let Some(m) = msg {
                     push_toast(&mut toast, &mut renderer.notifs, m, notifications::Kind::Info);
                 }
-            } else if focused_terminal(&desktop)
+            } else if mouse_down
+                && focused_terminal(&desktop)
                 && active_term_contains(&desktop, tr.as_ref(), mouse.0, mouse.1)
             {
                 // 终端内容区：按下 = 开始拖选（不再走"点标题拖窗口"的分支）
                 open_menu = None;
                 drag = None;
+                // 松手时的边缘抑制在 MouseUp 里按 `term_dragging` 处理 ——
+                // 在这里设标记活不到下一帧（帧末会清掉）。
                 if terminal_drag_select(&mut desktop, tr.as_ref(), mouse.0, mouse.1, true) {
                     term_dragging = true;
                 }
-            } else if let Some((idx, edge)) = topmost_edge(&desktop, mouse.0, mouse.1) {
+            } else if let Some((idx, edge)) = edge_hit {
                 // 窗口边缘 → 缩放（标题栏仍归拖动，所以上边不参与）
                 open_menu = None;
                 resize = begin_resize(&mut desktop, idx, edge);
+                resize_origin = Some((mouse.0, mouse.1));
+                resize_moved = false;
                 drag = None;
                 snap_zone = layout::Snap::None;
             } else if mouse.1 < layout::TOP_BAR as f32 {
-                let hit_menu = renderer
-                    .menubar_menus
-                    .iter()
-                    .position(|r| r.contains(mouse.0, mouse.1));
-                if let Some(mi) = hit_menu {
-                    open_menu = if open_menu == Some(mi) { None } else { Some(mi) };
-                } else if open_menu.is_some() {
-                    open_menu = None;
+                // 菜单栏只在松手的一次性点击上开合；按住 mouse_down 会每帧翻转。
+                if click_pending {
+                    let hit_menu = renderer
+                        .menubar_menus
+                        .iter()
+                        .position(|r| r.contains(mouse.0, mouse.1));
+                    if let Some(mi) = hit_menu {
+                        open_menu = if open_menu == Some(mi) { None } else { Some(mi) };
+                    } else if open_menu.is_some() {
+                        open_menu = None;
+                    }
                 }
             } else if let Some((items, _)) = renderer.dropdown.clone() {
-                if let Some(i) = items.iter().position(|r| r.contains(mouse.0, mouse.1)) {
-                    let (t, r) = run_menu_item(&mut desktop, open_menu.unwrap_or(0), i);
-                    if let Some(m) = t {
-                        push_toast(&mut toast, &mut renderer.notifs, m, notifications::Kind::Info);
+                // 下拉菜单项的点击同样只认松手的一次性信号。
+                if click_pending {
+                    if let Some(i) = items.iter().position(|r| r.contains(mouse.0, mouse.1)) {
+                        let (t, r) = run_menu_item(&mut desktop, &mut undo, open_menu.unwrap_or(0), i);
+                        if let Some(m) = t {
+                            push_toast(&mut toast, &mut renderer.notifs, m, notifications::Kind::Info);
+                        }
+                        if let Some(r) = r {
+                            ai_reply = Some((r, draw::BubbleKind::Ai, Instant::now()));
+                        }
                     }
-                    if let Some(r) = r {
-                        ai_reply = Some((r, draw::BubbleKind::Ai, Instant::now()));
-                    }
+                    open_menu = None;
                 }
-                open_menu = None;
             } else if let Some(icon) = renderer.dock_icons.iter().position(|r| r.contains(mouse.0, mouse.1)) {
                 // 图标区间：内建 0..DOCK_BUILTINS → 已装应用 → 最后是"安装"向导（仅 Live ISO）
-                match dock_action(icon, &renderer.installed_apps, live_installer) {
+                if click_pending {
+                    match dock_action(icon, &renderer.installed_apps, live_installer) {
                     DockAction::Builtin(i) => {
-                        // 已有同类窗口就抬到前面（最小化的先恢复），别再叠一个：
-                        // 以前只找“已最小化”的窗口，点一次 Dock 会多开一个同样的窗口，
-                        // 连续点几次就变成一叠 Files/Music，看起来像点一次开了很多个。
-                        let title = APP_TITLES.get(i).copied().unwrap_or("");
-                        let existing = desktop
-                            .wins
-                            .iter()
-                            .rposition(|w| w.title == title);
-                        match existing {
+                        // 已有同类窗口就抬到前面（最小化的先恢复），别再叠一个。
+                        // **按稳定应用身份查找**，不能按标题：文件管理器进入目录后
+                        // 标题会变成目录名，英文界面下标题也不是 APP_TITLES 里的中文。
+                        if let Some(msg) = open_or_focus_builtin(&mut desktop, i) {
+                            push_toast(&mut toast, &mut renderer.notifs, msg, notifications::Kind::Info);
+                        }
+                    }
+                    DockAction::Installed(id, name) => {
+                        let app = draw::AppId::Installed(id.to_string());
+                        match find_app_window(&desktop, &app) {
                             Some(idx) => {
                                 restore_if_minimized(&mut desktop, idx);
-                                desktop.active = idx;
+                                activate_window(&mut desktop, idx);
                             }
                             None => {
-                                if let Some(msg) = open_app(&mut desktop, i) {
+                                if let Some(msg) = open_installed_app(&mut desktop, id, name) {
                                     push_toast(&mut toast, &mut renderer.notifs, msg, notifications::Kind::Info);
                                 }
                             }
                         }
                     }
-                    DockAction::Installed(id, name) => {
-                        if let Some(msg) = open_installed_app(&mut desktop, id, name) {
-                            push_toast(&mut toast, &mut renderer.notifs, msg, notifications::Kind::Info);
-                        }
-                    }
                     DockAction::Installer => installer.open(),
                     DockAction::Nothing => {}
+                }
                 }
             } else if let Some((_, i)) = renderer
                 .sidebar_hits
@@ -1727,9 +1945,12 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                 .find(|(r, _)| r.contains(mouse.0, mouse.1))
                 .copied()
             {
-                if let Some((label, path)) = desktop.sidebar.get(i).cloned() {
-                    if let Some(msg) = navigate_to(&mut desktop, &path, &label, &label) {
-                        push_toast(&mut toast, &mut renderer.notifs, msg, notifications::Kind::Info);
+                // 侧栏导航只在松手的一次性点击上执行；按住会连续切换目录。
+                if click_pending {
+                    if let Some((label, path)) = desktop.sidebar.get(i).cloned() {
+                        if let Some(msg) = navigate_to(&mut desktop, &path, &label, &label) {
+                            push_toast(&mut toast, &mut renderer.notifs, msg, notifications::Kind::Info);
+                        }
                     }
                 }
             } else if let Some((_, path)) = renderer
@@ -1738,15 +1959,19 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                 .find(|(r, _)| r.contains(mouse.0, mouse.1))
                 .cloned()
             {
-                let label = draw::path_leaf(&path);
-                if let Some(msg) = navigate_to(&mut desktop, &path, &label, &label) {
-                    push_toast(&mut toast, &mut renderer.notifs, msg, notifications::Kind::Info);
+                if click_pending {
+                    let label = draw::path_leaf(&path);
+                    if let Some(msg) = navigate_to(&mut desktop, &path, &label, &label) {
+                        push_toast(&mut toast, &mut renderer.notifs, msg, notifications::Kind::Info);
+                    }
                 }
             } else if renderer.file_up.contains(mouse.0, mouse.1) {
-                // 返回上级目录
-                open_menu = None;
-                if let Some(msg) = go_up(&mut desktop) {
-                    push_toast(&mut toast, &mut renderer.notifs, msg, notifications::Kind::Info);
+                // 返回上级目录：同样只在松手点击时执行，按住会连跳多级
+                if click_pending {
+                    open_menu = None;
+                    if let Some(msg) = go_up(&mut desktop) {
+                        push_toast(&mut toast, &mut renderer.notifs, msg, notifications::Kind::Info);
+                    }
                 }
             } else if let Some((_, idx)) = renderer.file_cells.iter().find(|(r, _)| r.contains(mouse.0, mouse.1)).copied() {
                 // 文件管理器图标：点一次选中，再点一次打开。
@@ -1769,22 +1994,28 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                 }
             } else {
                 open_menu = None;
-                for i in (0..desktop.wins.len()).rev() {
-                    let r = desktop.wins[i].rect;
-                    let title_hit = draw::Rect { x: r.x, y: r.y, w: r.w, h: metric::TITLE_HIT_H };
-                    let body_hit = r.contains(mouse.0, mouse.1);
-                    if title_hit.contains(mouse.0, mouse.1) || body_hit {
-                        let clicked = desktop.wins.remove(i);
-                        desktop.wins.push(clicked);
-                        desktop.active = desktop.wins.len() - 1;
-                        // 点击（tap）只抬升置顶；按住才进入拖拽
-                        if mouse_down {
-                            let wi = desktop.wins.len() - 1;
-                            desktop.wins[wi].floating = true;
-                            desktop.wins[wi].target = None;
-                            drag = Some((wi, mouse.0, mouse.1));
+                // 菜单/Dock 是覆盖层：按在它们上面时不要顺手抬起底下的窗口
+                if !over_dropdown && !over_dock && !renderer.control_open {
+                    for i in (0..desktop.wins.len()).rev() {
+                        let r = desktop.wins[i].rect;
+                        let title_hit = draw::Rect { x: r.x, y: r.y, w: r.w, h: metric::TITLE_HIT_H };
+                        let body_hit = r.contains(mouse.0, mouse.1);
+                        if title_hit.contains(mouse.0, mouse.1) || body_hit {
+                            let clicked = desktop.wins.remove(i);
+                            desktop.wins.push(clicked);
+                            desktop.active = desktop.wins.len() - 1;
+                            // 只有标题栏能起拖；正文点击只抬升。以前正文也会起拖，
+                            // 点击预览正文后轻微移动就会把整个窗口拖走。
+                            if mouse_down && title_hit.contains(mouse.0, mouse.1) {
+                                // 按下只起拖；真移动超过阈值后才脱离平铺（见上面的
+                                // MouseMove 分支），否则点一下标题栏就会把窗口踢出布局。
+                                let wi = desktop.wins.len() - 1;
+                                drag = Some((wi, mouse.0, mouse.1));
+                                drag_origin = (mouse.0, mouse.1);
+                                drag_moved = false;
+                            }
+                            break;
                         }
-                        break;
                     }
                 }
             }
@@ -1796,7 +2027,7 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
         let work = layout::work_area(w, h);
         let tiled = layout::tiled_targets(desktop.wins.len(), lay, work);
         for (i, win) in desktop.wins.iter_mut().enumerate() {
-            if lay != layout::Layout::Float && !win.floating {
+            if lay != layout::Layout::Float && !win.floating && !is_minimized(win) {
                 win.target = tiled[i];
             }
             if let Some(tg) = win.target {
@@ -1869,8 +2100,23 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
         renderer.render_frame(&mut buf, w, h, t, &desktop, &ui, tr.as_ref());
         // 光标形态（P2 遗留补齐）：悬停在窗口边缘时给缩放双头箭头 —— 此前光标恒为箭头，
         // 用户不可能知道边缘能拖。判定复用与缩放**同一份** topmost_edge（6px 抓取带），
-        // 提示与实际行为必须一致。
-        match topmost_edge(&desktop, mouse.0, mouse.1) {
+        // 提示与实际行为必须一致。菜单栏/Dock 覆盖层上不显示缩放光标。
+        let edge_cursor = if mouse.1 < layout::TOP_BAR as f32
+            || renderer.control_open
+            || renderer.dock_icons.iter().any(|r| r.contains(mouse.0, mouse.1))
+            || renderer
+                .dropdown
+                .as_ref()
+                .map(|(items, _)| items.iter().any(|r| r.contains(mouse.0, mouse.1)))
+                .unwrap_or(false)
+            || (focused_terminal(&desktop)
+                && active_term_contains(&desktop, tr.as_ref(), mouse.0, mouse.1))
+        {
+            None
+        } else {
+            topmost_edge(&desktop, mouse.0, mouse.1)
+        };
+        match edge_cursor {
             Some((_, Edge::Left | Edge::Right)) => {
                 draw::draw_resize_cursor(&mut buf, w, h, mouse.0, mouse.1, true)
             }
@@ -1880,6 +2126,7 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
         fb.blit_dirty(&buf, w, h);
         // 点击锁存只对本帧有效
         click_pending = false;
+        suppress_edge_on_click_release = false;
 
         frames += 1;
         // 心跳：确认渲染循环在持续推进（串口/文本控制台可见）

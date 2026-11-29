@@ -31,6 +31,17 @@ use std::path::Path;
 /// 两者必须分开，否则"商店里有什么"与"装了哪些"会混成一个目录，那就再也分不清了。
 pub const CATALOG_DIR: &str = "/var/lib/aether/store";
 
+/// 商店目录的运行时入口。生产固定 `/var/lib/aether/store`；
+/// `AETHER_STORE_DIR` 只给 headless 截图/测试指向仓库里的 `ui-root` 用。
+pub fn catalog_dir() -> std::path::PathBuf {
+    if let Some(p) = std::env::var_os("AETHER_STORE_DIR") {
+        if !p.is_empty() {
+            return std::path::PathBuf::from(p);
+        }
+    }
+    std::path::PathBuf::from(CATALOG_DIR)
+}
+
 /// 清单文件名（与 `aetherd::apps::MANIFEST_NAME` 一致，有交叉核对测试盯着）。
 pub const MANIFEST_NAME: &str = "app.json";
 
@@ -183,6 +194,95 @@ pub fn action_for(item: &CatalogItem, installed: &[(String, String)]) -> StoreAc
         Some((_, v)) if *v == item.version => StoreAction::UpToDate,
         Some(_) => StoreAction::Reinstall,
     }
+}
+
+/// 只接受包内的**相对**路径：拒绝绝对路径、`..` 和 Windows 反斜杠。
+/// 安装器会把 `entry` 拼到安装目录后执行，任何能跳出目录的写法都必须在这里挡掉。
+pub fn safe_rel_path(s: &str) -> Option<&str> {
+    if s.is_empty() || s.starts_with('/') || s.contains('\\') || s.contains('\0') {
+        return None;
+    }
+    let p = std::path::Path::new(s);
+    if p.is_absolute() {
+        return None;
+    }
+    for c in p.components() {
+        if !matches!(c, std::path::Component::Normal(_)) {
+            return None;
+        }
+    }
+    Some(s)
+}
+
+/// 安装**镜像内置商店**里的一个包（不经 aetherd 的签名链）。
+///
+/// 边界：只接受 `catalog/<id>` 这一层、`id` 必须合法、包内不许有符号链接、
+/// `entry` 必须是包内相对路径。商店目录是镜像的一部分（只读），不是用户可写的
+/// 下载目录；第三方包仍走 aetherd 的签名安装。这里只负责"把镜像里已经审核过的
+/// 小应用装进 /var/apps"，让应用商店第一次真正可点。
+pub fn install_builtin(catalog: &std::path::Path, root: &std::path::Path, id: &str) -> Result<(), String> {
+    if !valid_id(id) {
+        return Err("应用 id 不合法".into());
+    }
+    let catalog = std::fs::canonicalize(catalog)
+        .map_err(|e| format!("商店目录不可读：{e}"))?;
+    let src = catalog.join(id);
+    if !src.is_dir() {
+        return Err(format!("商店里找不到「{id}」"));
+    }
+    let src = std::fs::canonicalize(&src).map_err(|e| format!("包目录不可读：{e}"))?;
+    if src.parent() != Some(catalog.as_path()) {
+        return Err("包不在商店目录的第一层".into());
+    }
+    let text = std::fs::read_to_string(src.join(MANIFEST_NAME))
+        .map_err(|e| format!("读不到 app.json：{e}"))?;
+    let v: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|e| format!("app.json 不是合法 JSON：{e}"))?;
+    let manifest_id = v.get("id").and_then(|x| x.as_str()).unwrap_or("");
+    if manifest_id != id {
+        return Err("app.json 的 id 与目录名不一致".into());
+    }
+    let entry = v.get("entry").and_then(|x| x.as_str()).unwrap_or("");
+    let entry = safe_rel_path(entry).ok_or("app.json 的 entry 不是安全的相对路径")?;
+    if !src.join(entry).is_file() {
+        return Err("app.json 指向的入口文件不存在".into());
+    }
+    let dest = root.join(id);
+    if dest.exists() {
+        return Err(format!("「{}」已经装过了", id));
+    }
+    std::fs::create_dir_all(root).map_err(|e| format!("建应用目录失败：{e}"))?;
+
+    fn copy_pkg(src: &std::path::Path, dst: &std::path::Path) -> Result<(), String> {
+        std::fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+        let rd = std::fs::read_dir(src).map_err(|e| e.to_string())?;
+        for e in rd.flatten() {
+            let p = e.path();
+            let meta = std::fs::symlink_metadata(&p).map_err(|e| e.to_string())?;
+            if meta.file_type().is_symlink() {
+                return Err(format!("包里不允许符号链接：{}", p.display()));
+            }
+            let to = dst.join(e.file_name());
+            if meta.is_dir() {
+                copy_pkg(&p, &to)?;
+            } else if meta.is_file() {
+                std::fs::copy(&p, &to).map_err(|e| format!("复制失败 {}：{e}", p.display()))?;
+            }
+        }
+        Ok(())
+    }
+
+    if let Err(e) = copy_pkg(&src, &dest) {
+        let _ = std::fs::remove_dir_all(&dest);
+        return Err(format!("安装失败：{e}"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let entry_path = dest.join(entry);
+        let _ = std::fs::set_permissions(&entry_path, std::fs::Permissions::from_mode(0o755));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -588,6 +688,48 @@ mod view_tests {
         v.refresh_installed(&root);
         assert_eq!(v.installed().len(), 1);
         assert_eq!(v.installed_id(0).as_deref(), Some("beta"));
+        let _ = std::fs::remove_dir_all(&catalog);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 内置商店安装器：只接受安全的 entry，复制后可执行，重复安装要拒绝。
+    #[test]
+    fn builtin_installer_is_scoped_and_repeatable() {
+        let catalog = tmpdir("builtin-cat");
+        let root = tmpdir("builtin-root");
+        let pkg = catalog.join("demo");
+        std::fs::create_dir_all(pkg.join("bin")).unwrap();
+        std::fs::write(
+            pkg.join(MANIFEST_NAME),
+            r#"{"id":"demo","name":"演示","version":"1.0","entry":"bin/demo","desc":""}"#,
+        )
+        .unwrap();
+        std::fs::write(pkg.join("bin/demo"), "#!/bin/sh\necho demo\n").unwrap();
+
+        install_builtin(&catalog, &root, "demo").unwrap();
+        assert!(root.join("demo").join("bin/demo").is_file());
+        assert_eq!(
+            std::fs::read_to_string(root.join("demo").join(MANIFEST_NAME)).unwrap().contains("demo"),
+            true
+        );
+        // 已装过：不能悄悄覆盖
+        assert!(install_builtin(&catalog, &root, "demo").is_err());
+
+        // entry 跳出包目录 → 拒绝
+        let bad = catalog.join("bad");
+        std::fs::create_dir_all(&bad).unwrap();
+        std::fs::write(
+            bad.join(MANIFEST_NAME),
+            r#"{"id":"bad","name":"坏","version":"1","entry":"../../etc/passwd"}"#,
+        )
+        .unwrap();
+        assert!(install_builtin(&catalog, &root, "bad").is_err());
+        assert!(!root.join("bad").exists());
+
+        assert!(safe_rel_path("../x").is_none());
+        assert!(safe_rel_path("/etc/passwd").is_none());
+        assert!(safe_rel_path("bin/demo").is_some());
+
         let _ = std::fs::remove_dir_all(&catalog);
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -479,15 +479,15 @@ impl PageDef {
 pub const PAGES: &[PageDef] = &[
     PageDef { title: "外观", title_en: "Appearance", group: "个性化", group_en: "Personalization", enabled: true },
     PageDef { title: "时钟与时区", title_en: "Date & Time", group: "系统", group_en: "System", enabled: true },
-    PageDef { title: "输入", title_en: "Input", group: "设备", group_en: "Devices", enabled: true },
+    PageDef { title: "输入", title_en: "Input", group: "系统", group_en: "System", enabled: true },
     // §5.9：快捷键总览。放在「输入」之后 —— 两者都是"怎么操作"这条线上的。
-    PageDef { title: "快捷键", title_en: "Shortcuts", group: "设备", group_en: "Devices", enabled: true },
-    PageDef { title: "AI", title_en: "AI", group: "智能", group_en: "Intelligence", enabled: true },
+    PageDef { title: "快捷键", title_en: "Shortcuts", group: "系统", group_en: "System", enabled: true },
+    PageDef { title: "AI", title_en: "AI", group: "系统", group_en: "System", enabled: true },
     PageDef { title: "关于", title_en: "About", group: "系统", group_en: "System", enabled: true },
-    PageDef { title: "网络", title_en: "Network", group: "网络与共享", group_en: "Network & Sharing", enabled: true },
-    PageDef { title: "应用", title_en: "Apps", group: "应用", group_en: "Applications", enabled: true },
+    PageDef { title: "网络", title_en: "Network", group: "网络与应用", group_en: "Network & Apps", enabled: true },
+    PageDef { title: "应用", title_en: "Apps", group: "网络与应用", group_en: "Network & Apps", enabled: true },
     // §5.11：应用商店（列出可安装包，点一下就装）。
-    PageDef { title: "应用商店", title_en: "App Store", group: "应用", group_en: "Applications", enabled: true },
+    PageDef { title: "应用商店", title_en: "App Store", group: "网络与应用", group_en: "Network & Apps", enabled: true },
     // §2.3：账户。与「权限与隐私」同组 —— 都是"谁是这个系统上的人、能做什么"。
     // 范围：**只读列出人类账户 + 改口令**。增删用户按项目决定留 M3（见缺口清单 §2.3）。
     PageDef { title: "账户", title_en: "Accounts", group: "隐私和安全性", group_en: "Privacy & Security", enabled: true },
@@ -495,16 +495,16 @@ pub const PAGES: &[PageDef] = &[
     // §5.3：逐工具的权限策略编辑器。与上一页同组：都属"谁能动我的东西"。
     PageDef { title: "工具权限", title_en: "Tool Permissions", group: "隐私和安全性", group_en: "Privacy & Security", enabled: true },
     // §5.6：配置快照与回滚。放在"隐私和安全性"之后、同属"系统状态"这条线。
-    PageDef { title: "快照与回滚", title_en: "Snapshots & Rollback", group: "系统", group_en: "System", enabled: true },
+    PageDef { title: "快照与回滚", title_en: "Snapshots & Rollback", group: "高级", group_en: "Advanced", enabled: true },
     // §3.1：系统更新（离线更新包：放进投递目录 → 校验暂存 → 重启生效）。
-    PageDef { title: "系统更新", title_en: "System Update", group: "系统", group_en: "System", enabled: true },
+    PageDef { title: "系统更新", title_en: "System Update", group: "高级", group_en: "Advanced", enabled: true },
     // §3.8：显示输出（**只读报告** —— 不驱动第二个输出，如实说明边界）。
-    PageDef { title: "显示输出", title_en: "Display Outputs", group: "系统", group_en: "System", enabled: true },
+    PageDef { title: "显示输出", title_en: "Display Outputs", group: "高级", group_en: "Advanced", enabled: true },
     // §3.7：可移动存储（检测 + **只读**挂载；蓝牙与打印不在范围内）。
-    PageDef { title: "可移动设备", title_en: "Removable Devices", group: "系统", group_en: "System", enabled: true },
+    PageDef { title: "可移动设备", title_en: "Removable Devices", group: "高级", group_en: "Advanced", enabled: true },
     // §3.2：通知页（是否记录 + 清空历史）。放在最后一页：它是"回头看"的地方，
     // 不是日常要改的设置。
-    PageDef { title: "通知", title_en: "Notifications", group: "系统", group_en: "System", enabled: true },
+    PageDef { title: "通知", title_en: "Notifications", group: "高级", group_en: "Advanced", enabled: true },
 ];
 
 /// 左栏默认选中的页（第一个可用的页）。
@@ -905,6 +905,32 @@ mod tests {
         assert_eq!(s.tz_label(), "UTC+08:00");
         let neg = Settings { tz_offset_min: -330, ..Settings::default() };
         assert_eq!(neg.tz_label(), "UTC-05:30");
+    }
+
+    /// 侧栏分组必须是**连续且不重复**的五段。
+    ///
+    /// 旧分组里「系统」出现了三次：侧栏读成 个性化 / 系统 / 设备 / 智能 /
+    /// 系统 / 网络与共享 / 应用 / 隐私和安全性 / 系统，17 页被切成 9 条碎带，
+    /// 标题占高还把最后一页「通知」挤到窗口底边。这个测试锁住层级，防止
+    /// 以后加页时又随手新开一个同名分组。
+    #[test]
+    fn sidebar_groups_are_five_contiguous_sections() {
+        let mut groups: Vec<&str> = Vec::new();
+        for p in PAGES {
+            if groups.last().copied() != Some(p.group) {
+                assert!(
+                    !groups.contains(&p.group),
+                    "分组「{}」被打断后又出现；PAGES 必须按分组连续排列",
+                    p.group
+                );
+                groups.push(p.group);
+            }
+        }
+        assert_eq!(
+            groups,
+            ["个性化", "系统", "网络与应用", "隐私和安全性", "高级"],
+            "侧栏层级已变更；同时检查英文 group_en 与 i18n 文案"
+        );
     }
 
     #[test]

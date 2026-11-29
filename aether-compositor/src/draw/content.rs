@@ -32,14 +32,17 @@ pub fn draw_window(
     fv: &FileView,
     cells: &mut Vec<(Rect, usize)>,
     up: &mut Rect,
-    win_idx: usize,
-    lights_out: &mut Vec<(usize, Rect, Rect, Rect)>,
+    lights_out: &mut Vec<(u64, Rect, Rect, Rect)>,
     sidebar_hits: &mut Vec<(Rect, usize)>,
     crumb_hits: &mut Vec<(Rect, String)>,
     music_hits: &mut Vec<(Rect, usize)>,
     settings_page: usize,
     settings_hits: &mut Vec<(Rect, crate::settings::SettingsHit)>,
-) {
+) -> i32 {
+    // 设置窗口需要把正文**真实总高**带回渲染器：只靠"命中区底边"估算会漏掉
+    // 没有控件的页面（快捷键页整页是只读列表，一个命中都没有），滚轮便永远
+    // 到不了底部。其他窗口返回 0。
+    let mut settings_content_h = 0i32;
     // 这里只解构窗口自身要用的两个：其余字段（设置/四个视图）是**原样转发**给
     // `draw_settings_content` 的，解出来只会得到五个"未使用变量"警告。
     let PageCtx { mouse, tr, backdrop, .. } = ctx;
@@ -109,7 +112,8 @@ pub fn draw_window(
             // 拷回来 —— 这样滚出窗口的图元不会画到别的窗口/Dock 上，也不需要
             // 跨函数的全局裁剪状态（那种隐式状态在脏区路径上会漏清理）。
             let mut scratch = buf.to_vec();
-            draw_settings_content(&mut scratch, w, h, r, ctx, settings_page, settings_hits);
+            settings_content_h =
+                draw_settings_content(&mut scratch, w, h, r, ctx, settings_page, settings_hits);
             copy_rect_rounded(buf, w, h, &scratch, r, r, radius::LG);
         }
     }
@@ -172,7 +176,7 @@ pub fn draw_window(
             light_symbol(buf, w, h, *cx, cy, i);
         }
     }
-    lights_out.push((win_idx, min_rect, zoom_rect, close_rect));
+    lights_out.push((win.id, min_rect, zoom_rect, close_rect));
 
     // 标题：macOS 标题是 13px Medium，不是大号粗体。
     // Settings 没有整窗标题；Files 的标题在右侧工具栏（由 draw_files_content 负责）。
@@ -227,6 +231,7 @@ pub fn draw_window(
             fill_rect(buf, w, h, Rect { x: l + round, y: b - 2, w: (r.w - 2 * round).max(0), h: 2 }, color::accent(), 0.55);
         }
     }
+    settings_content_h
 }
 
 /// 音乐窗口内容：左侧曲目列表 + 右侧"正在播放"面板。

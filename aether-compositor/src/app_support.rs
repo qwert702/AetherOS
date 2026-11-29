@@ -8,6 +8,15 @@ pub(crate) const WIDTH: usize = 1280;
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 pub(crate) const HEIGHT: usize = 760;
 
+/// 生成窗口身份。用 `AtomicU64` 而不是 `Desktop` 上的计数器：窗口在
+/// `spaces` 之间搬来搬去、撤销托盘里还会暂时脱离 `wins`，计数器必须比
+/// 单个数组活得久；而 `Desktop` 的构造点不止一处（演示、截图、真实启动）。
+static NEXT_WIN_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub(crate) fn new_win_id() -> u64 {
+    NEXT_WIN_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// 把一行诊断写到 VGA 文本控制台（/dev/tty0）。
 /// VBox 等环境的串口不可用时，这是唯一能在屏幕上看到启动失败原因的通路。
 ///
@@ -193,9 +202,9 @@ pub(crate) fn shot_fixture() -> Option<(String, Vec<draw::FsEntry>, Option<Strin
 #[cfg_attr(target_os = "linux", allow(dead_code))] // 仅预览/走查路径使用
 pub(crate) fn demo_desktop() -> Desktop {
     let mut wins = vec![
-        Win { rect: Rect { x: 0, y: 0, w: 0, h: 0 }, target: None, title: text::strings::win_label(text::strings::WIN_FILES).to_string(), kind: draw::WinKind::Files, floating: false, restore: None, preview: None, term: None, wayland: None },
-        Win { rect: Rect { x: 0, y: 0, w: 0, h: 0 }, target: None, title: text::strings::win_label(text::strings::WIN_TERM).to_string(), kind: draw::WinKind::Terminal, floating: false, restore: None, preview: None, term: Some(term::Terminal::spawn(80, 24, None)) , wayland: None },
-        Win { rect: Rect { x: 0, y: 0, w: 0, h: 0 }, target: None, title: text::strings::win_label(text::strings::WIN_MUSIC).to_string(), kind: draw::WinKind::Music, floating: false, restore: None, preview: None, term: None, wayland: None },
+        Win { id: new_win_id(), rect: Rect { x: 0, y: 0, w: 0, h: 0 }, target: None, title: text::strings::win_label(text::strings::WIN_FILES).to_string(), kind: draw::WinKind::Files, app: Some(draw::AppId::Builtin(0)), floating: false, restore: None, restore_floating: false, minimized_rect: None, preview: None, term: None, wayland: None },
+        Win { id: new_win_id(), rect: Rect { x: 0, y: 0, w: 0, h: 0 }, target: None, title: text::strings::win_label(text::strings::WIN_TERM).to_string(), kind: draw::WinKind::Terminal, app: Some(draw::AppId::Builtin(1)), floating: false, restore: None, restore_floating: false, minimized_rect: None, preview: None, term: Some(term::Terminal::spawn(80, 24, None)) , wayland: None },
+        Win { id: new_win_id(), rect: Rect { x: 0, y: 0, w: 0, h: 0 }, target: None, title: text::strings::win_label(text::strings::WIN_MUSIC).to_string(), kind: draw::WinKind::Music, app: Some(draw::AppId::Builtin(3)), floating: false, restore: None, restore_floating: false, minimized_rect: None, preview: None, term: None, wayland: None },
     ];
     let work = layout::work_area(WIDTH, HEIGHT);
     let tg = layout::tiled_targets(wins.len(), Layout::TwoCol, work);
@@ -323,6 +332,15 @@ pub(crate) fn dispatch_approved(req: ConfirmRequest, tx: &mpsc::Sender<AiEvent>)
 /// 不复用 `apply_nav`：那里拿不到 `ai_tx`，而删除必须走 IPC（不能本地直接删 ——
 /// 那会绕开闸门与审计）。
 pub(crate) fn request_delete(desktop: &Desktop, tx: &mpsc::Sender<AiEvent>) -> Option<ToastMsg> {
+    // 只有真正的文件管理器窗口能发删除：终端/设置/预览里的 Delete 属于它们自己。
+    // 不校验的话，用户在别处按下 Delete 会拿文件管理器里残留的选中项发删除请求。
+    let win = desktop.wins.get(desktop.active)?;
+    if win.kind != draw::WinKind::Files
+        || is_minimized(win)
+        || !matches!(&win.app, Some(draw::AppId::Builtin(0)))
+    {
+        return None;
+    }
     let i = desktop.selected?;
     let e = desktop.entries.get(i)?;
     let path = draw::join_path(&desktop.cwd, &e.name);
@@ -1215,20 +1233,40 @@ pub(crate) fn query_aether(text: String, timeout_secs: u64, tx: mpsc::Sender<AiE
 /// 而"撤销到很久以前"本来也没意义（那是快照/回滚 §5.6 的事）。
 pub(crate) const UNDO_CAP: usize = 20;
 
+/// 改布局前，一扇窗口的几何与状态快照。
+///
+/// `target` 也在内：布局切换会 `target=None`，但撤销时若窗口正处在缓动中，
+/// 恢复目标矩形才能让动画从原处继续，而不是突然停在半路。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LayoutSnapshot {
+    pub id: u64,
+    pub rect: draw::Rect,
+    pub target: Option<draw::Rect>,
+    pub floating: bool,
+    pub restore: Option<draw::Rect>,
+    pub restore_floating: bool,
+}
+
 /// 一步可撤销的 AI 动作（§5.1）。
 ///
 /// **不存窗口**：`Win.term` 是活的 PTY 会话（`term::Terminal`），本质不可克隆 ——
 /// 所以"撤销关窗"不能靠存整份窗口实现。宁可**如实说撤不了**，也不做假撤销。
 pub(crate) enum UndoStep {
-    /// 布局被改：记上一份布局 + 每个窗口原来的浮动标志。
-    /// （正向动作会把所有窗口的 `floating` 清掉；只还原布局会让原本浮动的窗口继续被
-    ///  平铺，用户会认为"撤销没生效"。）
-    Layout { prev: Layout, floating: Vec<bool> },
-    /// 打开了窗口：记下标（撤销 = 关掉它）
-    OpenedWindow(usize),
+    /// 布局被改：记上一份布局 + 每个窗口原来的几何与状态（按稳定 id 记，
+    /// 撤销前窗口可能已被抬前/关掉重排；按下标还原会把状态贴到错误的窗口上）。
+    ///
+    /// **不能只记 `floating`**：从 Float 切到平铺再撤销时，窗口已经被平铺
+    /// 挪到网格位置；只有浮动标志回来、矩形不回来，看起来就是“撤了一半”。
+    /// 同样，正向 `set_layout` 会清掉最大化前的 `restore`，撤销必须把它带回来，
+    /// 否则绿灯下一次会把用户窗口“恢复”成一个撤销前并不存在的旧尺寸。
+    Layout { prev: Layout, wins: Vec<LayoutSnapshot> },
+    /// 打开了窗口：记稳定 id（撤销 = 关掉它）。
+    /// 下标仍保留作诊断/兼容，但**撤销只认 id**——文件窗口进入目录后标题会变，
+    /// 下标也会被抬前/关窗重排；按标题或下标都可能关错窗口。
+    OpenedWindow { idx: usize, id: u64, title: String },
     /// 关掉了窗口。**可以撤销** —— 窗口（连同它的活会话）被移进了"最近关闭"托盘，
-    /// 撤销就是把它放回原位。记下标是为了放回**原来的位置**，而不是一律扔到末尾。
-    ClosedWindow { at: usize, title: String },
+    /// 撤销就是把它放回原位。`id` 是稳定身份，托盘里同名窗口不会串。
+    ClosedWindow { at: usize, id: u64, title: String },
 }
 
 /// 「最近关闭」托盘的容量。
@@ -1257,7 +1295,10 @@ pub(crate) fn tray_push<T>(tray: &mut Vec<T>, item: T, cap: usize) -> Option<T> 
 
 /// 撤销栈（有界，新的在后）。
 pub(crate) struct UndoStack {
-    pub(crate) steps: std::collections::VecDeque<UndoStep>,
+    /// 每一步都记录**发生在哪个虚拟桌面**。撤销是全局 Ctrl+Z，而窗口
+    /// 属于各自的桌面；没有这层归属，在桌面 2 按 Ctrl+Z 会把桌面 1 关掉的
+    /// 窗口塞进桌面 2，或者把桌面 2 的布局改成桌面 1 的旧布局。
+    steps: std::collections::VecDeque<UndoEntry>,
     /// 「最近关闭」托盘（§5.1）：关窗时窗口被移到这里**而不是释放**，
     /// 所以撤销能把**同一个窗口连同活会话**放回来。
     ///
@@ -1265,6 +1306,14 @@ pub(crate) struct UndoStack {
     /// AI 的 `close_active` 工具）都拿得到 `UndoStack`，而它们**都必须**把窗口
     /// 交到这里 —— 否则会出现"能撤销却没有窗口可放回"的不一致。
     pub(crate) closed: Vec<draw::Win>,
+    /// 当前桌面号；事件循环在每次切换/删除桌面后同步。
+    /// 压栈时用它给 `UndoEntry` 盖归属章，撤销时用它拒绝跨桌面执行。
+    pub(crate) current_space: usize,
+}
+
+pub(crate) struct UndoEntry {
+    space: usize,
+    step: UndoStep,
 }
 
 impl UndoStack {
@@ -1272,6 +1321,7 @@ impl UndoStack {
         Self {
             steps: std::collections::VecDeque::new(),
             closed: Vec::new(),
+            current_space: 0,
         }
     }
     /// 收下一个刚关掉的窗口（超出容量时丢最旧的，返回被丢的那个）。
@@ -1282,10 +1332,13 @@ impl UndoStack {
         if self.steps.len() >= UNDO_CAP {
             self.steps.pop_front(); // 栈满后"最近 20 步"仍可撤销
         }
-        self.steps.push_back(step);
+        self.steps.push_back(UndoEntry { space: self.current_space, step });
     }
     pub(crate) fn pop(&mut self) -> Option<UndoStep> {
-        self.steps.pop_back()
+        self.steps.pop_back().map(|e| e.step)
+    }
+    fn pop_entry(&mut self) -> Option<(usize, UndoStep)> {
+        self.steps.pop_back().map(|e| (e.space, e.step))
     }
     /// 栈深度（**仅测试与诊断**）。生产路径不需要它 —— 撤销只管"能不能弹出"。
     #[cfg(test)]
@@ -1296,51 +1349,105 @@ impl UndoStack {
 
 /// 执行一次撤销。返回给用户的说明；`None` = 没有可撤销的动作。
 pub(crate) fn undo_last(desktop: &mut Desktop, stack: &mut UndoStack) -> Option<ToastMsg> {
-    match stack.pop()? {
-        UndoStep::Layout { prev, floating } => {
+    let (space, step) = stack.pop_entry()?;
+    if space != stack.current_space {
+        // 不能把另一个桌面的窗口/布局搬进当前桌面。把这一步**原样放回栈顶**，
+        // 用户切回原桌面后仍能撤销；不要静默跳过，否则会去撤更早的无关动作。
+        stack.steps.push_back(UndoEntry { space, step });
+        return Some(toast_msg(
+            "这一步属于另一个桌面，先切回那个桌面再撤销",
+            "This step belongs to another desktop; switch back to undo it",
+        ));
+    }
+    match step {
+        UndoStep::Layout { prev, wins } => {
             desktop.layout = prev;
-            for (i, f) in floating.iter().enumerate() {
-                if let Some(w) = desktop.wins.get_mut(i) {
-                    w.floating = *f;
-                    w.target = None;
+            for snap in wins.iter() {
+                if let Some(w) = desktop.wins.iter_mut().find(|w| w.id == snap.id) {
+                    w.rect = snap.rect;
+                    w.target = snap.target;
+                    w.floating = snap.floating;
+                    w.restore = snap.restore;
+                    w.restore_floating = snap.restore_floating;
                 }
             }
-            // 撤销后重新平铺：否则窗口还停在"改布局之后"的位置上，看起来没撤干净
+            // 撤销后重新平铺：否则窗口还停在"改布局之后"的位置上，看起来没撤干净。
+            // 浮动窗口与最小化窗口会被 `snap_now` 跳过，保留上面刚还原的矩形。
             snap_now(desktop, prev);
             Some(ToastMsg::new(format!("已撤销：布局回到 {}", prev.label_in(crate::i18n::Lang::Zh)), format!("Undone: layout back to {}", prev.label_in(crate::i18n::Lang::En))))
         }
-        UndoStep::OpenedWindow(idx) => {
-            if idx < desktop.wins.len() {
-                close_window(desktop, idx);
+        UndoStep::OpenedWindow { id, .. } => {
+            // **只认稳定 id**：标题会被目录/语言改掉，下标会被抬前/关窗重排；
+            // 两者都不能作为“关掉哪个窗口”的依据。id 找不到就如实说没了，
+            // 绝不退回同名窗口——那可能关掉用户后来打开的另一个文件窗口。
+            let pos = desktop.wins.iter().rposition(|w| w.id == id);
+            if let Some(pos) = pos {
+                close_window(desktop, pos);
                 Some(toast_msg("已撤销：关掉刚打开的窗口", "Undone: closed the window that was just opened"))
             } else {
                 Some(toast_msg("已撤销：那个窗口已经不在了", "Undone: that window is no longer there"))
             }
         }
-        UndoStep::ClosedWindow { at, title } => {
-            // 只有"最近关闭"里**最新的那一个**才放得回去：`Win` 没有唯一 id，
-            // 只能用标题判断。对不上说明这一步已被更晚的关闭顶掉（托盘满了）——
-            // 那就如实说撤不了，**不把别的窗口放回去**。
-            let matches = stack
-                .closed
-                .last()
-                .map(|w| w.title == title)
-                .unwrap_or(false);
-            if !matches {
+        UndoStep::ClosedWindow { at, id, title } => {
+            // 同样只认稳定 id：托盘里可能同时有多个同标题窗口
+            //（两个文件管理器、两个终端）。找不到就是已被更晚的关闭顶掉。
+            let pos = stack.closed.iter().rposition(|w| w.id == id);
+            let Some(pos) = pos else {
                 return Some(toast_msg(
-                "这一步无法撤销：该窗口已被更晚的关闭顶掉",
-                "Cannot undo: that window was pushed out by a later close",
-            ));
+                    "这一步无法撤销：该窗口已被更晚的关闭顶掉",
+                    "Cannot undo: that window was pushed out by a later close",
+                ));
+            };
+            let w = stack.closed.remove(pos);
+            if desktop.wins.len() >= 8 {
+                // 关掉之后又开满 8 个窗口：撤销不能把窗口数顶到 9。
+                // **这一步不能丢**：窗口已经放回托盘，撤销步也要一起放回栈顶，
+                // 否则用户关掉一扇窗腾位置后，再按 Ctrl+Z 会跳过这次关闭去撤销更早的动作。
+                stack.closed.push(w);
+                stack.push(UndoStep::ClosedWindow { at, id, title });
+                return Some(toast_msg(
+                    "窗口数量已达上限（8），无法撤销这次关闭",
+                    "Window limit reached (8); cannot undo this close",
+                ));
             }
-            let w = stack.closed.pop().expect("刚判断过非空");
             let at = at.min(desktop.wins.len());
             desktop.wins.insert(at, w);
-            // 插在中间会让原来的活动窗口下标失效 —— 与关窗同一处理
-            desktop.active = at;
+            // 插在中间会让原来的活动窗口下标失效 —— 与关窗同一处理；
+            // 同时把恢复的窗口抬到最前，保证焦点窗口就是可见的最上层窗口。
+            // 如果它关之前是最小化状态，也一并恢复出来，否则“撤销”只复活了一扇屏外窗。
+            restore_if_minimized(desktop, at);
+            activate_window(desktop, at);
             snap_now(desktop, desktop.layout);
             Some(ToastMsg::new(format!("已撤销：重新打开「{title}」（会话仍在）"), format!("Undone: reopened \"{title}\" (session intact)")))
         }
     }
+}
+
+/// 记录一次布局切换的逆操作；**目标布局与当前相同就不记**。
+///
+/// 所有布局入口（AI 的 `layout_set`、菜单、Alt+1..4）都必须走同一份：
+/// 以前 AI 会为“切到当前布局”压一个空撤销步，而菜单/键盘又完全不记 ——
+/// 同样是改布局，Ctrl+Z 能不能撤取决于用户从哪个入口点的。
+pub(crate) fn record_layout_change(undo: &mut UndoStack, desktop: &Desktop, lay: Layout) -> bool {
+    if lay == desktop.layout {
+        return false;
+    }
+    undo.push(UndoStep::Layout {
+        prev: desktop.layout,
+        wins: desktop
+            .wins
+            .iter()
+            .map(|w| LayoutSnapshot {
+                id: w.id,
+                rect: w.rect,
+                target: w.target,
+                floating: w.floating,
+                restore: w.restore,
+                restore_floating: w.restore_floating,
+            })
+            .collect(),
+    });
+    true
 }
 
 /// 应用来自 aetherd 的桌面行为（AI 操作桌面的落地端）。
@@ -1360,16 +1467,17 @@ pub(crate) fn apply_action(
                 "float" => Layout::Float,
                 _ => return None,
             };
-            undo.push(UndoStep::Layout {
-                prev: desktop.layout,
-                floating: desktop.wins.iter().map(|w| w.floating).collect(),
-            });
-            desktop.layout = lay;
-            for w in &mut desktop.wins {
-                w.floating = false;
-                w.target = None;
+            if !record_layout_change(undo, desktop, lay) {
+                // 目标布局与当前相同：不压空撤销步，也不谎称改过布局。
+                return Some(toast_msg("布局没有变化", "Layout unchanged"));
             }
-            Some(ToastMsg::new(format!("布局：{}", lay.label_in(crate::i18n::Lang::Zh)), format!("Layout: {}", lay.label_in(crate::i18n::Lang::En))))
+            // 走 set_layout 的同一份实现：它会跳过最小化窗口、清掉最大化恢复状态。
+            // 旧写法在这里直接清 `floating`，会把最小化窗口的“原归属”抹成平铺，
+            // 恢复后就被重新塞进网格。
+            let msg = set_layout(desktop, lay).unwrap_or_else(|| {
+                ToastMsg::new(format!("布局：{}", lay.label_in(crate::i18n::Lang::Zh)), format!("Layout: {}", lay.label_in(crate::i18n::Lang::En)))
+            });
+            Some(msg)
         }
         "open_app" => {
             let app = args.get("app").and_then(|v| v.as_str())?;
@@ -1380,7 +1488,10 @@ pub(crate) fn apply_action(
             // **只在真的多了一个窗口时**才记：被拒绝/达上限时记了会变成
             // "撤销一次什么都没发生"，那种撤销比没有更让人困惑
             if msg.is_none() && desktop.wins.len() > before {
-                undo.push(UndoStep::OpenedWindow(desktop.wins.len() - 1));
+                let idx = desktop.wins.len() - 1;
+                let id = desktop.wins[idx].id;
+                let title = desktop.wins[idx].title.clone();
+                undo.push(UndoStep::OpenedWindow { idx, id, title });
             }
             Some(msg.unwrap_or_else(|| ToastMsg::new(format!("已打开「{app}」"), format!("Opened \"{app}\""))))
         }
@@ -1394,8 +1505,9 @@ pub(crate) fn apply_action(
                 match close_window(desktop, idx) {
                     Some((at, message, win)) => {
                         let title = win.title.clone();
+                        let id = win.id;
                         let _ = undo.keep_closed(win);
-                        undo.push(UndoStep::ClosedWindow { at, title });
+                        undo.push(UndoStep::ClosedWindow { at, id, title });
                         Some(message)
                     }
                     None => None,
@@ -1444,7 +1556,8 @@ pub(crate) fn desktop_icon_click(
         .map(|(_, i)| *i);
     match hit {
         Some(idx) => {
-            let _ = open_app(desktop, idx);
+            // 与 Dock 同一语义：已有同类窗口就恢复/抬到最前，别再叠一扇。
+            let _ = open_or_focus_builtin(desktop, idx);
             true
         }
         None => false,
@@ -1540,6 +1653,19 @@ pub(crate) fn set_fb_blank(on: bool, blanked: &mut bool) {
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn set_fb_blank(_on: bool, _blanked: &mut bool) {}
 
+/// 这个窗口是不是通知中心？
+///
+/// 不能只看标题：英文界面的窗口标题曾经仍写死为「通知」，而标题里带条数
+/// 又会随通知增长变化，下一次打开就找不到旧窗口、叠出第二个。这里用预览内容
+/// 的固定前缀识别，窗口 chrome 的标题则单独本地化。
+fn is_notifications_window(w: &draw::Win) -> bool {
+    w.kind == draw::WinKind::Preview
+        && w.preview
+            .as_ref()
+            .map(|p| p.path.starts_with("通知（共 ") || p.path.starts_with("Notifications ("))
+            .unwrap_or(false)
+}
+
 /// 打开通知中心（§3.2）：**复用文本预览窗口**，不新造 WinKind。
 ///
 /// 为什么不新造一种窗口类型：多一种就要多一套绘制、滚动、命中处理，
@@ -1567,7 +1693,7 @@ pub(crate) fn open_notifications(
         })
         .collect();
     let empty = notifs.is_empty();
-    notifs.mark_all_read();
+    let title = crate::i18n::tr("通知", "Notifications").to_string();
     let data = draw::PreviewData {
         // 标题里带总数：用户一眼知道"历史攒了多少"
         path: if crate::i18n::is_en() {
@@ -1608,28 +1734,41 @@ pub(crate) fn open_notifications(
         scroll: Default::default(),
     };
     // 已经开着通知窗口 → 就地刷新内容（不叠第二个"通知"窗口）
-    if let Some(w) = desktop
-        .wins
-        .iter_mut()
-        .find(|w| w.kind == draw::WinKind::Preview && w.title == "通知")
-    {
-        w.preview = Some(data);
+    // 并且要恢复/抬到最前：否则窗口最小化或在别的窗口后面时，
+    // 用户点“通知”看起来什么都没发生。
+    if let Some(idx) = desktop.wins.iter().position(is_notifications_window) {
+        notifs.mark_all_read();
+        if let Some(w) = desktop.wins.get_mut(idx) {
+            w.preview = Some(data);
+            w.title = title;
+        }
+        restore_if_minimized(desktop, idx);
+        activate_window(desktop, idx);
         return None;
     }
     if desktop.wins.len() >= 8 {
+        // **窗口没打开就不能清未读**：用户点通知时若窗口已满，他只看到一条
+        // “窗口数量已达上限”的提示，通知实际一条都没看到。旧实现先清未读、
+        // 再发现开不了，未读标记就凭这次失败的点击消失了。
         return Some(toast_msg("窗口数量已达上限（8）", "Window limit reached (8)"));
     }
+    notifs.mark_all_read();
     desktop.wins.push(draw::Win {
+        id: new_win_id(),
         rect: Rect { x: 300, y: 120, w: 560, h: 420 },
         target: None,
-        title: "通知".to_string(),
+        title,
         kind: draw::WinKind::Preview,
+        app: None,
         floating: true,
         restore: None,
+        restore_floating: false,
+        minimized_rect: None,
         preview: Some(data),
         term: None,
         wayland: None,
     });
+    desktop.active = desktop.wins.len() - 1;
     None
 }
 
@@ -1934,10 +2073,10 @@ pub(crate) fn control_center_click(
                 }
             }
             ControlHit::OpenSettings => {
-                let _ = open_app(desktop, 4);
+                let _ = open_or_focus_builtin(desktop, 4);
             }
             ControlHit::OpenTerminal => {
-                let _ = open_app(desktop, 1);
+                let _ = open_or_focus_builtin(desktop, 1);
             }
             ControlHit::Notifications => {
                 // 通知历史在 renderer 上、桌面在 desktop 上：两个不相交的可变借用
@@ -1979,11 +2118,20 @@ pub(crate) fn control_center_click(
     true
 }
 
+/// 一次按住-松开是否算真正的拖拽手势。
+///
+/// 只看“拖拽状态存在过”会把**原地点击标题栏**也当成拖拽，导致松手时不产生
+/// `click_pending`：真机上窗口三键/标题栏上的点击会全部失灵（预览路径不走这条）。
+/// 必须同时满足“存在拖拽”且“指针确实移动超过阈值”。
+pub(crate) fn drag_counts_as_gesture(had_drag: bool, drag_moved: bool) -> bool {
+    had_drag && drag_moved
+}
+
 /// 最小化窗口时把 `rect` 挪到的 x 坐标（屏外）。
 ///
 /// 为什么用"挪出屏外"而不是给 `Win` 加 `minimized` 字段：
 /// 挪出屏外后，**渲染、命中测试（标题栏/边缘/内容区）、平铺全都自然跳过它**，
-/// 不需要改 9 处 `Win` 构造点，也不会漏掉某个循环。恢复时从 `restore` 取回原矩形。
+/// 不需要改 9 处 `Win` 构造点，也不会漏掉某个循环。恢复时从 `minimized_rect` 取回原矩形。
 /// 用一个具名常量而不是散落的魔数。
 pub(crate) const MINIMIZED_X: i32 = -10_000;
 
@@ -1992,22 +2140,109 @@ pub(crate) fn is_minimized(win: &Win) -> bool {
     win.rect.x <= MINIMIZED_X
 }
 
+/// 把指定窗口抬到最上层并设为活动窗口。返回 `false` = 索引已失效。
+///
+/// Dock 点击已有窗口时必须调用它：只改 `desktop.active` 不会改变绘制顺序，
+/// 窗口可能仍然被别的窗口盖住，看起来像“点了没反应”。
+pub(crate) fn activate_window(desktop: &mut Desktop, idx: usize) -> bool {
+    if idx >= desktop.wins.len() {
+        return false;
+    }
+    let win = desktop.wins.remove(idx);
+    desktop.wins.push(win);
+    desktop.active = desktop.wins.len() - 1;
+    true
+}
+
+/// 找到属于某个稳定应用身份的窗口（后开的优先）。
+///
+/// **不能按标题查**：文件管理器进入目录后标题会变成目录名，英文界面下标题
+/// 也不是 `APP_TITLES` 的中文常量。这个问题会让 Dock 每次点击都误以为
+/// “没有同类窗口”，从而不断叠窗。
+pub(crate) fn find_app_window(desktop: &Desktop, app: &draw::AppId) -> Option<usize> {
+    desktop.wins.iter().rposition(|w| w.app.as_ref() == Some(app))
+}
+
+/// 打开内建应用：已有同类窗口就恢复并抬到最前，否则新建。
+///
+/// Dock / 控制中心 / 命令面板都该用这个，而不是无条件 `open_app`；
+/// 只有菜单「新建窗口」和桌面图标是明确的“再开一个”入口。
+pub(crate) fn open_or_focus_builtin(desktop: &mut Desktop, icon: usize) -> Option<ToastMsg> {
+    let app = draw::AppId::Builtin(icon);
+    if let Some(idx) = find_app_window(desktop, &app) {
+        restore_if_minimized(desktop, idx);
+        activate_window(desktop, idx);
+        None
+    } else {
+        open_app(desktop, icon)
+    }
+}
+
+/// 标题栏三键里的哪一颗被点中。
+///
+/// 两条渲染路径（预览 / fbdev）都必须走这一条判定：曾经预览路径里
+/// `else if close.contains(...)` 被复制成了两次，第一份执行的是最小化，
+/// 于是红灯永远关不了窗、还静默把窗口挪出屏幕。把判定抽出来之后，
+/// 顺序（最小化 → 关闭 → 最大化）只有一份，两个循环不再各写一套。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WindowLightAction {
+    Minimize,
+    Zoom,
+    Close,
+}
+
+pub(crate) fn window_light_action(
+    min: &Rect,
+    zoom: &Rect,
+    close: &Rect,
+    mx: f32,
+    my: f32,
+) -> Option<WindowLightAction> {
+    if min.contains(mx, my) {
+        Some(WindowLightAction::Minimize)
+    } else if close.contains(mx, my) {
+        Some(WindowLightAction::Close)
+    } else if zoom.contains(mx, my) {
+        Some(WindowLightAction::Zoom)
+    } else {
+        None
+    }
+}
+
 /// 最小化：移出屏外 + 脱离平铺（`floating`），并记住原矩形以便恢复。
+///
+/// 若最小化的是当前活动窗口，焦点要落到**最上面的可见窗口**；
+/// 否则键盘会继续送进一个已经看不见的终端，用户会以为系统卡死。
 pub(crate) fn minimize_window(desktop: &mut Desktop, idx: usize) -> Option<ToastMsg> {
+    let was_active = desktop.active == idx;
+    let title = desktop.wins.get(idx)?.title.clone();
     let win = desktop.wins.get_mut(idx)?;
     if is_minimized(win) {
         return None;
     }
-    win.restore = Some(win.rect);
+    win.minimized_rect = Some(win.rect);
     win.rect = Rect { x: MINIMIZED_X, y: win.rect.y, w: win.rect.w, h: win.rect.h };
     win.target = None;
-    win.floating = true; // 脱离平铺，否则下一帧布局又把它拉回屏幕
-    Some(ToastMsg::new(format!("{} 已最小化（点 Dock 图标恢复）", win.title), format!("\"{}\" minimized (click its Dock icon to restore)", win.title)))
+    // 保留原来的 floating 归属：平铺窗口恢复后应回到布局，浮动窗口仍浮动。
+    // 布局循环现在会跳过最小化窗口，所以不再需要靠 floating=true 挡住它。
+    if was_active {
+        // 后画的窗口在上层：从尾部向前找第一个仍然可见的窗口
+        desktop.active = desktop
+            .wins
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, w)| !is_minimized(w))
+            .map(|(i, _)| i)
+            .unwrap_or(idx);
+    }
+    Some(ToastMsg::new(format!("{title} 已最小化（点 Dock 图标恢复）"), format!("\"{title}\" minimized (click its Dock icon to restore)")))
 }
+
 
 /// 若窗口已最小化则恢复（Dock 图标点击走这里）。返回 `true` = 确实恢复了。
 ///
-/// 调用点在 Linux 的 fbdev 循环里；预览路径尚未接最小化（它只有走查用途）。
+/// 两条渲染循环都会用到：Dock 点击已有窗口时先恢复最小化，再抬到最前。
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn restore_if_minimized(desktop: &mut Desktop, idx: usize) -> bool {
     let Some(win) = desktop.wins.get_mut(idx) else {
@@ -2016,11 +2251,44 @@ pub(crate) fn restore_if_minimized(desktop: &mut Desktop, idx: usize) -> bool {
     if !is_minimized(win) {
         return false;
     }
-    let r = win.restore.take().unwrap_or(Rect { x: 200, y: 90, w: 560, h: 400 });
+    let r = win.minimized_rect.take().unwrap_or(Rect { x: 200, y: 90, w: 560, h: 400 });
     win.rect = r;
     win.target = Some(r);
-    win.floating = true; // 恢复后保持浮动（与 `open_app` 开出来的窗口一致）
+    // 保持原来的布局归属：平铺窗口下一次布局会重新落位，浮动窗口留在原处。
     true
+}
+
+/// 焦点若落在最小化窗口上，转移给最上面的可见窗口。
+///
+/// 切虚拟桌面回来后 `active` 可能指向一个仍被最小化的窗口 —— 键盘会继续
+/// 送进看不见的终端。返回 `true` 表示焦点被改过。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn focus_topmost_visible(desktop: &mut Desktop) -> bool {
+    if desktop.wins.is_empty() {
+        return false;
+    }
+    let active_minimized = desktop
+        .wins
+        .get(desktop.active)
+        .map(is_minimized)
+        .unwrap_or(true);
+    if !active_minimized {
+        return false;
+    }
+    if let Some(i) = desktop
+        .wins
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, w)| !is_minimized(w))
+        .map(|(i, _)| i)
+    {
+        if i != desktop.active {
+            desktop.active = i;
+            return true;
+        }
+    }
+    false
 }
 
 pub(crate) fn open_app(desktop: &mut Desktop, icon: usize) -> Option<ToastMsg> {
@@ -2040,27 +2308,37 @@ pub(crate) fn open_app(desktop: &mut Desktop, icon: usize) -> Option<ToastMsg> {
         _ => draw::WinKind::Files,
     };
     let (win_w, win_h) = if matches!(kind, draw::WinKind::Settings) {
-        // 设置中心按 macOS 系统设置的尺寸走（720×552），而不是复用应用窗口的 500×380。
-        // 552 让 17 页侧栏全部可点，下沿又刚好落在浮动 AI 条上方的 4px 空隙里。
-        // 但缩放 >100% 时 `px()` 会把窗口放大到屏幕外（150% 下是 1080×828）——
-        // 这里按当前绘制目标夹到可用区域：左右各留 40px，底部给 Dock/AI 条留 96px。
+        // 设置中心目标 720×620；但 620 会盖住居中的浮动 AI 指令条 ——
+        // AI 条顶端在 `屏高 - BOTTOM_DOCK - AI_BAR_H - INSET_SM`，设置窗口必须
+        // 停在它上方并留 8px。760 高屏下因此是 548，800 高屏下是 588。
+        // 侧栏不再靠"压扁到 17px"去塞 17 页：分组从 9 段收敛到 5 段，
+        // 同样高度下每页反而拿到 24px 左右的行高，最后一页也不会贴底。
         let want_w = draw::theme::size::px(720);
-        let want_h = draw::theme::size::px(552);
+        let want_h = draw::theme::size::px(620);
         let avail_w = (desktop.screen.0 - 80).max(draw::theme::size::px(480));
-        // 竖向只让出标题栏起点与 20px 底边；Dock/AI 条是更上层浮层，
-        // 窗口可以到它们下面 —— 否则 150% 下侧栏 17 页放不下。
-        let avail_h = (desktop.screen.1 - 32 - 20).max(draw::theme::size::px(360));
+        let bottom_ui = draw::theme::metric::BOTTOM_DOCK
+            + draw::theme::size::px(draw::theme::size::AI_BAR_H)
+            + draw::theme::size::px(draw::theme::size::INSET_SM);
+        let avail_h = (desktop.screen.1 - 32 - bottom_ui - 8)
+            .max(draw::theme::size::px(360));
         (want_w.min(avail_w), want_h.min(avail_h))
     } else {
         (draw::theme::size::px(500), draw::theme::size::px(380))
     };
     let win = Win {
-        // 设置窗口往上放：720×520 若沿用 90px 起点会压到底部 AI 指令条，
+        id: new_win_id(),
+        // 设置窗口往上放：720×548/588 若沿用 90px 起点会压到底部 AI 指令条，
         // Apple 的 Spotlight 也是浮在窗口之上，但不该挡住正文第一屏。
         rect: Rect {
-            // 大缩放档下窗口变宽后往左收，保证右沿仍留 20px（1280 屏、150% 时是 180）。
-            x: (200 + (idx % 4) as i32 * 40)
-                .min((desktop.screen.0 - win_w - 20).max(8)),
+            // 设置窗口横向居中：旧版固定 x=200（再按窗口序号叠 40px），1280 屏上
+            // 左留 200、右留 360，视觉重心明显偏左；macOS 的系统设置是居中的。
+            // 大缩放档下窗口变宽后仍夹在屏内，左右至少留 8px。
+            x: if matches!(kind, draw::WinKind::Settings) {
+                ((desktop.screen.0 - win_w) / 2).max(8)
+            } else {
+                (200 + (idx % 4) as i32 * 40)
+                    .min((desktop.screen.0 - win_w - 20).max(8))
+            },
             y: if matches!(kind, draw::WinKind::Settings) { 32 } else { 90 + (idx % 3) as i32 * 30 },
             w: win_w,
             h: win_h,
@@ -2071,8 +2349,11 @@ pub(crate) fn open_app(desktop: &mut Desktop, icon: usize) -> Option<ToastMsg> {
         // 翻译只发生在显示这一步。
         title: text::strings::win_label(APP_TITLES[icon]).to_string(),
         kind,
+        app: Some(draw::AppId::Builtin(icon)),
         floating: true,
         restore: None,
+        restore_floating: false,
+        minimized_rect: None,
         preview: None,
         // 终端窗口在建立时就开会话（尺寸稍后由每帧维护同步给 PTY）
         term: if kind == draw::WinKind::Terminal {
@@ -2153,22 +2434,51 @@ pub(crate) fn load_installed_apps(root: &std::path::Path) -> Vec<(String, String
 /// 没有 Wayland 客户端支持，别的程序也没法往这块 framebuffer 上画。
 /// 所以"启动应用"＝"开个终端把它跑起来"，这也正好复用已经审过的 PTY 通路
 /// （而不是新开一条"让合成器 fork 任意程序"的路径 —— 那会是个新的逃逸面）。
+/// 读已装应用的 `entry`：直接执行包里的入口，而不是依赖 `/usr/local/bin/<id>`
+/// 包装脚本。这样商店在运行时安装完，立刻就能从 Dock 打开，不用重启等 `aetherd link`。
+pub(crate) fn installed_app_entry(id: &str) -> Option<String> {
+    let root = apps_root();
+    let txt = std::fs::read_to_string(root.join(id).join("app.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&txt).ok()?;
+    let entry = v.get("entry").and_then(|x| x.as_str())?;
+    crate::store::safe_rel_path(entry).map(str::to_string)
+}
+
 pub(crate) fn open_installed_app(desktop: &mut Desktop, id: &str, name: &str) -> Option<ToastMsg> {
     if desktop.wins.len() >= 8 {
         return Some(toast_msg("窗口数量已达上限（8）", "Window limit reached (8)"));
     }
     let idx = desktop.wins.len();
     let mut term = term::Terminal::spawn(80, 24, None);
-    // 把 `exec <id>` 写进 PTY：shell 起来后立刻执行。
+    // 把 `exec <absolute entry>` 写进 PTY：shell 起来后立刻执行。
     // 早写不会丢 —— 行规程会缓冲，shell 读到就读（真实终端也是这个行为）。
-    term.write(format!("exec {id}\r").as_bytes());
+    // 老应用仍用 `exec <id>` 走 /usr/local/bin 包装脚本；新商店安装的应用
+    // 直接读 app.json 的 entry，避免"装完必须重启"。
+    let cmd = if let Some(entry) = installed_app_entry(id) {
+        let root = apps_root();
+        let bin = root.join(id).join(entry);
+        let lib = root.join(id).join("lib");
+        // 路径由 valid_id + safe_rel_path 限定，不含引号/空白。
+        if lib.is_dir() {
+            format!("exec env LD_LIBRARY_PATH='{}' '{}'\r", lib.display(), bin.display())
+        } else {
+            format!("exec '{}'\r", bin.display())
+        }
+    } else {
+        format!("exec {id}\r")
+    };
+    term.write(cmd.as_bytes());
     desktop.wins.push(Win {
+        id: new_win_id(),
         rect: Rect { x: 200 + (idx % 4) as i32 * 40, y: 90 + (idx % 3) as i32 * 30, w: draw::theme::size::px(500), h: draw::theme::size::px(380) },
         target: None,
         title: name.to_string(),
         kind: draw::WinKind::Terminal,
+        app: Some(draw::AppId::Installed(id.to_string())),
         floating: true,
         restore: None,
+        restore_floating: false,
+        minimized_rect: None,
         preview: None,
         term: Some(term),
         wayland: None,
@@ -2287,7 +2597,9 @@ pub(crate) fn sidebar_targets() -> Vec<(String, String)> {
 pub(crate) fn sync_files_title(desktop: &mut Desktop) {
     let leaf = draw::path_leaf(&desktop.cwd);
     for w in desktop.wins.iter_mut() {
-        if w.kind == draw::WinKind::Files {
+        // 只改真正的文件管理器（Dock 0 号）。浏览器也用 `WinKind::Files` 渲染，
+        // 不能靠 kind 判断，否则它的标题会被改成文件目录名。
+        if matches!(&w.app, Some(draw::AppId::Builtin(0))) {
             w.title = leaf.clone();
         }
     }
@@ -2312,6 +2624,10 @@ pub(crate) fn open_entry(desktop: &mut Desktop, idx: usize) -> Option<ToastMsg> 
         desktop.cwd = next;
         desktop.entries = entries;
         desktop.selected = None;
+        // 换目录必须把滚动位置归零：否则从滚动到第 10 项的目录点进一个只有
+        // 两三个条目的子目录，会落在旧 scroll 的空白页，看起来像“目录是空的”。
+        // `navigate_to` 已经做这件事；这条路径是文件格双击/回车专用，必须同步。
+        desktop.scroll = 0;
         desktop.dir_error = None;
         sync_files_title(desktop);
         None
@@ -2326,7 +2642,10 @@ pub(crate) fn open_entry(desktop: &mut Desktop, idx: usize) -> Option<ToastMsg> 
         }) {
             let win = desktop.wins.remove(pos);
             desktop.wins.push(win);
-            desktop.active = desktop.wins.len() - 1;
+            let idx = desktop.wins.len() - 1;
+            // 已最小化时也要先恢复，否则“提到最前”只是把一扇屏外窗口设成活动窗。
+            restore_if_minimized(desktop, idx);
+            desktop.active = idx;
             return None;
         }
         if desktop.wins.len() >= 8 {
@@ -2344,12 +2663,16 @@ pub(crate) fn open_entry(desktop: &mut Desktop, idx: usize) -> Option<ToastMsg> 
             .min(5) as i32
             * 26;
         let win = Win {
+            id: new_win_id(),
             rect: Rect { x: 240 + cascade, y: 110 + cascade, w: 620, h: 420 },
             target: None,
             title: ent.name.clone(),
             kind: draw::WinKind::Preview,
+            app: None,
             floating: true,
             restore: None,
+            restore_floating: false,
+            minimized_rect: None,
             preview: Some(data),
             term: None,
             wayland: None,
@@ -2365,29 +2688,72 @@ pub(crate) fn open_entry(desktop: &mut Desktop, idx: usize) -> Option<ToastMsg> 
 }
 
 /// 执行菜单项；返回 (toast, reply-bubble) 反馈。
-pub(crate) fn run_menu_item(desktop: &mut Desktop, menu: usize, item: usize) -> (Option<ToastMsg>, Option<String>) {
+///
+/// 菜单里的“新建窗口/关闭窗口”与红绿灯、Ctrl+W 走**同一条**可撤销路径：
+/// 菜单关窗曾经直接丢掉整个 `Win`（终端会话一并释放），而红绿灯/Ctrl+W 会把
+/// 它放进“最近关闭”托盘；同一个“关闭窗口”换个入口就变成不可撤销且杀进程，
+/// 属于用户可见的语义分裂。现在统一记录撤销步，窗口由托盘保留。
+pub(crate) fn run_menu_item(desktop: &mut Desktop, undo: &mut UndoStack, menu: usize, item: usize) -> (Option<ToastMsg>, Option<String>) {
     match (menu, item) {
         (0, 0) => {
+            let before = desktop.wins.len();
             let msg = open_app(desktop, 0);
+            if msg.is_none() && desktop.wins.len() > before {
+                let idx = desktop.wins.len() - 1;
+                let id = desktop.wins[idx].id;
+                let title = desktop.wins[idx].title.clone();
+                undo.push(UndoStep::OpenedWindow { idx, id, title });
+            }
             (msg.or(Some(toast_msg("已新建窗口", "New window created"))), None)
         }
         (0, 1) => {
-            if desktop.wins.len() > 1 {
-                // 同 close_active：统一走 close_window，避免裸 pop 留下失效 drag（0.8 审计）
-                let idx = desktop.active;
-                // 脚本化路径没有撤销栈：这里**确实**释放窗口（不是"忘了"）——
-                // 它跑的是 e2e 动作，没有 Ctrl+Z 可用。
-                (close_window(desktop, idx).map(|(_, m, _)| m), None)
-            } else {
-                (Some(toast_msg("至少保留一个窗口", "At least one window must remain")), None)
+            // 与 Ctrl+W/红绿灯一致：关掉当前活动窗口（含最后一个），并保留活会话。
+            let idx = desktop.active;
+            match close_window(desktop, idx) {
+                Some((at, message, win)) => {
+                    let title = win.title.clone();
+                    let id = win.id;
+                    let _ = undo.keep_closed(win);
+                    undo.push(UndoStep::ClosedWindow { at, id, title });
+                    (Some(message), None)
+                }
+                None => (None, None),
             }
         }
         (0, 2) => (Some(toast_msg("预览版请用 Esc 退出", "Preview build: press Esc to quit")), None),
         (1, _) => (Some(toast_msg("编辑操作将在应用内生效（M2）", "Editing takes effect in-app (M2)")), None),
-        (2, 0) => (set_layout(desktop, Layout::TwoCol), None),
-        (2, 1) => (set_layout(desktop, Layout::ThreeCol), None),
-        (2, 2) => (set_layout(desktop, Layout::Monocle), None),
-        (2, 3) => (set_layout(desktop, Layout::Float), None),
+        (2, 0) => (
+            if record_layout_change(undo, desktop, Layout::TwoCol) {
+                set_layout(desktop, Layout::TwoCol)
+            } else {
+                None
+            },
+            None,
+        ),
+        (2, 1) => (
+            if record_layout_change(undo, desktop, Layout::ThreeCol) {
+                set_layout(desktop, Layout::ThreeCol)
+            } else {
+                None
+            },
+            None,
+        ),
+        (2, 2) => (
+            if record_layout_change(undo, desktop, Layout::Monocle) {
+                set_layout(desktop, Layout::Monocle)
+            } else {
+                None
+            },
+            None,
+        ),
+        (2, 3) => (
+            if record_layout_change(undo, desktop, Layout::Float) {
+                set_layout(desktop, Layout::Float)
+            } else {
+                None
+            },
+            None,
+        ),
         (3, 0) => (None, Some("AetherOS 0.1.0 预览版 · Linux 内核 + 全自研用户态 + AI 中枢".into())),
         _ => (None, None),
     }

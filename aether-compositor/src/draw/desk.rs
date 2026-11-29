@@ -68,7 +68,22 @@ pub enum WinKind {
     Settings,
 }
 
+/// 窗口对应的稳定应用身份。
+///
+/// 标题会随文件管理器当前目录变化，也会随语言切换；如果用标题反查 Dock
+/// 上的同类窗口，就会在进入目录或切换英文后**找不到已有窗口**，从而重复开窗。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AppId {
+    /// Dock 内建应用，参数是 `APP_TITLES` 的下标。
+    Builtin(usize),
+    /// 已安装应用，参数是 `app.json` 里的 id。
+    Installed(String),
+}
+
 pub struct Win {
+    /// 稳定窗口身份：数组下标会被抬前/关窗/切桌面重排，标题会被目录/语言改掉，
+    /// 撤销“刚开的窗口”“刚关的窗口”不能再靠这两样。进程内单调递增，不复用。
+    pub id: u64,
     pub rect: Rect,
     /// 动画目标；每帧向它缓动，到达后清除
     pub target: Option<Rect>,
@@ -76,9 +91,18 @@ pub struct Win {
     pub title: String,
     /// 内容类型（决定画什么、以及点击怎么处理）
     pub kind: WinKind,
+    /// 稳定的应用身份（仅由 Dock 启动的内建/已安装应用有值）。
+    /// Dock 用它判断“是否有同类窗口”，不能依赖会变的 `title`。
+    pub app: Option<AppId>,
     pub floating: bool,
     /// 最大化前的矩形；`Some` = 当前处于最大化态（再点一次红绿灯恢复）
     pub restore: Option<Rect>,
+    /// 最大化前的布局归属（平铺窗口恢复后必须回到布局，浮动窗口保持浮动）
+    pub restore_floating: bool,
+    /// 最小化前的矩形；`Some` = 当前被最小化。与 `restore` 分开保存，
+    /// 否则“最大化 → 最小化 → 从 Dock 恢复”会覆盖掉最大化的原始矩形，
+    /// 恢复后绿灯再也回不到原尺寸。
+    pub minimized_rect: Option<Rect>,
     /// 预览窗口的内容（仅 `WinKind::Preview` 有值）
     pub preview: Option<PreviewData>,
     /// 终端会话（仅 `WinKind::Terminal` 有值）。

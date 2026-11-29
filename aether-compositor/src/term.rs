@@ -125,6 +125,13 @@ impl Terminal {
         &self.status
     }
 
+    /// 测试专用：把会话状态推到“shell 已退出”，用来验证键盘路由不再被死终端占用。
+    /// 只改状态，不碰 PTY，避免测试去等真实子进程退出。
+    #[cfg(test)]
+    pub fn set_status_for_test(&mut self, status: TermStatus) {
+        self.status = status;
+    }
+
 /// 把鼠标位置换算成屏幕格坐标（越界则夹到边界内）。
 pub fn cell_at(
     content: crate::draw::Rect,

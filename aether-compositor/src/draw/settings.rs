@@ -8,7 +8,7 @@ pub fn draw_settings_content(
     ctx: PageCtx,
     page: usize,
     hits: &mut Vec<(Rect, crate::settings::SettingsHit)>,
-) {
+) -> i32 {
     // 解构成**与原来同名**的局部变量：这样函数体一行都不用改（重构风险最低的做法）
     let PageCtx {
         mouse,
@@ -48,7 +48,10 @@ pub fn draw_settings_content(
         w: sidebar_w - theme::size::px(24),
         h: theme::size::px(26),
     };
-    let sidebar_top = search.y - r.y + search.h + theme::size::px(16);
+    // 搜索框与第一段分组标题之间留 8px：旧版留 16px，结果分组标题被压到
+    // 行文字上（layout dump 里标题 15.9px 高、下一行文字从 +13px 开始，重叠 2.9px）。
+    // 把省下的 8px 分给 5 个分组标题（每个多 3px），行高仍是 22px。
+    let sidebar_top = search.y - r.y + search.h + theme::size::px(8);
 
     // 正文视口：左栏固定，右侧可滚。裁剪必须覆盖**所有图元**（含开关轨道与描边），
     // 否则滚出窗口的控件会画到下面的窗口/Dock 上 —— 这是审图时发现的真 bug。
@@ -84,7 +87,7 @@ pub fn draw_settings_content(
     let page_bg = Rect { x: r.x + sidebar_w, y: r.y, w: r.w - sidebar_w, h: r.h };
     fill_clipped(buf, w, h, page_bg, r, radius::LG, color::inset(), 1.0);
 
-    let Some(tr) = tr else { set_clip(None); return };
+    let Some(tr) = tr else { set_clip(None); return 0 };
     // 文字也要裁到正文视口；content.rs 会在这个窗口画完后统一 `set_clip(None)`。
     tr.set_clip(Some((r.x, r.y, r.x + r.w, r.y + r.h)));
 
@@ -138,22 +141,28 @@ pub fn draw_settings_content(
     tr.set_over_width(Some(
         (r.w - sidebar_w - theme::size::px(theme::size::CONTENT_PAD)) as f32,
     ));
-    let gap = theme::size::px(2);
-    // 通顶侧栏吃掉了标题栏那 38px，又从顶部加了搜索框；chrome 必须把这段算进去，
-    // 否则 17 页会从"通知"开始被切掉。
-    let chrome = sidebar_top + theme::size::px(4) + groups * theme::size::px(13) + groups.saturating_sub(1) * gap;
-    // 行高随字体一起缩放；上限 21（150% 下 31）。100% 下可用高度算出约 20。
+    // macOS System Settings 的侧栏**不写分组标题**：只用 10px 留白 +
+    // 一条极淡的隔离线分段，列表本身是连续的。旧版为了不重复“系统”叠了
+    // 5 行 16px 分组文字，读起来更像网页表单，也吃掉了本可以还给行高的高度。
+    let group_gap = theme::size::px(10);
+    let chrome = sidebar_top + theme::size::px(4) + groups.saturating_sub(1) * group_gap;
+    // 行高随字体一起缩放；上限 28（150% 下 42）。100% 下 760 高屏约 25，
+    // 800 高屏约 27 —— 更接近 macOS 侧栏的呼吸感。
     let row_h = (((r.h - chrome).max(0)) / PAGES.len().max(1) as i32)
-        .clamp(theme::size::px(17), theme::size::px(21));
+        .clamp(theme::size::px(17), theme::size::px(28));
     for (i, p) in PAGES.iter().enumerate() {
         // **按原文比较**（`p.group`），只在绘制时翻译：拿翻译后的文本互相比较的话，
         // 同一分组会因为两次取到的文本不同而重复出标题。
         if p.group != group {
             if !group.is_empty() {
-                y += gap;
+                y += group_gap;
+                // 分组隔离线：不写标题，只留一条 1px 的发丝线，位置在留白中间。
+                fill_rect(
+                    buf, w, h,
+                    Rect { x: r.x + theme::size::px(theme::size::INSET_SM), y: y - group_gap / 2, w: sidebar_w - theme::size::px(theme::size::INSET_SM) * 2, h: 1 },
+                    color::hairline(), 0.07,
+                );
             }
-            widgets::group_header(buf, w, h, r.x + theme::size::px(theme::size::INSET_SM), y, p.group_in(lang), Some(tr));
-            y += theme::size::px(13);
             group = p.group;
         }
         // 仍然放不下（页数极多）：如实裁剪而不是画到窗口外
@@ -166,12 +175,12 @@ pub fn draw_settings_content(
         if selected {
             // macOS 设置侧栏的选中项是整行 accent 填充 + 白字，而不是淡蓝底黑字：
             // 后者会立刻读成 Windows 11 的列表选择。
-            rounded_rect(buf, w, h, row, radius::MD, color::accent(), 0.94);
+            rounded_rect(buf, w, h, row, radius::SM, color::accent(), 0.86);
         } else if hovered {
-            rounded_rect(buf, w, h, row, radius::MD, color::hairline(), state::hover());
+            rounded_rect(buf, w, h, row, radius::SM, color::hairline(), state::hover());
         }
         // 彩色页图标：macOS 设置侧栏不是一串纯文字
-        let icon_size = theme::size::px(18).min(row.h - 2);
+        let icon_size = theme::size::px(20).min(row.h - 2);
         draw_settings_page_icon(
             buf, w, h,
             row.x + theme::size::px(7),
@@ -243,8 +252,9 @@ pub fn draw_settings_content(
         st: widgets::States, tr: &TextRenderer,
     ) {
         rounded_rect(buf, w, h, r, radius::LG, color::surface_2(), 0.99);
-        rounded_outline(buf, w, h, r, radius::LG, color::hairline(), 0.09);
-        fill_rect(buf, w, h, Rect { x: r.x + 12, y: r.y + 1, w: (r.w - 24).max(0), h: 1 }, color::HIGHLIGHT, 0.10);
+        // macOS 分组卡是“白纸浮在灰底上”，不是带描边和顶部高光的塑料片。
+        // 之前 0.09 的 hairline + 1px 高光让每张卡都有一圈明显的边，读起来像网页表单。
+        rounded_outline(buf, w, h, r, radius::LG, color::hairline(), 0.025);
         widgets::row(buf, w, h, r, title, subtitle, st, Some(tr));
     }
 
@@ -253,8 +263,8 @@ pub fn draw_settings_content(
     /// 旧实现给每一行各包一张卡，视觉上变成一串独立贴纸，读不出"组"。
     fn group_card(buf: &mut [u32], w: usize, h: usize, r: Rect) {
         rounded_rect(buf, w, h, r, radius::LG, color::surface_2(), 0.99);
-        rounded_outline(buf, w, h, r, radius::LG, color::hairline(), 0.09);
-        fill_rect(buf, w, h, Rect { x: r.x + 12, y: r.y + 1, w: (r.w - 24).max(0), h: 1 }, color::HIGHLIGHT, 0.10);
+        // 只留极淡的外轮廓（0.025），不再压顶部高光：卡片靠灰底与圆角分层。
+        rounded_outline(buf, w, h, r, radius::LG, color::hairline(), 0.025);
     }
 
     /// 分组内的行：不重复画卡片底，只在右侧放开关。
@@ -496,8 +506,8 @@ pub fn draw_settings_content(
                 tr,
                 buf, w, h, (content.x + theme::size::px(theme::size::CONTENT_PAD)) as f32, &mut ry,
                 crate::i18n::tr(
-                    crate::i18n::pick(lang, "点一行即安装（装之前会弹确认卡片，还会做依赖预检）。", "Click a row to install (a confirmation card pops up first, plus a dependency pre-check)."),
-                    "Click a row to install (a confirmation card appears; dependencies are pre-checked).",
+                    crate::i18n::pick(lang, "点一行即安装。镜像内置应用直接复制到应用目录；第三方包仍走签名校验。", "Click a row to install. Image-bundled apps copy straight into the apps folder; third-party packages still go through signature checks."),
+                    "Click a row to install. Image-bundled apps copy straight into the apps folder; third-party packages still go through signature checks.",
                 ),
                 font::CAPTION, color::text_dim(), 0.85,
                 (content.w - theme::size::px(theme::size::CONTENT_PAD) * 2) as f32,
@@ -527,22 +537,93 @@ pub fn draw_settings_content(
                 ry += theme::size::px(theme::size::LINE_GAP);
             }
 
-            let rows: Vec<(String, String)> = (0..store.items().len())
-                .map(|i| (store.items()[i].name.clone(), store.row_hint(i, lang)))
-                .collect();
-            for (i, (name, hint)) in rows.iter().enumerate() {
-                let row = Rect { x: content.x + theme::size::px(theme::size::CONTROL_INSET), y: ry, w: row_w + 12, h: theme::size::px(theme::size::ROW_H) };
-                // 「已安装」那一行**不给命中区**：它不该像个按钮一样能点
-                let clickable = store.action_of(i).map(|a| a.actionable()).unwrap_or(false);
-                widgets::row(
-                    buf, w, h, row, name, Some(hint),
-                    widgets::States { disabled: !clickable, ..widgets::States::at(row, mouse) },
-                    Some(tr),
-                );
-                if clickable {
-                    hits.push((row, SettingsHit::InstallApp(i)));
+            // 应用卡片：图标 + 名称/简介 + 右侧“安装”按钮。
+            // 这比一排纯文本行更像 App Store：用户一眼能看到“这里有一个应用，
+            // 这个按钮会把它装进来”，而不是猜整行能不能点。
+            let card_h = theme::size::px(68);
+            for i in 0..store.items().len() {
+                let it = &store.items()[i];
+                let act = store.action_of(i);
+                let clickable = act.map(|a| a.actionable()).unwrap_or(false);
+                let card = Rect {
+                    x: content.x + theme::size::px(theme::size::CONTROL_INSET),
+                    y: ry,
+                    w: row_w + 12,
+                    h: card_h,
+                };
+                let st = widgets::States { disabled: !clickable, ..widgets::States::at(card, mouse) };
+                rounded_rect(buf, w, h, card, radius::MD, color::surface_2(), if clickable { 0.72 } else { 0.44 });
+                if clickable && st.hover {
+                    rounded_rect(buf, w, h, card, radius::MD, color::hairline(), state::hover());
                 }
-                ry += theme::size::px(theme::size::ROW_TALL);
+                // 44px squircle 图标，颜色按索引固定：便签琥珀、番茄钟珊瑚、系统信息绿。
+                let tile = Rect {
+                    x: card.x + theme::size::px(12),
+                    y: card.y + (card_h - theme::size::px(44)) / 2,
+                    w: theme::size::px(44),
+                    h: theme::size::px(44),
+                };
+                let tint = match i {
+                    0 => [245, 166, 35],
+                    1 => [255, 92, 92],
+                    _ => [52, 199, 89],
+                };
+                rounded_rect(buf, w, h, tile, radius::MD, tint, 0.96);
+                let glyph = match i {
+                    0 => "记".to_string(),
+                    1 => "时".to_string(),
+                    2 => "系".to_string(),
+                    _ => it.name.chars().next().unwrap_or('A').to_string(),
+                };
+                let gw = tr.measure(&glyph, font::TITLE);
+                tr.draw(
+                    buf, w, h,
+                    tile.x as f32 + (tile.w as f32 - gw) / 2.0,
+                    tr.vcenter(tile.y as f32, tile.h as f32, font::TITLE),
+                    &glyph, font::TITLE, color::HIGHLIGHT, 0.96,
+                );
+                let text_x = (tile.x + tile.w + theme::size::px(12)) as f32;
+                tr.draw(
+                    buf, w, h, text_x, card.y as f32 + theme::size::px(13) as f32,
+                    &it.name, font::BODY, color::text(),
+                    if clickable { 0.96 } else { 0.62 },
+                );
+                let sub = if it.desc.is_empty() {
+                    format!("v{}", it.version)
+                } else {
+                    format!("v{} · {}", it.version, it.desc)
+                };
+                tr.draw(
+                    buf, w, h, text_x, card.y as f32 + theme::size::px(33) as f32,
+                    &sub, font::CAPTION, color::text_dim(), 0.78,
+                );
+                let btn = Rect {
+                    x: card.x + card.w - theme::size::px(88),
+                    y: card.y + (card_h - theme::size::px(28)) / 2,
+                    w: theme::size::px(72),
+                    h: theme::size::px(28),
+                };
+                if let Some(a) = act {
+                    if a.actionable() {
+                        let label = crate::i18n::pick(lang, a.label(), a.label_en());
+                        let bst = widgets::States::at(btn, mouse);
+                        widgets::button(
+                            buf, w, h, btn, label, widgets::BtnKind::Secondary, bst, Some(tr),
+                        );
+                        hits.push((card, SettingsHit::InstallApp(i)));
+                    } else {
+                        // 已安装：绿色状态字，不是按钮。
+                        let label = crate::i18n::pick(lang, a.label(), "Installed");
+                        let tw = tr.measure(label, font::CAPTION);
+                        tr.draw(
+                            buf, w, h,
+                            btn.x as f32 + (btn.w as f32 - tw) / 2.0,
+                            tr.vcenter(btn.y as f32, btn.h as f32, font::CAPTION),
+                            label, font::CAPTION, [52, 199, 89], 0.96,
+                        );
+                    }
+                }
+                ry += card_h + theme::size::px(8);
                 if ry > content.y + content.h - 60 {
                     break;
                 }
@@ -985,13 +1066,14 @@ pub fn draw_settings_content(
                 ry += theme::size::px(theme::size::GROUP_GAP);
             }
 
-            // 创建
+            // 创建动作也要落在卡片里：这一页此前从上到下几乎全是裸文字，
+            // 和「外观」「通知」的白卡分组不是同一套视觉语言。
             let r_new = Rect { x: content.x + theme::size::px(theme::size::CONTROL_INSET), y: ry, w: row_w + 12, h: theme::size::px(theme::size::ROW_H) };
-            widgets::row(
+            card_row(
                 buf, w, h, r_new,
                 crate::i18n::tr("创建快照", "Create snapshot"),
                 Some(crate::i18n::tr("把当前配置存一份", "Save the current configuration")),
-                widgets::States::at(r_new, mouse), Some(tr),
+                widgets::States::at(r_new, mouse), tr,
             );
             hits.push((r_new, SettingsHit::CreateSnapshot));
             // 步长跟着**缩放后的高度**走：写死的话 150% 下高度变大、步长不变，
@@ -1128,16 +1210,38 @@ pub fn draw_settings_content(
                 crate::i18n::tr("全部快捷键", "All shortcuts"), Some(tr),
             );
             ry += theme::size::px(theme::size::HINT_GAP);
-            for sc in crate::shortcuts::SHORTCUTS {
-                let row = Rect { x: content.x + theme::size::px(theme::size::CONTROL_INSET), y: ry, w: row_w + 12, h: theme::size::px(theme::size::ROW_H) };
+            // 整张表是**一张分组卡**：旧版 14 条快捷键全是裸文字，滚到一半
+            // 连"这是列表还是说明段落"都分不出来，和外观页的白卡分组完全两套语言。
+            let n = crate::shortcuts::SHORTCUTS.len() as i32;
+            let row_h = theme::size::px(theme::size::ROW_TALL);
+            let list_card = Rect {
+                x: content.x + theme::size::px(theme::size::CONTROL_INSET),
+                y: ry - theme::size::px(2),
+                w: row_w + 12,
+                h: row_h * n + theme::size::px(4),
+            };
+            group_card(buf, w, h, list_card);
+            for (i, sc) in crate::shortcuts::SHORTCUTS.iter().enumerate() {
+                let row = Rect { x: list_card.x, y: ry, w: list_card.w, h: row_h };
+                if i > 0 {
+                    widgets::divider(
+                        buf, w, h,
+                        Rect {
+                            x: list_card.x + theme::size::px(14),
+                            y: row.y,
+                            w: list_card.w - theme::size::px(28),
+                            h: 1,
+                        },
+                    );
+                }
                 // 标题 = 键位，副标题 = 说明（两种语言都有，且有测试保证非空）
                 widgets::row(
                     buf, w, h, row, sc.keys_in(lang), Some(sc.desc_in(lang)),
                     widgets::States::at(row, mouse), Some(tr),
                 );
-                ry += theme::size::px(theme::size::ROW_TALL);
+                ry += row_h;
             }
-            ry += 6;
+            ry = list_card.y + list_card.h + theme::size::px(8);
             tr.draw(
                 buf, w, h, (content.x + theme::size::px(theme::size::CONTENT_PAD)) as f32, ry as f32,
                 crate::i18n::tr(
@@ -1387,24 +1491,24 @@ pub fn draw_settings_content(
                 crate::i18n::tr("界面字号", "Text size"), Some(scale_hint),
                 widgets::States { hover: false, ..Default::default() }, Some(tr),
             );
-            // 右侧值胶囊：让"可点击"有形状，而不是整行暗藏一个命中区。
+            // 右侧值按钮：和「-1 / +1」等次要按钮使用同一种控件语言，
+            // 而不是一枚悬在行尾、没有按压态的灰色胶囊。旧胶囊还把高度写死成
+            // 22px，150% 下字号变大、按钮不变，文字会顶出边框。
             let value = format!("{}%", s.ui_scale_pct);
-            let vw = (tr.measure(&value, font::BODY) + 20.0) as i32;
+            let vw = (tr.measure(&value, font::BODY) as i32 + theme::size::px(24))
+                .max(theme::size::px(56));
+            let vh = theme::size::px(24);
             let vb = Rect {
                 x: r_scale.x + r_scale.w - vw - theme::size::px(14),
-                y: r_scale.y + theme::size::px(11),
+                y: r_scale.y + (row_h - vh) / 2,
                 w: vw,
-                h: 22,
+                h: vh,
             };
-            rounded_rect(buf, w, h, vb, radius::SM, color::hairline(), 0.10);
-            rounded_outline(buf, w, h, vb, radius::SM, color::hairline(), 0.16);
-            tr.draw(
-                buf, w, h,
-                (vb.x + theme::size::px(10)) as f32,
-                tr.vcenter(vb.y as f32, vb.h as f32, font::BODY),
-                &value, font::BODY, color::text(), 0.86,
+            widgets::button(
+                buf, w, h, vb, &value, widgets::BtnKind::Secondary,
+                widgets::States::at(vb, mouse), Some(tr),
             );
-            hits.push((r_scale, SettingsHit::CycleUiScale));
+            hits.push((vb, SettingsHit::CycleUiScale));
             // 第一组四行现在连续排布 —— `ry` 仍然必须**手动推到它们下面**，
             // 否则后面的壁纸/息屏会画在这四行身上（layout-check 曾抓到重叠 26px）。
             ry = r1.y + row_h * 4;
@@ -1493,21 +1597,16 @@ pub fn draw_settings_content(
             ry = idle_card.y + idle_card.h + theme::size::px(28);
             // 性能 HUD（§5.10）：**默认关**。说明里写清"显示的是真实数字"，
             // 因为本项目对假数据零容忍 —— 用户有权知道这块面板值不值得信。
+            // 说明必须留在卡片里：旧版把它画在卡片外、窗口底边，和同页其它
+            // 开关的「标题 + 副标题」结构完全脱节（用户反馈的"割裂感"之一）。
             let hud = Rect { x: content.x + theme::size::px(theme::size::CONTROL_INSET), y: ry, w: row_w + 12, h: theme::size::px(theme::size::CTRL_H) };
-            let hud_hint = crate::i18n::pick(lang, "右下角显示真实帧时间与内存占用（排障用，默认关）", "Shows real frame time and memory in the bottom-right (for troubleshooting, off by default)");
-            toggle_row(buf, w, h, mouse, tr, hud, crate::i18n::pick(lang, "性能 HUD", "Performance HUD"),
-                       Some(crate::i18n::pick(lang, "右下角 · 排障用", "Troubleshooting")),
-                       s.perf_hud, SettingsHit::TogglePerfHud, hits);
-            ry = hud.y + hud.h + theme::size::px(theme::size::GAP_TIGHT);
-            draw_wrapped(
-                tr, buf, w, h,
-                (content.x + theme::size::px(theme::size::CONTENT_PAD)) as f32,
-                &mut ry,
-                hud_hint,
-                font::CAPTION, color::text_dim(), 0.85,
-                (content.w - theme::size::px(theme::size::CONTENT_PAD) * 2) as f32,
+            toggle_row(
+                buf, w, h, mouse, tr, hud,
+                crate::i18n::pick(lang, "性能 HUD", "Performance HUD"),
+                Some(crate::i18n::pick(lang, "右下角显示真实帧时间与内存（默认关）", "Real frame time and memory, bottom-right (off by default)")),
+                s.perf_hud, SettingsHit::TogglePerfHud, hits,
             );
-            ry += theme::size::px(theme::size::GAP_HUGE);
+            ry = hud.y + hud.h + theme::size::px(theme::size::GAP_WIDE);
             // 恢复默认（批次 L-1）：用户改坏了能回去。**真的重置**，不是只改显示。
             let reset = Rect { x: content.x + theme::size::px(theme::size::CONTROL_INSET), y: ry, w: row_w + 12, h: theme::size::px(theme::size::ROW_H) };
             widgets::row(buf, w, h, reset, crate::i18n::pick(lang, "恢复默认外观", "Restore default appearance"),
@@ -1542,16 +1641,25 @@ pub fn draw_settings_content(
             tr.draw(buf, w, h, (content.x + theme::size::px(theme::size::CONTENT_PAD)) as f32, (ry + 42) as f32, &tz, font::CAPTION, color::text_dim(), 0.9);
             ry += theme::size::px(78);
 
-            let r1 = Rect { x: content.x + theme::size::px(theme::size::CONTROL_INSET), y: ry, w: row_w + 12, h: theme::size::px(theme::size::CTRL_H) };
-            toggle_row(buf, w, h, mouse, tr, r1, crate::i18n::pick(lang, "24 小时制", "24-hour clock"), Some(crate::i18n::pick(lang, "关闭后显示为「下午 9:10」", "Off shows 9:10 PM")), s.clock_24h, SettingsHit::Clock24h, hits);
-            // 步长跟着**缩放后的高度**走：写死的话 150% 下高度变大、步长不变，
-            // 下一个元素会落在这一行里面（静态扫描 `scripts/scale-audit.py` 发现，附录 CO）。
-            ry += theme::size::px(theme::size::CTRL_H) + 4;
-            let r2 = Rect { x: content.x + theme::size::px(theme::size::CONTROL_INSET), y: ry, w: row_w + 12, h: theme::size::px(theme::size::CTRL_H) };
-            toggle_row(buf, w, h, mouse, tr, r2, crate::i18n::pick(lang, "显示秒", "Show seconds"), Some(crate::i18n::pick(lang, "顶栏时钟精确到秒", "Top-bar clock shows seconds")), s.clock_seconds, SettingsHit::ClockSeconds, hits);
-            // 步长跟着**缩放后的高度**走：写死的话 150% 下高度变大、步长不变，
-            // 下一个元素会落在这一行里面（静态扫描 `scripts/scale-audit.py` 发现，附录 CO）。
-            ry += theme::size::px(theme::size::CTRL_H) + 10;
+            // 两个开关属于同一组：旧版给每行各包一张卡，读起来像两枚独立贴纸。
+            // 改成一张分组卡 + 中间发丝线，和「外观」页的前四行保持同一套结构。
+            let row_h = theme::size::px(theme::size::CTRL_H);
+            let r1 = Rect { x: content.x + theme::size::px(theme::size::CONTROL_INSET), y: ry, w: row_w + 12, h: row_h };
+            let r2 = Rect { x: r1.x, y: r1.y + row_h, w: r1.w, h: row_h };
+            let clock_group = Rect { x: r1.x, y: r1.y - theme::size::px(2), w: r1.w, h: row_h * 2 + theme::size::px(4) };
+            group_card(buf, w, h, clock_group);
+            widgets::divider(
+                buf, w, h,
+                Rect {
+                    x: clock_group.x + theme::size::px(14),
+                    y: r2.y,
+                    w: clock_group.w - theme::size::px(28),
+                    h: 1,
+                },
+            );
+            toggle_in_group(buf, w, h, mouse, tr, r1, crate::i18n::pick(lang, "24 小时制", "24-hour clock"), Some(crate::i18n::pick(lang, "关闭后显示为「下午 9:10」", "Off shows 9:10 PM")), s.clock_24h, SettingsHit::Clock24h, hits);
+            toggle_in_group(buf, w, h, mouse, tr, r2, crate::i18n::pick(lang, "显示秒", "Show seconds"), Some(crate::i18n::pick(lang, "顶栏时钟精确到秒", "Top-bar clock shows seconds")), s.clock_seconds, SettingsHit::ClockSeconds, hits);
+            ry = clock_group.y + clock_group.h + theme::size::px(10);
 
             // 时区微调：用两个按钮而不是滑杆 —— 时区是离散值、且要能精确到半小时
             let back = Rect { x: content.x + theme::size::px(theme::size::CONTROL_INSET), y: ry + 6, w: theme::size::px(theme::size::CTRL_H_SM) + 10, h: theme::size::px(theme::size::CTRL_H_SM) };
@@ -1560,7 +1668,15 @@ pub fn draw_settings_content(
             let fwd = Rect { x: back.x + back.w + theme::size::px(theme::size::GAP_TIGHT), y: back.y, w: back.w, h: back.h };
             widgets::button(buf, w, h, back, "-1", widgets::BtnKind::Secondary, widgets::States::at(back, mouse), Some(tr));
             widgets::button(buf, w, h, fwd, "+1", widgets::BtnKind::Secondary, widgets::States::at(fwd, mouse), Some(tr));
-            tr.draw(buf, w, h, (content.x + theme::size::px(124)) as f32, tr.vcenter(ry as f32, theme::size::px(42) as f32, font::CAPTION), crate::i18n::pick(lang, "时区（半小时制）", "Time zone (30-min steps)"), font::CAPTION, color::text_dim(), 0.9);
+            // 标签紧跟按钮，而不是钉在 x+124 的固定坐标上：150% 下按钮变宽后
+            // 固定坐标会让标签压在按钮上，100% 下又会空出一大段无意义留白。
+            tr.draw(
+                buf, w, h,
+                (fwd.x + fwd.w + theme::size::px(12)) as f32,
+                tr.vcenter(back.y as f32, back.h as f32, font::CAPTION),
+                crate::i18n::pick(lang, "时区（半小时制）", "Time zone (30-min steps)"),
+                font::CAPTION, color::text_dim(), 0.9,
+            );
             hits.push((back, SettingsHit::TzShift(-30)));
             hits.push((fwd, SettingsHit::TzShift(30)));
 
@@ -1874,80 +1990,82 @@ pub fn draw_settings_content(
         "通知" => {
             // §3.5：本页文案双语
             let lang = crate::i18n::lang();
-            // §3.2：通知历史。两个控件：是否记录 + 清空。
-            let r1 = Rect { x: content.x + theme::size::px(theme::size::CONTROL_INSET), y: ry, w: row_w + 12, h: theme::size::px(theme::size::CTRL_H) };
-            toggle_row(
-                buf,
-                w,
-                h,
-                mouse,
-                tr,
-                r1,
+            // §3.2：通知历史。旧版是「卡片开关 → 裸文字动作 → 又一张卡片」，
+            // 中间还有两段画在卡片外的说明，读成一页拼贴。现在两组各一张卡：
+            // 「通知历史」= 记录开关 + 清空动作；「提示音」= 声音开关 + 主题。
+            let row_h = theme::size::px(theme::size::ROW_TALL);
+            widgets::group_header(
+                buf, w, h, content.x + theme::size::px(theme::size::CONTENT_PAD), ry,
+                crate::i18n::tr("通知历史", "Notification history"), Some(tr),
+            );
+            ry += theme::size::px(theme::size::GROUP_GAP);
+
+            let r1 = Rect { x: content.x + theme::size::px(theme::size::CONTROL_INSET), y: ry, w: row_w + 12, h: row_h };
+            let clear = Rect { x: r1.x, y: r1.y + row_h, w: r1.w, h: row_h };
+            let history_group = Rect {
+                x: r1.x,
+                y: r1.y - theme::size::px(2),
+                w: r1.w,
+                h: row_h * 2 + theme::size::px(4),
+            };
+            group_card(buf, w, h, history_group);
+            widgets::divider(
+                buf, w, h,
+                Rect {
+                    x: history_group.x + theme::size::px(14),
+                    y: clear.y,
+                    w: history_group.w - theme::size::px(28),
+                    h: 1,
+                },
+            );
+            toggle_in_group(
+                buf, w, h, mouse, tr, r1,
                 crate::i18n::pick(lang, "记录通知历史", "Keep notification history"),
-                Some(crate::i18n::pick(lang, "关掉后不进历史", "Off: not in history")),
-                s.record_notifications,
-                SettingsHit::ToggleRecordNotifications,
-                hits,
+                Some(crate::i18n::pick(lang, "关掉后不进历史；提示条本身照常显示", "Off: toasts still show, just not in history")),
+                s.record_notifications, SettingsHit::ToggleRecordNotifications, hits,
             );
-            // 全文另起一行：行内放不下（150% 下超出 228px，附录 FJ 判读出来的），
-            // 用页面已有的 ry 流水画在行之下（附录 DV 的手法）。
-            ry = r1.y + r1.h + theme::size::px(theme::size::GAP_TIGHT);
-            draw_wrapped(
-                tr, buf, w, h,
-                (content.x + theme::size::px(theme::size::CONTENT_PAD)) as f32,
-                &mut ry,
-                crate::i18n::pick(lang, "关掉后不再记录（提示条本身照常显示，只是不再进历史）", "When off, nothing is recorded (toasts still show, they just stay out of history)"),
-                font::CAPTION, color::text_dim(), 0.85,
-                (content.w - theme::size::px(theme::size::CONTENT_PAD) * 2) as f32,
-            );
-            ry += theme::size::px(theme::size::GAP_HUGE);
-            // 清空：**动作类**，由事件循环执行（绘制期不改状态）
-            let clear = Rect { x: content.x + theme::size::px(theme::size::CONTROL_INSET), y: ry, w: row_w + 12, h: theme::size::px(theme::size::ROW_H) };
+            // 清空：**动作类**，由事件循环执行（绘制期不改状态）。
+            // 副标题里保留「从控制中心打开」这条入口，不再在卡片外单独漂一行。
             widgets::row(
-                buf,
-                w,
-                h,
-                clear,
+                buf, w, h, clear,
                 crate::i18n::pick(lang, "清空通知历史", "Clear notification history"),
-                Some(crate::i18n::pick(lang, "只清历史，不影响任何其它设置", "Clears history only; no other setting is touched")),
-                widgets::States::at(clear, mouse),
-                Some(tr),
+                Some(crate::i18n::pick(lang, "只清历史；通知中心从控制中心打开", "History only; opens from Control Center")),
+                widgets::States::at(clear, mouse), Some(tr),
             );
             hits.push((clear, SettingsHit::ClearNotifications));
-            ry += theme::size::px(52);
-            draw_wrapped(
-                tr,
-                buf,
-                w,
-                h,
-                (content.x + theme::size::px(theme::size::CONTENT_PAD)) as f32,
-                &mut ry,
-                crate::i18n::pick(lang, "在控制中心里打开", "Opens from the control center"),
-                font::CAPTION,
-                color::text_dim(),
-                0.75,
-                (content.w - theme::size::px(theme::size::CONTENT_PAD) * 2) as f32,
-            );
+            ry = history_group.y + history_group.h + theme::size::px(theme::size::GAP_WIDE);
+
             // §5.12 声音：开关 + 主题（这个开关此前**只有字段没有界面**）
-            ry += theme::size::px(theme::size::GAP_TIGHT);
             widgets::group_header(
                 buf, w, h, content.x + theme::size::px(theme::size::CONTENT_PAD), ry,
                 crate::i18n::tr("提示音", "Sounds"), Some(tr),
             );
             ry += theme::size::px(theme::size::GROUP_GAP);
-            let r_on = Rect { x: content.x + theme::size::px(theme::size::CONTROL_INSET), y: ry, w: row_w + 12, h: theme::size::px(theme::size::ROW_H) };
-            toggle_row(
+            let r_on = Rect { x: content.x + theme::size::px(theme::size::CONTROL_INSET), y: ry, w: row_w + 12, h: row_h };
+            let r_theme = Rect { x: r_on.x, y: r_on.y + row_h, w: r_on.w, h: row_h };
+            let sound_group = Rect {
+                x: r_on.x,
+                y: r_on.y - theme::size::px(2),
+                w: r_on.w,
+                h: row_h * 2 + theme::size::px(4),
+            };
+            group_card(buf, w, h, sound_group);
+            widgets::divider(
+                buf, w, h,
+                Rect {
+                    x: sound_group.x + theme::size::px(14),
+                    y: r_theme.y,
+                    w: sound_group.w - theme::size::px(28),
+                    h: 1,
+                },
+            );
+            toggle_in_group(
                 buf, w, h, mouse, tr, r_on,
                 crate::i18n::tr("提示音", "Notification sounds"),
-                Some(crate::i18n::tr(
-                    crate::i18n::pick(lang, "AI 完成 / 需要确认 / 失败各用不同音高", "AI done / needs confirmation / failed each use a different pitch"),
-                    "Different tones for done / confirm / error",
-                )),
+                Some(crate::i18n::pick(lang, "AI 完成 / 需要确认 / 失败各用不同音高", "Different tones for done / confirm / error")),
                 s.notify_sound, SettingsHit::ToggleNotifySound, hits,
             );
-            ry += theme::size::px(theme::size::ROW_TALL);
             let theme = crate::audio::SoundTheme::of(s.sound_theme);
-            let r_theme = Rect { x: content.x + theme::size::px(theme::size::CONTROL_INSET), y: ry, w: row_w + 12, h: theme::size::px(theme::size::ROW_H) };
             widgets::row(
                 buf, w, h, r_theme,
                 &format!(
@@ -1959,7 +2077,6 @@ pub fn draw_settings_content(
                 widgets::States::at(r_theme, mouse), Some(tr),
             );
             hits.push((r_theme, SettingsHit::CycleSoundTheme));
-
         }
         _ => {}
     }
@@ -1974,13 +2091,17 @@ pub fn draw_settings_content(
     // Apple 的设置页没有标题下横线：标题和卡片之间靠留白分层。旧的分隔线
     // 会把页眉读成 Windows 的"对话框标题栏"，已移除。
     // 右侧滚动指示（仅当正文比视口高）：macOS 的 overlay scrollbar，3px 半透明。
-    let content_bottom = hits
+    // 总高必须在 `retain` **之前**算：滚出视口的命中仍属于正文，删掉会让总高缩水。
+    // 没有控件的页（快捷键）则由绘制游标 `ry` 兜底 —— 这正是 round7 里
+    // "快捷键最后几条滚不出来、连滚动条都没有"的根因。
+    let hit_bottom = hits
         .iter()
         .filter(|(rr, _)| rr.x >= viewport.x + sidebar_w)
-        .map(|(rr, _)| rr.y + rr.h + settings_scroll)
+        .map(|(rr, _)| rr.y + rr.h)
         .max()
         .unwrap_or(viewport.y);
-    let total = (content_bottom - viewport.y + 40).max(0);
+    let content_bottom = hit_bottom.max(ry + theme::size::px(24));
+    let total = (content_bottom + settings_scroll - viewport.y + 40).max(0);
     if total > viewport.h && viewport.h > 40 {
         let track = Rect { x: viewport.x + viewport.w - 7, y: viewport.y + 6, w: 3, h: viewport.h - 12 };
         rounded_rect(buf, w, h, track, 1.5, color::hairline(), 0.06);
@@ -1997,4 +2118,5 @@ pub fn draw_settings_content(
             && rr.y + rr.h <= viewport.y + viewport.h
     });
     set_clip(None);
+    total
 }

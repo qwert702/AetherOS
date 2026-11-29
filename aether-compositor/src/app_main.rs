@@ -52,9 +52,11 @@ pub(crate) fn main() -> anyhow::Result<()> {
     }
 
     // 截图自检模式：`--shot [1-4]` 渲染指定布局单帧后退出
-    #[cfg(not(target_os = "linux"))]
+    //
+    // 这个模式不依赖 minifb：它只画一帧并写 BMP。允许 Linux 构建使用，
+    // 是为了能在无显示设备/CI 里做设置页与缩放档的视觉走查；不能因为
+    // Linux 的系统内路径走 fbdev，就把唯一的无头审图入口也关掉。
     let args: Vec<String> = std::env::args().collect();
-    #[cfg(not(target_os = "linux"))]
     if let Some(pos) = args.iter().position(|a| a == "--shot") {
         // `--scale 100|125|150`（§2.4）：走查直接渲染指定缩放档。
         // **不写设置文件** —— 走查不该改用户配置；合法档位由 `ui::set_scale_pct` 吸附。
@@ -108,6 +110,9 @@ pub(crate) fn main() -> anyhow::Result<()> {
         // 真实启动路径在 main() 开头按同一份 settings 设过；`--shot` 直接造了
         // Renderer::new（Settings::default 是浅色），而进程启动时可能已被本机
         // settings.json 设成深色——不对齐就会出现"浅色壁纸 + 深色窗口"的假截图。
+        // 应用商店的目录在启动时扫一次：这样 `--settings-page 8` 的走查图
+        // 和真机第一次进页面看到的是同一份状态，而不是永远停在“正在扫描…”。
+        renderer.store.refresh(&crate::store::catalog_dir(), &apps_root());
         let shot_dark = args.iter().any(|a| a == "--dark") || renderer.settings.dark_mode;
         draw::theme::color::set_mode(if shot_dark {
             draw::theme::color::Mode::Dark
@@ -302,10 +307,17 @@ pub(crate) fn main() -> anyhow::Result<()> {
             for (r, i) in &renderer.music_hits {
                 push("music-rows", format!("row-{i}"), r);
             }
-            for (wi, close, min, max) in &renderer.window_lights {
+            for (id, min, zoom, close) in &renderer.window_lights {
+                // 走查输出仍用**下标**做可读标签：id 是进程内单调计数，写进
+                // 快照会让每次运行的 LAYOUT 都不可比。
+                let wi = desktop
+                    .wins
+                    .iter()
+                    .position(|w| w.id == *id)
+                    .unwrap_or(0);
                 push("window-lights", format!("win{wi}-close"), close);
                 push("window-lights", format!("win{wi}-min"), min);
-                push("window-lights", format!("win{wi}-max"), max);
+                push("window-lights", format!("win{wi}-max"), zoom);
             }
             let snap = serde_json::json!({
                 "w": WIDTH,
@@ -558,8 +570,17 @@ pub(crate) fn preview_main() -> anyhow::Result<()> {
 
     let start = Instant::now();
     let mut drag: Option<(usize, f32, f32)> = None;
+    // 拖拽起点与“确实移动过”标志：窗口标题若本来就落在吸附区（设置窗口的
+    // 标题栏 y=32..70 正好在 `detect` 的 top 区），一次普通点击也会被当成
+    // 拖到顶部而最大化。只有超过阈值的真实拖动才允许触发吸附。
+    let mut drag_origin = (0.0f32, 0.0f32);
+    let mut drag_moved = false;
     // 缩放中的窗口：(索引, 边, 按下时的原始矩形)
     let mut resize: Option<(usize, Edge, draw::Rect)> = None;
+    // 按下点与是否已越过拖动阈值。没有这两个状态，按住边缘的每一帧都会被
+    // 当成一次缩放 —— 单击边缘就会把窗口从平铺里摘出去。
+    let mut resize_origin: Option<(f32, f32)> = None;
+    let mut resize_moved = false;
     let mut snap_zone = layout::Snap::None;
     let mut toast: Option<(ToastMsg, Instant)> = None;
     let mut ai_input = String::new();
@@ -685,10 +706,13 @@ pub(crate) fn preview_main() -> anyhow::Result<()> {
                             // 与 fbdev 循环**同一套**处理：预览路径也不能例外，
                             // 否则"红灯能撤销、Ctrl+W 不能"这种漂移迟早出现。
                             drag = None;
+                            resize = None;
+                            drag_moved = false;
                             snap_zone = layout::Snap::None;
                             let title = win.title.clone();
+                            let id = win.id;
                             let _ = undo.keep_closed(*win);
-                            undo.push(UndoStep::ClosedWindow { at, title });
+                            undo.push(UndoStep::ClosedWindow { at, id, title });
                             push_toast(
                                 &mut toast,
                                 &mut renderer.notifs,
@@ -699,6 +723,8 @@ pub(crate) fn preview_main() -> anyhow::Result<()> {
                         }
                         CtrlOutcome::Message(msg) => {
                             drag = None;
+                            resize = None;
+                            drag_moved = false;
                             snap_zone = layout::Snap::None;
                             push_toast(&mut toast, &mut renderer.notifs, msg, notifications::Kind::Ok);
                             continue;
@@ -730,23 +756,31 @@ pub(crate) fn preview_main() -> anyhow::Result<()> {
                     }
                 }
                 minifb::Key::Key1 if alt => {
-                    if let Some(msg) = set_layout(&mut desktop, Layout::Float) {
-                        push_toast(&mut toast, &mut renderer.notifs, msg, notifications::Kind::Info);
+                    if record_layout_change(&mut undo, &desktop, Layout::Float) {
+                        if let Some(msg) = set_layout(&mut desktop, Layout::Float) {
+                            push_toast(&mut toast, &mut renderer.notifs, msg, notifications::Kind::Info);
+                        }
                     }
                 }
                 minifb::Key::Key2 if alt => {
-                    if let Some(msg) = set_layout(&mut desktop, Layout::TwoCol) {
-                        push_toast(&mut toast, &mut renderer.notifs, msg, notifications::Kind::Info);
+                    if record_layout_change(&mut undo, &desktop, Layout::TwoCol) {
+                        if let Some(msg) = set_layout(&mut desktop, Layout::TwoCol) {
+                            push_toast(&mut toast, &mut renderer.notifs, msg, notifications::Kind::Info);
+                        }
                     }
                 }
                 minifb::Key::Key3 if alt => {
-                    if let Some(msg) = set_layout(&mut desktop, Layout::ThreeCol) {
-                        push_toast(&mut toast, &mut renderer.notifs, msg, notifications::Kind::Info);
+                    if record_layout_change(&mut undo, &desktop, Layout::ThreeCol) {
+                        if let Some(msg) = set_layout(&mut desktop, Layout::ThreeCol) {
+                            push_toast(&mut toast, &mut renderer.notifs, msg, notifications::Kind::Info);
+                        }
                     }
                 }
                 minifb::Key::Key4 if alt => {
-                    if let Some(msg) = set_layout(&mut desktop, Layout::Monocle) {
-                        push_toast(&mut toast, &mut renderer.notifs, msg, notifications::Kind::Info);
+                    if record_layout_change(&mut undo, &desktop, Layout::Monocle) {
+                        if let Some(msg) = set_layout(&mut desktop, Layout::Monocle) {
+                            push_toast(&mut toast, &mut renderer.notifs, msg, notifications::Kind::Info);
+                        }
                     }
                 }
                 _ => {}
@@ -960,11 +994,25 @@ pub(crate) fn preview_main() -> anyhow::Result<()> {
                     ai_reply = Some((format!("⚠ {text}"), draw::BubbleKind::Ai, Instant::now()));
                 }
                 AiEvent::Action(name, args) => {
+                    // 增删/重排窗口的动作会让拖拽/缩放里记录的下标失效
+                    if matches!(name.as_str(), "open_app" | "close_active" | "layout_set") {
+                        drag = None;
+                        resize = None;
+                        drag_moved = false;
+                        term_dragging = false;
+                        snap_zone = layout::Snap::None;
+                    }
                     if let Some(msg) = apply_action(&mut desktop, &name, &args, &mut undo) {
                         push_toast(&mut toast, &mut renderer.notifs, toast_msg_1("Aether 执行 · {}", "Aether ran · {}", msg.text()), notifications::Kind::Info);
                     }
                 }
                 AiEvent::Confirm(req) => {
+                    // 确认弹窗是模态：出现时结束正在进行的拖拽/缩放
+                    drag = None;
+                    resize = None;
+                    drag_moved = false;
+                    term_dragging = false;
+                    snap_zone = layout::Snap::None;
                     thinking = false;
                     confirm = Some((*req, String::new()));
                 }
@@ -978,42 +1026,101 @@ pub(crate) fn preview_main() -> anyhow::Result<()> {
         }
 
         // ---- 鼠标：确认弹窗模态优先，其次拖拽优先，再次 UI 命中测试 ----
-        if down && confirm.is_some() {
-            // 权限确认弹窗独占命中：允许一次（L3 需回显匹配）/ 拒绝
-            let hit = renderer
-                .confirm_buttons
-                .iter()
-                .find(|(r, _)| r.contains(mx, my))
-                .map(|(_, b)| *b);
-            let echo_ok = confirm.as_ref().map(|(r, e)| r.echo_ok_input(e)).unwrap_or(false);
-            match hit {
-                Some(draw::ConfirmButton::Allow) if echo_ok => {
-                    if let Some((req, _)) = confirm.take() {
-                        dispatch_approved(req, &tx);
+        if confirm.is_some() {
+            // 权限确认弹窗是**完整模态**：打开期间鼠标只允许点弹窗里的按钮，
+            // 不能落到底下的标题栏/文件格/Dock。旧写法只在 `clicked` 那一帧
+            // 判模态，按住鼠标的后续帧 `clicked=false` 会直接穿透去操作背板。
+            if clicked {
+                let hit = renderer
+                    .confirm_buttons
+                    .iter()
+                    .find(|(r, _)| r.contains(mx, my))
+                    .map(|(_, b)| *b);
+                let echo_ok = confirm.as_ref().map(|(r, e)| r.echo_ok_input(e)).unwrap_or(false);
+                match hit {
+                    Some(draw::ConfirmButton::Allow) if echo_ok => {
+                        if let Some((req, _)) = confirm.take() {
+                            dispatch_approved(req, &tx);
+                        }
                     }
-                }
-                Some(draw::ConfirmButton::Allow) => {
-                    push_toast(&mut toast, &mut renderer.notifs, toast_msg("回显不匹配：请原样输入目标名", "Echo mismatch: type the target name exactly"), notifications::Kind::Info);
-                }
-                Some(draw::ConfirmButton::Deny) => {
-                    if let Some((req, _)) = confirm.take() {
-                        // 拒绝要回传服务端（撤销令牌 + 留痕），不能只关本地弹窗
-                        cancel_confirm(&req.token);
-                        push_toast(&mut toast, &mut renderer.notifs, toast_msg_1("已拒绝「{}」", "Denied 「{}」", req.tool), notifications::Kind::Info);
+                    Some(draw::ConfirmButton::Allow) => {
+                        push_toast(&mut toast, &mut renderer.notifs, toast_msg("回显不匹配：请原样输入目标名", "Echo mismatch: type the target name exactly"), notifications::Kind::Info);
                     }
+                    Some(draw::ConfirmButton::Deny) => {
+                        if let Some((req, _)) = confirm.take() {
+                            // 拒绝要回传服务端（撤销令牌 + 留痕），不能只关本地弹窗
+                            cancel_confirm(&req.token);
+                            push_toast(&mut toast, &mut renderer.notifs, toast_msg_1("已拒绝「{}」", "Denied 「{}」", req.tool), notifications::Kind::Info);
+                        }
+                    }
+                    None => {}
                 }
-                None => {}
             }
         } else if down {
+            // 侧栏/面包屑只在按下边沿触发。按住时 `down` 每帧为真，
+            // 直接查命中会让一次长按反复导航。
+            let sidebar_click = if clicked {
+                renderer
+                    .sidebar_hits
+                    .iter()
+                    .find(|(r, _)| r.contains(mx, my))
+                    .copied()
+            } else {
+                None
+            };
+            let crumb_click = if clicked {
+                renderer
+                    .crumb_hits
+                    .iter()
+                    .find(|(r, _)| r.contains(mx, my))
+                    .cloned()
+            } else {
+                None
+            };
+            let dock_click = if clicked {
+                renderer
+                    .dock_icons
+                    .iter()
+                    .position(|r| r.contains(mx, my))
+            } else {
+                None
+            };
+            // Dock 与菜单栏是覆盖层：落在它们上面的点不能被窗口边缘抢走，
+            // 否则点 Dock 图标会缩放它底下那扇窗。
+            let over_dock = renderer.dock_icons.iter().any(|r| r.contains(mx, my));
+            let over_dropdown = renderer
+                .dropdown
+                .as_ref()
+                .map(|(items, _)| items.iter().any(|r| r.contains(mx, my)))
+                .unwrap_or(false);
+            let over_terminal = focused_terminal(&desktop)
+                && active_term_contains(&desktop, tr.as_ref(), mx, my);
+            let edge_hit = if my < layout::TOP_BAR as f32
+                || over_dock
+                || over_dropdown
+                || over_terminal
+            {
+                None
+            } else {
+                topmost_edge(&desktop, mx, my)
+            };
             if let Some((idx, edge, orig)) = resize {
                 if down {
-                    if let Some(w) = desktop.wins.get_mut(idx) {
-                        apply_resize(w, edge, orig, mx, my);
-                    } else {
-                        resize = None;
+                    let started = resize_origin.unwrap_or((mx, my));
+                    if resize_moved || resize_should_apply(started, (mx, my)) {
+                        resize_moved = true;
+                        if let Some(w) = desktop.wins.get_mut(idx) {
+                            apply_resize(w, edge, orig, mx, my);
+                        } else {
+                            resize = None;
+                            resize_origin = None;
+                            resize_moved = false;
+                        }
                     }
                 } else {
                     resize = None;
+                    resize_origin = None;
+                    resize_moved = false;
                 }
             } else if term_dragging && down {
                 terminal_drag_select(&mut desktop, tr.as_ref(), mx, my, false);
@@ -1026,13 +1133,37 @@ pub(crate) fn preview_main() -> anyhow::Result<()> {
                 // essential + restart:false，**一次 panic 等于桌面永久死掉**（0.8 审计）。
                 if i >= desktop.wins.len() {
                     drag = None;
+                    drag_moved = false;
                     snap_zone = layout::Snap::None;
                 } else {
                     let w = &mut desktop.wins[i].rect;
-                    w.x += (mx - lx) as i32;
-                    w.y = (w.y + (my - ly) as i32).max(layout::TOP_BAR);
+                    // 至少留 96px 在屏内，且标题栏不能拖到屏幕底部以下 ——
+                    // 否则窗口会彻底消失（x <= MINIMIZED_X 还会被误判成“已最小化”）。
+                    w.x = (w.x + (mx - lx) as i32).clamp(96 - w.w, WIDTH as i32 - 96);
+                    w.y = (w.y + (my - ly) as i32)
+                        .clamp(layout::TOP_BAR, HEIGHT as i32 - metric::TITLE_HIT_H);
                     drag = Some((i, mx, my));
-                    snap_zone = if desktop.wins[i].floating {
+                    // 只有真正移动过，才允许吸附。阈值取 4px：手抖/单击不触发，
+                    // 正常拖动又能立即进入边缘吸附。
+                    if (mx - drag_origin.0).abs() + (my - drag_origin.1).abs() > 4.0 {
+                        drag_moved = true;
+                    }
+                    // 真的拖动起来才把窗口从平铺布局里摘出来。只是点一下标题栏
+                    // 不应该让它永久变成浮动窗口。
+                    if drag_moved {
+                        // 真的拖动起来才把窗口从平铺布局里摘出来。只是点一下标题栏
+                        // 不应该让它永久变成浮动窗口。
+                        if !desktop.wins[i].floating {
+                            desktop.wins[i].floating = true;
+                            desktop.wins[i].target = None;
+                        }
+                        // 最大化窗口被拖走/改尺寸后就不再是“最大化”了：不清 restore 的话，
+                        // 绿灯下一次会把用户刚摆好的窗口“恢复”到最大化之前的旧矩形。
+                        desktop.wins[i].restore = None;
+                        desktop.wins[i].restore_floating = false;
+                        desktop.wins[i].minimized_rect = None;
+                    }
+                    snap_zone = if drag_moved && desktop.wins[i].floating {
                         layout::detect(mx, my, WIDTH, HEIGHT)
                     } else {
                         layout::Snap::None
@@ -1046,26 +1177,44 @@ pub(crate) fn preview_main() -> anyhow::Result<()> {
                     .rev() // 后画的窗口在上层，命中优先
                     .find(|(_, mn, z, c)| mn.contains(mx, my) || z.contains(mx, my) || c.contains(mx, my))
                     .copied()
+                    // 命中区登记的是**稳定窗口 id**，不是下标：AI 在帧间关窗/抬前
+                    // 会让下标漂移，按旧下标动作会点到/关掉另一扇窗口。
+                    .and_then(|(id, mn, z, c)| {
+                        desktop
+                            .wins
+                            .iter()
+                            .position(|w| w.id == id)
+                            .map(|idx| (idx, mn, z, c))
+                    })
+                    .filter(|(idx, _, _, _)| topmost_window_at(&desktop, mx, my) == Some(*idx))
                 {
                 // Windows 三键（预览路径与 fbdev 路径同一套语义）
-                let msg = if min.contains(mx, my) {
-                    minimize_window(&mut desktop, idx)
-                } else if close.contains(mx, my) {
-                    // §5.1：红灯关窗也要**可撤销** —— 与 Ctrl+W 走同一条记录方式，
-                    // 否则「用哪个方式关的」会决定能不能撤销。
-                    match close_window(&mut desktop, idx) {
-                        Some((at, message, win)) => {
-                            let title = win.title.clone();
-                            let _ = undo.keep_closed(win);
-                            undo.push(UndoStep::ClosedWindow { at, title });
-                            Some(message)
-                        }
-                        None => None,
+                // 最小化/最大化前先激活被点的窗口；关窗不激活，
+                // 这样撤销关闭时还能插回原来的层序位置。
+                let msg = match window_light_action(&min, &zoom, &close, mx, my) {
+                    Some(WindowLightAction::Minimize) => {
+                        activate_window(&mut desktop, idx);
+                        minimize_window(&mut desktop, idx)
                     }
-                } else if zoom.contains(mx, my) {
-                    toggle_zoom(&mut desktop, idx, layout::work_area(WIDTH, HEIGHT))
-                } else {
-                    None
+                    Some(WindowLightAction::Close) => {
+                        // §5.1：红灯关窗也要**可撤销** —— 与 Ctrl+W 走同一条记录方式，
+                        // 否则「用哪个方式关的」会决定能不能撤销。
+                        match close_window(&mut desktop, idx) {
+                            Some((at, message, win)) => {
+                                let title = win.title.clone();
+                                let id = win.id;
+                                let _ = undo.keep_closed(win);
+                                undo.push(UndoStep::ClosedWindow { at, id, title });
+                                Some(message)
+                            }
+                            None => None,
+                        }
+                    }
+                    Some(WindowLightAction::Zoom) => {
+                        activate_window(&mut desktop, idx);
+                        toggle_zoom(&mut desktop, idx, layout::work_area(WIDTH, HEIGHT))
+                    }
+                    None => None,
                 };
                 drag = None;
                 snap_zone = layout::Snap::None;
@@ -1080,28 +1229,32 @@ pub(crate) fn preview_main() -> anyhow::Result<()> {
                 if terminal_drag_select(&mut desktop, tr.as_ref(), mx, my, true) {
                     term_dragging = true;
                 }
-            } else if let Some((idx, edge)) = topmost_edge(&desktop, mx, my) {
+            } else if let Some((idx, edge)) = edge_hit {
                 open_menu = None;
                 resize = begin_resize(&mut desktop, idx, edge);
+                resize_origin = Some((mx, my));
+                resize_moved = false;
                 drag = None;
                 snap_zone = layout::Snap::None;
             } else if my < layout::TOP_BAR as f32 {
-                // 1. 菜单栏区域
-                let hit_menu = renderer
-                    .menubar_menus
-                    .iter()
-                    .position(|r| r.contains(mx, my));
-                if let Some(mi) = hit_menu {
-                    open_menu = if open_menu == Some(mi) { None } else { Some(mi) };
-                } else if open_menu.is_some() {
-                    open_menu = None;
+                // 1. 菜单栏区域。只在按下边沿切换：按住时每帧取反会让菜单闪个不停。
+                if clicked {
+                    let hit_menu = renderer
+                        .menubar_menus
+                        .iter()
+                        .position(|r| r.contains(mx, my));
+                    if let Some(mi) = hit_menu {
+                        open_menu = if open_menu == Some(mi) { None } else { Some(mi) };
+                    } else if open_menu.is_some() {
+                        open_menu = None;
+                    }
                 }
             }
             // 2. 展开中的下拉菜单
             else if let Some((items, _labels)) = renderer.dropdown.clone() {
                 let hit = items.iter().position(|r| r.contains(mx, my));
                 if let Some(i) = hit {
-                    let (t, r) = run_menu_item(&mut desktop, open_menu.unwrap_or(0), i);
+                    let (t, r) = run_menu_item(&mut desktop, &mut undo, open_menu.unwrap_or(0), i);
                     if let Some(m) = t {
                         push_toast(&mut toast, &mut renderer.notifs, m, notifications::Kind::Info);
                     }
@@ -1112,43 +1265,35 @@ pub(crate) fn preview_main() -> anyhow::Result<()> {
                 open_menu = None;
             }
             // 3. Dock 图标 → 启动应用窗口
-            else if let Some(icon) = renderer.dock_icons.iter().position(|r| r.contains(mx, my)) {
+            else if let Some(icon) = dock_click {
                 // 这条路径是开发机预览（minifb），不是 Live ISO，所以没有安装向导
                 match dock_action(icon, &renderer.installed_apps, false) {
                     DockAction::Builtin(i) => {
                         // 已有同类窗口就抬到前面（最小化的先恢复），别再叠一个。
-                        // 预览路径以前只找“已最小化”的窗口，点 Dock 会不断多开同样的窗口。
-                        let title = APP_TITLES.get(i).copied().unwrap_or("");
-                        let existing = desktop
-                            .wins
-                            .iter()
-                            .rposition(|w| w.title == title);
-                        match existing {
-                            Some(idx) => {
-                                restore_if_minimized(&mut desktop, idx);
-                                desktop.active = idx;
-                            }
-                            None => {
-                                if let Some(msg) = open_app(&mut desktop, i) {
-                                    push_toast(&mut toast, &mut renderer.notifs, msg, notifications::Kind::Info);
-                                }
-                            }
+                        // 按稳定应用身份查找：文件标题会随目录变，英文标题也不是中文常量。
+                        if let Some(msg) = open_or_focus_builtin(&mut desktop, i) {
+                            push_toast(&mut toast, &mut renderer.notifs, msg, notifications::Kind::Info);
                         }
                     }
                     DockAction::Installed(id, name) => {
-                        if let Some(msg) = open_installed_app(&mut desktop, id, name) {
-                            push_toast(&mut toast, &mut renderer.notifs, msg, notifications::Kind::Info);
+                        let app = draw::AppId::Installed(id.to_string());
+                        match find_app_window(&desktop, &app) {
+                            Some(idx) => {
+                                restore_if_minimized(&mut desktop, idx);
+                                activate_window(&mut desktop, idx);
+                            }
+                            None => {
+                                if let Some(msg) = open_installed_app(&mut desktop, id, name) {
+                                    push_toast(&mut toast, &mut renderer.notifs, msg, notifications::Kind::Info);
+                                }
+                            }
                         }
                     }
                     DockAction::Installer | DockAction::Nothing => {}
                 }
             }
             // 3.4 侧栏"上级目录"
-            else if let Some((_, i)) = renderer
-                .sidebar_hits
-                .iter()
-                .find(|(r, _)| r.contains(mx, my))
-                .copied()
+            else if let Some((_, i)) = sidebar_click
             {
                 // 侧栏"位置"：接真实目录
                 if let Some((label, path)) = desktop.sidebar.get(i).cloned() {
@@ -1157,11 +1302,7 @@ pub(crate) fn preview_main() -> anyhow::Result<()> {
                     }
                 }
             }
-            else if let Some((_, path)) = renderer
-                .crumb_hits
-                .iter()
-                .find(|(r, _)| r.contains(mx, my))
-                .cloned()
+            else if let Some((_, path)) = crumb_click
             {
                 // 面包屑：点哪一段就跳到哪一级
                 let label = draw::path_leaf(&path);
@@ -1169,7 +1310,7 @@ pub(crate) fn preview_main() -> anyhow::Result<()> {
                     push_toast(&mut toast, &mut renderer.notifs, msg, notifications::Kind::Info);
                 }
             }
-            else if renderer.file_up.contains(mx, my) {
+            else if clicked && renderer.file_up.contains(mx, my) {
                 open_menu = None;
                 if let Some(msg) = go_up(&mut desktop) {
                     push_toast(&mut toast, &mut renderer.notifs, msg, notifications::Kind::Info);
@@ -1195,14 +1336,21 @@ pub(crate) fn preview_main() -> anyhow::Result<()> {
                 for i in (0..desktop.wins.len()).rev() {
                     let r = desktop.wins[i].rect;
                     let title_hit = Rect { x: r.x, y: r.y, w: r.w, h: metric::TITLE_HIT_H };
-                    if title_hit.contains(mx, my) {
+                    let body_hit = r.contains(mx, my);
+                    if title_hit.contains(mx, my) || body_hit {
                         let clicked = desktop.wins.remove(i);
                         desktop.wins.push(clicked);
                         desktop.active = desktop.wins.len() - 1;
                         let wi = desktop.wins.len() - 1;
-                        desktop.wins[wi].floating = true;
-                        desktop.wins[wi].target = None;
-                        drag = Some((wi, mx, my));
+                        // 只有标题栏能起拖；点正文只负责把窗口抬到最前。
+                        // 以前正文也会起拖，点预览正文再轻微移动就把窗口拖走了。
+                        // 也**不在按下时**把窗口改成浮动：普通点标题栏不该把平铺窗口
+                        // 永久踢出布局。只有指针真的移动超过阈值才脱离平铺。
+                        if title_hit.contains(mx, my) {
+                            drag = Some((wi, mx, my));
+                            drag_origin = (mx, my);
+                            drag_moved = false;
+                        }
                         break;
                     }
                 }
@@ -1210,8 +1358,11 @@ pub(crate) fn preview_main() -> anyhow::Result<()> {
             }
         } else {
             term_dragging = false;
+            // 缩放/拖拽状态必须在松手时清掉。以前 `resize` 只在 `if down`
+            // 分支里清，松手分支没清 —— 下一次在任何地方按下都会拿旧窗口继续缩放。
+            resize = None;
             if let Some((i, _, _)) = drag.take() {
-                if snap_zone != layout::Snap::None {
+                if drag_moved && snap_zone != layout::Snap::None {
                     if let Some(win) = desktop.wins.get_mut(i) {
                         win.target = Some(layout::rect(snap_zone, layout::work_area(WIDTH, HEIGHT)));
                         push_toast(&mut toast, &mut renderer.notifs, toast_msg_lang(|l| snap_zone.label_in(l).to_string()), notifications::Kind::Info);
@@ -1219,6 +1370,7 @@ pub(crate) fn preview_main() -> anyhow::Result<()> {
                 }
                 snap_zone = layout::Snap::None;
             }
+            drag_moved = false;
         }
 
         // ---- 布局目标 → 缓动动画 ----
@@ -1226,7 +1378,7 @@ pub(crate) fn preview_main() -> anyhow::Result<()> {
         let work = layout::work_area(WIDTH, HEIGHT);
         let tiled = layout::tiled_targets(desktop.wins.len(), lay, work);
         for (i, win) in desktop.wins.iter_mut().enumerate() {
-            if lay != Layout::Float && !win.floating {
+            if lay != Layout::Float && !win.floating && !is_minimized(win) {
                 win.target = tiled[i];
             }
             if let Some(tg) = win.target {
@@ -1426,7 +1578,13 @@ pub(crate) fn edge_at(win: &Win, mx: f32, my: f32) -> Option<Edge> {
 
 /// 最上层那条边（后画的窗口在上层，命中优先）。
 pub(crate) fn topmost_edge(desktop: &Desktop, mx: f32, my: f32) -> Option<(usize, Edge)> {
-    for (i, win) in desktop.wins.iter().enumerate().rev() {
+    for i in (0..desktop.wins.len()).rev() {
+        // 被更高层窗口盖住的窗口不能从下面“伸手”改尺寸：点在活动窗口内部，
+        // 即使正好落在一个后台窗口的边带里，也应该由活动窗口处理。
+        if desktop.wins[i + 1..].iter().any(|w| w.rect.contains(mx, my)) {
+            continue;
+        }
+        let win = &desktop.wins[i];
         if win.rect.w <= 0 {
             continue;
         }
@@ -1437,12 +1595,44 @@ pub(crate) fn topmost_edge(desktop: &Desktop, mx: f32, my: f32) -> Option<(usize
     None
 }
 
+/// 指针下最上层的窗口（后画的在上层）。窗口三键的命中要用它校验归属——
+/// 否则后台窗口的红黄绿若正好在指针下，会穿过上层窗口被点到。
+pub(crate) fn topmost_window_at(desktop: &Desktop, mx: f32, my: f32) -> Option<usize> {
+    desktop
+        .wins
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, w)| w.rect.contains(mx, my))
+        .map(|(i, _)| i)
+}
+
+/// 边缘缩放是否已经越过“真的在拖”的阈值。
+///
+/// `begin_resize` 只负责把窗口抬到最前并返回原始矩形，它本身**不改**布局归属。
+/// 但事件循环在按住期间每帧都会走到 `apply_resize`：没有这道门，用户只是
+/// 在边缘点一下（按下后原地松手），也会被判成一次拖动 —— 窗口脱离平铺、
+/// 最大化恢复矩形被清掉，下次绿灯就恢复到一个已经不存在的位置。
+pub(crate) const RESIZE_DRAG_THRESHOLD: f32 = 4.0;
+
+pub(crate) fn resize_should_apply(origin: (f32, f32), now: (f32, f32)) -> bool {
+    (now.0 - origin.0).abs() + (now.1 - origin.1).abs() > RESIZE_DRAG_THRESHOLD
+}
+
 /// 按鼠标位置改窗口矩形。以**按下时的原始矩形**为基准计算，
 /// 否则每次移动都在上一次结果上叠加，会产生累积漂移。
 ///
 /// 语义是"被拖的那条边跟着鼠标走"，而不是"在旧尺寸上加减"：
 /// 直接由鼠标坐标算出新尺寸/位置，重复应用同一坐标结果恒等。
 pub(crate) fn apply_resize(win: &mut Win, edge: Edge, orig: draw::Rect, mx: f32, my: f32) {
+    // 只有真的拖动边缘（MouseMove 调用到这里）才脱离平铺；单纯点一下边缘不改变布局归属。
+    win.floating = true;
+    win.target = None;
+    // 已经最大化过的窗口一旦被手动改尺寸，就不再是“最大化态”。
+    // 否则绿灯下一次会把用户刚调好的尺寸“恢复”成最大化之前的旧矩形。
+    win.restore = None;
+    win.restore_floating = false;
+    win.minimized_rect = None;
     const MIN_W: i32 = 320;
     const MIN_H: i32 = 200;
     let mx = mx.round() as i32;
@@ -1475,11 +1665,17 @@ pub(crate) fn apply_resize(win: &mut Win, edge: Edge, orig: draw::Rect, mx: f32,
 
 /// 开始缩放：脱离平铺并清掉动画目标（否则下一帧被布局改回去）。
 pub(crate) fn begin_resize(desktop: &mut Desktop, idx: usize, edge: Edge) -> Option<(usize, Edge, draw::Rect)> {
-    let win = desktop.wins.get_mut(idx)?;
-    win.floating = true;
-    win.target = None;
+    // 缩放对象必须同时被抬到最前：只改 active 不改层序，会让一个被别的窗口
+    // 盖住的窗口变成活动窗口（键盘焦点在幕后，后续点击判断也会失配）。
+    if idx >= desktop.wins.len() {
+        return None;
+    }
+    let win = desktop.wins.remove(idx);
+    let orig = win.rect;
+    desktop.wins.push(win);
+    let idx = desktop.wins.len() - 1;
     desktop.active = idx;
-    Some((idx, edge, win.rect))
+    Some((idx, edge, orig))
 }
 
 /// 点击是否落在**活动终端**的内容区里（决定按下是"选择文本"还是别的交互）。
@@ -1528,8 +1724,22 @@ pub(crate) fn terminal_drag_select(
 ///
 /// 终端是文本界面：它拿到焦点时，按键（尤其是 Ctrl+C/Ctrl+W 这类）
 /// 属于 shell 而不属于窗口管理器。否则 `Ctrl+C` 会被当成"关窗"，终端里永远中断不了命令。
+///
+/// 只认 `TermStatus::Running`：shell 已经 `exit` 的终端窗口仍然画着"会话已结束"，
+/// 但此时它没有任何输入对象。若继续让它吃键，Ctrl+K/Ctrl+W/Super 全被吞进
+/// 一个死会话，用户只能靠鼠标点别的窗口才能恢复 —— 键盘用户会被困死。
 pub(crate) fn focused_terminal(desktop: &Desktop) -> bool {
-    desktop.wins.get(desktop.active).map(|w| w.term.is_some()).unwrap_or(false)
+    desktop
+        .wins
+        .get(desktop.active)
+        .map(|w| {
+            w.term
+                .as_ref()
+                .map(|t| *t.status() == crate::term::TermStatus::Running)
+                .unwrap_or(false)
+                && !is_minimized(w)
+        })
+        .unwrap_or(false)
 }
 
 /// 每帧维护终端会话：读 PTY、并把窗口尺寸同步成 winsize。
@@ -1615,8 +1825,17 @@ pub(crate) fn set_layout(desktop: &mut Desktop, lay: Layout) -> Option<ToastMsg>
     }
     desktop.layout = lay;
     for w in &mut desktop.wins {
+        // 最小化的窗口必须继续留在屏外：`floating` 是它不被平铺拉回来的唯一保护。
+        // 以前这里无条件清零，切一次布局就会把最小化的窗口“复活”进平铺网格。
+        if is_minimized(w) {
+            continue;
+        }
         w.floating = false;
         w.target = None;
+        // 切布局等于放弃原来的最大化状态；否则绿灯下一次会“恢复”到一个
+        // 早已不存在的旧矩形，而不是重新最大化。
+        w.restore = None;
+        w.restore_floating = false;
     }
     Some(ToastMsg::new(format!("布局：{}", lay.label_in(crate::i18n::Lang::Zh)), format!("Layout: {}", lay.label_in(crate::i18n::Lang::En))))
 }
@@ -1646,6 +1865,25 @@ pub(crate) fn close_window(desktop: &mut Desktop, idx: usize) -> Option<(usize, 
             desktop.active -= 1;
         }
         desktop.active = desktop.active.min(desktop.wins.len() - 1);
+        // 若落到一个已最小化的窗口上，焦点继续给最上面的可见窗口 ——
+        // 否则键盘会进入看不见的终端，用户以为系统卡死。
+        if is_minimized(&desktop.wins[desktop.active]) {
+            if let Some(i) = desktop
+                .wins
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, w)| !is_minimized(w))
+                .map(|(i, _)| i)
+            {
+                desktop.active = i;
+            }
+        }
+        // 保证“焦点窗口 = 最上层窗口”：关掉上方窗口后原活动窗口可能被压到
+        // 下层，而绘制期只给活动窗口登记内容命中区。
+        focus_topmost_visible(desktop);
+        let active = desktop.active;
+        activate_window(desktop, active);
     }
     Some((idx, ToastMsg::new(format!("已关闭「{title}」"), format!("Closed \"{title}\"")), win))
 }
@@ -1655,11 +1893,16 @@ pub(crate) fn toggle_zoom(desktop: &mut Desktop, idx: usize, work: draw::Rect) -
     let win = desktop.wins.get_mut(idx)?;
     match win.restore.take() {
         Some(prev) => {
+            // 恢复布局归属：平铺窗口最大化前 floating=false，恢复后要回到布局；
+            // 浮动窗口恢复后仍浮动。此前一律留 floating=true，最大化再恢复的平铺窗口
+            // 会永远漂在网格上。
+            win.floating = win.restore_floating;
             win.target = Some(prev);
             Some(ToastMsg::new(format!("已恢复「{}」", win.title), format!("Restored \"{}\"", win.title)))
         }
         None => {
             win.restore = Some(win.rect);
+            win.restore_floating = win.floating;
             win.floating = true; // 脱离平铺，否则下一帧会被布局覆盖回去
             win.target = Some(work);
             Some(ToastMsg::new(format!("已最大化「{}」", win.title), format!("Maximized \"{}\"", win.title)))
@@ -1670,7 +1913,7 @@ pub(crate) fn toggle_zoom(desktop: &mut Desktop, idx: usize, work: draw::Rect) -
 /// 活动窗口若是文件管理器，返回它的网格布局（键盘导航要与画出来的一致）。
 pub(crate) fn active_files_grid(desktop: &Desktop) -> Option<draw::GridLayout> {
     let win = desktop.wins.get(desktop.active)?;
-    if win.kind != draw::WinKind::Files {
+    if win.kind != draw::WinKind::Files || is_minimized(win) {
         return None;
     }
     Some(draw::grid_layout(draw::files_grid_rect(win.rect)))
@@ -1712,6 +1955,7 @@ pub fn sync_wayland(desktop: &mut Desktop, session: &wayland::session::Session) 
             .map(|i| (i.width as u32, i.height as u32))
             .unwrap_or((1, 1));
         let win = Win {
+            id: new_win_id(),
             rect: Rect {
                 x: 120,
                 y: 120,
@@ -1725,8 +1969,11 @@ pub fn sync_wayland(desktop: &mut Desktop, session: &wayland::session::Session) 
                 role.title.clone()
             },
             kind: draw::WinKind::Wayland,
+            app: None,
             floating: true,
             restore: None,
+            restore_floating: false,
+            minimized_rect: None,
             preview: None,
             term: None,
             wayland: Some(draw::WaylandSurface {
@@ -1772,7 +2019,7 @@ pub(crate) fn push_str(input: &mut String, cursor: &mut textview::TextCursor, s:
 pub(crate) fn focused_preview(desktop: &mut Desktop) -> Option<(&mut textview::ScrollView, usize, usize)> {
     let idx = desktop.active;
     let w = desktop.wins.get_mut(idx)?;
-    if w.kind != draw::WinKind::Preview {
+    if w.kind != draw::WinKind::Preview || is_minimized(w) {
         return None;
     }
     let visible = draw::preview_visible_lines(w.rect);
@@ -1886,16 +2133,19 @@ pub(crate) fn apply_nav(desktop: &mut Desktop, key: input::NavKey) -> Option<Toa
         if desktop.wins.len() < 2 {
             return None;
         }
-        desktop.active = (desktop.active + 1) % desktop.wins.len();
+        let idx = (desktop.active + 1) % desktop.wins.len();
         // 切到**已最小化**的窗口时必须把它恢复 —— 这是 Windows 的 Alt+Tab 语义。
         //
         // 两种错法都要避免：
         // ① 不处理 → 焦点落在一个不可见的窗口上，用户看到的是"按了 Alt+Tab 什么都没发生"；
         // ② 直接跳过最小化的窗口 → 最小化的窗口就**键盘不可达**了（Dock 之外没有入口）。
-        let idx = desktop.active;
         if desktop.wins.get(idx).map(is_minimized).unwrap_or(false) {
             restore_if_minimized(desktop, idx);
         }
+        // 焦点窗口必须同时是**最上层**窗口。只改 `active` 不改层序的话，
+        // 焦点窗口会被别的窗口盖住，而绘制期只给活动窗口登记内容命中区 ——
+        // 用户点最上层的可见控件会被后台窗口截胡。
+        activate_window(desktop, idx);
         // 用 get 而不是直接索引：默认桌面现在**没有窗口**，索引会越界 panic
         return Some(ToastMsg::new(
             format!("焦点：{}", desktop.wins.get(desktop.active)?.title),
@@ -1978,23 +2228,47 @@ pub(crate) fn control_service(tx: mpsc::Sender<AiEvent>, unit: &'static str, act
     });
 }
 
-/// 把 `input::UiEvent` 映射成面板认识的按键。
+/// 把 `input::UiEvent` 映射成面板认识的按键；不归面板的事件返回 `None`。
 ///
 /// 面板**不直接依赖输入层**（那样它的按键行为就没法脱离 evdev 事件测），
-/// 所以这里做一次薄薄的转换 —— 而未识别的键映射成 `None`，由调用方吞掉。
-#[cfg(target_os = "linux")]
-pub(crate) fn palette_key_of(ev: &input::UiEvent) -> crate::palette::PaletteKey {
+/// 所以这里做一次薄薄的转换。
+///
+/// 这里曾经把所有未识别事件兜底成 `Escape`。后果不是"面板更安全"，而是
+/// **鼠标经过、按下、Shift/F1 之类任意键都会把面板直接关掉** —— 面板打开后
+/// 稍微动一下指针就消失，用户以为快捷键失灵。模态期间不认识的事件应当是
+/// "吞掉但保持打开"，而不是替用户按 Esc；关闭只由真正的 Escape 触发。
+// 纯逻辑（只碰 UiEvent / PaletteKey），不含平台调用；非 Linux 构建里确实没人调用，
+// 允许 dead_code 只是为了保住「Windows 侧 0 警告」，不影响跨平台单测。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn palette_key_of(ev: &input::UiEvent) -> Option<crate::palette::PaletteKey> {
     use crate::palette::PaletteKey as K;
     match ev {
-        input::UiEvent::Char(c) => K::Char(*c),
-        input::UiEvent::Backspace => K::Backspace,
-        input::UiEvent::Enter => K::Enter,
-        input::UiEvent::Escape => K::Escape,
+        input::UiEvent::Char(c) => Some(K::Char(*c)),
+        input::UiEvent::Backspace => Some(K::Backspace),
+        input::UiEvent::Enter => Some(K::Enter),
+        input::UiEvent::Escape => Some(K::Escape),
         // 上下键在输入层走 Nav
-        input::UiEvent::Nav(input::NavKey::Up) => K::Up,
-        input::UiEvent::Nav(input::NavKey::Down) => K::Down,
-        _ => K::Escape, // 兜底不会用到：调用方只在识别出的键上动作（见下）
+        input::UiEvent::Nav(input::NavKey::Up) => Some(K::Up),
+        input::UiEvent::Nav(input::NavKey::Down) => Some(K::Down),
+        _ => None,
     }
+}
+
+/// 命令面板打开时，哪些指针事件必须继续走鼠标处理才能点到面板。
+///
+/// 面板的键盘路由是模态，但**指针不能一起被模态吞掉**：
+/// `palette_hit` 和"点面板外关闭"都在 MouseUp 分支里，如果 MouseUp 被
+/// `KeyRoute::Palette` 提前吞掉，面板将永远点不到、也点不关。
+/// 滚轮不在此列：面板没有滚轮语义，应当吞掉，不能滚到背后的文件列表。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn palette_pointer_passthrough(ev: &input::UiEvent) -> bool {
+    matches!(
+        ev,
+        input::UiEvent::MouseMove { .. }
+            | input::UiEvent::MouseAbs { .. }
+            | input::UiEvent::MouseDown
+            | input::UiEvent::MouseUp
+    )
 }
 
 /// 面板的条目表：**三个来源装配**（应用 / 设置页 / 当前目录条目）。
@@ -2032,26 +2306,16 @@ pub(crate) fn run_palette_target(
     use crate::palette::Target;
     match target {
         Target::OpenApp(i) => {
-            if let Some(msg) = open_app(desktop, i) {
+            if let Some(msg) = open_or_focus_builtin(desktop, i) {
                 push_toast(toast, &mut renderer.notifs, msg, notifications::Kind::Info);
             }
         }
         Target::GotoPage(i) => {
             renderer.settings_page = i.min(settings::PAGES.len().saturating_sub(1));
-            // 没有设置窗口就先开一个（索引 4 = 设置，见 `open_app` 里的映射）
-            let has = desktop
-                .wins
-                .iter()
-                .any(|w| matches!(&w.kind, draw::WinKind::Settings));
-            if !has {
-                let _ = open_app(desktop, 4);
-            }
-            if let Some(idx) = desktop
-                .wins
-                .iter()
-                .position(|w| matches!(&w.kind, draw::WinKind::Settings))
-            {
-                desktop.active = idx;
+            // 没有设置窗口就开一个；已有则恢复/抬到最前（不能只改 active 索引，
+            // 那样窗口可能仍被别的窗口盖住）。
+            if let Some(msg) = open_or_focus_builtin(desktop, 4) {
+                push_toast(toast, &mut renderer.notifs, msg, notifications::Kind::Info);
             }
         }
         Target::OpenFile(i) => {
@@ -2771,13 +3035,21 @@ pub(crate) fn apply_ctrl(desktop: &mut Desktop, c: char, shift: bool) -> CtrlOut
 }
 
 /// 截图模式下立即就位（无缓动）。
+///
+/// **最小化窗口与浮动窗口必须跳过**：这个函数也被“撤销改布局”“撤销关窗”
+/// 调用，不是纯截图工具。若无条件按平铺目标写 `rect`，会把屏外的最小化窗口
+/// 拉回桌面，也会把用户手动摆好的浮动窗口硬塞回网格。
 #[cfg_attr(target_os = "linux", allow(dead_code))] // 仅预览/走查路径使用
 pub(crate) fn snap_now(desktop: &mut Desktop, lay: Layout) {
     let work = layout::work_area(WIDTH, HEIGHT);
     let tg = layout::tiled_targets(desktop.wins.len(), lay, work);
     for (i, w) in desktop.wins.iter_mut().enumerate() {
+        if is_minimized(w) || w.floating {
+            continue;
+        }
         if let Some(r) = tg[i] {
             w.rect = r;
+            w.target = None;
         }
     }
 }

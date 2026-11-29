@@ -51,12 +51,12 @@ fn fill_squircle_gradient(
             let mut c = three_stop(t, top, mid, bottom);
             // 上半部镜面：不是一整块白，而是随高度衰减的柔光
             if t < 0.52 {
-                let gloss = ((0.52 - t) / 0.52).powf(2.2) * 0.16;
+                let gloss = ((0.52 - t) / 0.52).powf(2.2) * 0.10;
                 c = mix(c, [255, 255, 255], gloss);
             }
             // 下半部环境遮蔽：让图标"坐"在光里，而不是悬浮贴纸
             if t > 0.55 {
-                let shade = ((t - 0.55) / 0.45).powf(2.0) * 0.12;
+                let shade = ((t - 0.55) / 0.45).powf(2.0) * 0.08;
                 c = mix(c, [0, 0, 0], shade);
             }
             blend_pixel(buf, y as usize * w + x as usize, c, cov);
@@ -204,7 +204,7 @@ pub fn draw_app_icon(
     let sz = |u: f32| ((u * s).round() as i32).max(1);
     let sym = color::HIGHLIGHT;
 
-    squircle_shadow(buf, w, h, tile, 0.42);
+    squircle_shadow(buf, w, h, tile, 0.28);
     fill_squircle_gradient(buf, w, h, tile, top, mid, bottom);
 
     // 形状的"内屏"：终端/设置这类工具类应用不是一块纯色塑料，而是一层玻璃。

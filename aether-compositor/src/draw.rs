@@ -224,7 +224,7 @@ pub struct Renderer {
     ///
     /// 此前红绿灯**只画不响应** —— 开了 8 个窗口后没有任何关闭手段，用户会直接卡住。
     /// 每帧重建，与窗口几何保持同步。
-    pub window_lights: Vec<(usize, Rect, Rect, Rect)>,
+    pub window_lights: Vec<(u64, Rect, Rect, Rect)>,
     /// "开始安装"按钮命中区
     pub installer_button: Rect,
     /// 权限确认弹窗的按钮命中区
@@ -520,7 +520,18 @@ impl Renderer {
                 let id = if win.floating { 1000 + i as u32 } else { i as u32 };
                 t.set_win_id(Some(id));
             }
-            draw_window(
+            // 只有**活动窗口**的内容控件可以接收点击。否则被别的窗口盖住的
+            // 文件格/侧栏/设置控件仍把命中区留在这一帧里，点击会在到达最上层
+            // 窗口之前被后台窗口“截胡”（例如 Settings 背后 Files 的格子）。
+            // 画完非活动窗口后把它新增的命中条目截掉；`file_up` 不是 Vec，单独快照。
+            // 窗口三键不截：非活动窗口的红黄绿仍应可点（与 macOS 行为一致）。
+            let cells_before = self.file_cells.len();
+            let sidebar_before = self.sidebar_hits.len();
+            let crumb_before = self.crumb_hits.len();
+            let music_before = self.music_hits.len();
+            let settings_before = self.settings_hits.len();
+            let file_up_before = self.file_up;
+            let content_h = draw_window(
                 buf, w, h, win, i == desktop.active,
                 PageCtx {
                     mouse: ui.mouse,
@@ -549,28 +560,24 @@ impl Renderer {
                     removable_message: self.removable_message.as_deref(),
                 },
                 t, &fv,
-                &mut self.file_cells, &mut self.file_up, i, &mut self.window_lights,
+                &mut self.file_cells, &mut self.file_up, &mut self.window_lights,
                 &mut self.sidebar_hits, &mut self.crumb_hits, &mut self.music_hits,
                 self.settings_page, &mut self.settings_hits,
             );
+            if i == desktop.active && matches!(win.kind, WinKind::Settings) {
+                self.settings_content_h = content_h;
+            }
+            if i != desktop.active {
+                self.file_cells.truncate(cells_before);
+                self.sidebar_hits.truncate(sidebar_before);
+                self.crumb_hits.truncate(crumb_before);
+                self.music_hits.truncate(music_before);
+                self.settings_hits.truncate(settings_before);
+                self.file_up = file_up_before;
+            }
         }
-        // 设置正文总高：用本帧最后一条正文命中的底边估算（左栏命中排除）。
-        // 有了它，滚轮才知道什么时候到底；不要写死"每页 700px"这种会漂移的常量。
-        if let Some(win) = desktop
-            .wins
-            .iter()
-            .find(|x| matches!(&x.kind, WinKind::Settings))
-        {
-            let top = win.rect.y + metric::TITLE_H + 1;
-            let bottom = self
-                .settings_hits
-                .iter()
-                .filter(|(rr, _)| rr.x >= win.rect.x + 168)
-                .map(|(rr, _)| rr.y + rr.h)
-                .max()
-                .unwrap_or(top);
-            self.settings_content_h = (bottom + self.settings_scroll - top + 40).max(0);
-        }
+        // 设置正文总高由 `draw_settings_content` 直接返回（含没有控件的只读页），
+        // 不再从"本帧保留的命中区"反推 —— 命中区滚出视口后会被裁掉，总高会缩水。
         // 循环外的浮层（AI 气泡、命令面板、提示条）不该继承窗口身份 ——
         // 它们**本来就该盖住**别的文字，判据按窗口分组时要跳过（附录 GI）。
         if let Some(t) = tr {
@@ -1268,7 +1275,7 @@ impl Renderer {
         }
     }
 
-    fn draw_dock(&mut self, buf: &mut [u32], w: usize, h: usize, open_titles: &[&str], ui: &UiState, _tr: Option<&TextRenderer>) {
+    fn draw_dock(&mut self, buf: &mut [u32], w: usize, h: usize, open_titles: &[&str], ui: &UiState, tr: Option<&TextRenderer>) {
         let mut apps: Vec<&str> = vec![
             strings::WIN_FILES,
             strings::WIN_TERM,
@@ -1305,6 +1312,21 @@ impl Renderer {
 
             // 底座 + 白色几何符号：与**桌面图标共用**同一函数（两处各画一套必然走形）
             draw_app_icon(buf, w, h, tile, i, i >= DOCK_BUILTINS, *name == strings::INSTALLER, hovered, running);
+            // 装进来的应用没有自带图标资源：在青色底座上放一个首字，
+            // 至少让用户分清「哪个应用是哪个」，而不是一排同样的空青块。
+            if i >= DOCK_BUILTINS && *name != strings::INSTALLER {
+                if let Some(tr) = tr {
+                    let label = name.strip_prefix("Aether ").unwrap_or(name);
+                    let glyph = label.chars().next().unwrap_or('A').to_string();
+                    let gw = tr.measure(&glyph, font::TITLE);
+                    tr.draw(
+                        buf, w, h,
+                        tile.x as f32 + (tile.w as f32 - gw) / 2.0,
+                        tr.vcenter(tile.y as f32, tile.h as f32, font::TITLE),
+                        &glyph, font::TITLE, color::HIGHLIGHT, 0.95,
+                    );
+                }
+            }
 
             // 运行指示点：真实反映打开的窗口（强调色，品牌点缀）
             if running {
@@ -2037,6 +2059,45 @@ mod blit_tests {
         assert!(
             hits2.iter().all(|(rr, _)| rr.w > 0 && rr.h > 0),
             "外观页的命中区不能为空"
+        );
+    }
+
+    /// 快捷键页整页是只读列表，**没有任何控件命中区**。round7 的滚动高度
+    /// 是从"最后一条命中区"反推的，于是这一页总高被算成 0，最后几条永远滚不出来。
+    /// 绘制函数现在直接返回正文总高，这个测试锁住该返回值。
+    #[test]
+    fn shortcut_page_reports_scrollable_content_height() {
+        use crate::draw::{draw_settings_content, Rect};
+        use crate::text::TextRenderer;
+        let Some(tr) = TextRenderer::load() else {
+            eprintln!("无可用字体，跳过");
+            return;
+        };
+        let (w, h) = (720usize, 548usize);
+        let mut buf = vec![0u32; w * h];
+        let r = Rect { x: 0, y: 0, w: w as i32, h: h as i32 };
+        let page = crate::settings::PAGES
+            .iter()
+            .position(|p| p.title == "快捷键")
+            .expect("快捷键页必须存在");
+        let mut hits = Vec::new();
+        let total = draw_settings_content(
+            &mut buf, w, h, r, crate::draw::test_ctx(Some(&tr)), page, &mut hits,
+        );
+        assert!(
+            total > r.h,
+            "快捷键页应有可滚动内容：total={total} viewport={}",
+            r.h
+        );
+        assert!(total >= 500, "正文总高明显偏小：{total}");
+        // 这一页不应为了凑滚动而伪造动作命中。
+        assert!(
+            !hits.iter().any(|(_, id)| matches!(
+                id,
+                crate::settings::SettingsHit::CreateSnapshot
+                    | crate::settings::SettingsHit::ClearNotifications
+            )),
+            "快捷键页不应出现其它页的动作命中"
         );
     }
 

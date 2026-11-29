@@ -206,11 +206,11 @@ pub mod color {
     #[inline]
     pub fn dock_alpha(hovered: bool) -> f32 {
         if is_light() {
-            if hovered { 0.66 } else { 0.60 }
+            if hovered { 0.58 } else { 0.52 }
         } else if hovered {
-            0.72
+            0.64
         } else {
-            0.66
+            0.58
         }
     }
 
@@ -701,7 +701,7 @@ pub mod metric {
     /// 文件窗口侧栏宽度（macOS Finder 的"通顶侧栏"基准）
     pub const FILES_SIDEBAR_W: i32 = 150;
     /// 设置中心侧栏宽度（通顶；比 Finder 宽，中文页名更长）
-    pub const SETTINGS_SIDEBAR_W: i32 = 168;
+    pub const SETTINGS_SIDEBAR_W: i32 = 176;
     /// 文件窗口状态条高度（只横跨右侧内容面，不压侧栏）
     pub const FILE_STATUS_H: i32 = 26;
     /// 文件窗口右侧工具栏高度（标题 + 面包屑；Finder 不是整宽标题栏）
