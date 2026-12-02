@@ -121,7 +121,18 @@ pub fn has_pending(root: &Path) -> bool {
 fn sha256_hex(path: &Path) -> Result<String, String> {
     let bytes = std::fs::read(path)
         .map_err(|e| format!("读取 {} 失败：{e}", path.display()))?;
-    Ok(format!("{:x}", Sha256::digest(&bytes)))
+    Ok(hex_lower(&Sha256::digest(&bytes)))
+}
+
+/// sha2 0.11 的摘要输出是 `hybrid-array` 的 `Array`，不再实现 `LowerHex`，
+/// 所以 `{:x}` 用不了。这里统一转小写十六进制，保持输出与 0.10 时逐字一致。
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(s, "{b:02x}");
+    }
+    s
 }
 
 pub fn staged_path(root: &Path, target: &str) -> PathBuf {
@@ -235,7 +246,7 @@ mod tests {
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(&p, body).unwrap();
         let prev = std::fs::read_to_string(root.join(APPLY_LIST)).unwrap_or_default();
-        let hash = format!("{:x}", Sha256::digest(body));
+        let hash = hex_lower(&Sha256::digest(body));
         std::fs::write(
             root.join(APPLY_LIST),
             format!("{prev}{hash}\t{}\t{}\n", body.len(), target),
