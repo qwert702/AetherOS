@@ -1,6 +1,7 @@
 //! framebuffer 主循环（从 main.rs 拆出，2026-10-24；行为不变）。
 
 use super::*;
+use crate::app_service::*;
 
 /// 系统内 framebuffer 模式：以屏幕真实分辨率渲染 Essence 桌面。
 /// evdev 键盘/鼠标接入（M4）：AI 指令条可输入、Dock/菜单可点击、

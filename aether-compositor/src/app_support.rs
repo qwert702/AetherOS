@@ -393,7 +393,7 @@ pub(crate) fn fetch_peripherals(tx: mpsc::Sender<AiEvent>) {
     }
     #[cfg(target_os = "linux")]
     std::thread::spawn(move || {
-        let ev = match admin_request(&Request::ListPeripherals) {
+        let ev = match crate::app_service::admin_request(&Request::ListPeripherals) {
             Ok(Response::PeripheralList { list }) => AiEvent::PeripheralsLoaded { list },
             _ => AiEvent::PeripheralsLoaded { list: Vec::new() },
         };
@@ -419,7 +419,7 @@ pub(crate) fn fetch_users(tx: mpsc::Sender<AiEvent>) {
     }
     #[cfg(target_os = "linux")]
     std::thread::spawn(move || {
-        let ev = match admin_request(&Request::ListUsers) {
+        let ev = match crate::app_service::admin_request(&Request::ListUsers) {
             Ok(Response::UserList { list }) => AiEvent::UsersLoaded { list },
             Ok(Response::Error { code, message }) => AiEvent::PasswordAck {
                 ok: false,
@@ -517,7 +517,7 @@ pub(crate) fn submit_password(
             new_password,
             en,
         };
-        let ev = match admin_request(&req) {
+        let ev = match crate::app_service::admin_request(&req) {
             Ok(Response::PasswordAck { ok, message }) => AiEvent::PasswordAck { ok, message },
             Ok(Response::Error { code, message }) => AiEvent::PasswordAck {
                 ok: false,

@@ -20,6 +20,31 @@ mod fbdev_app;
 mod app_main;
 mod app_support;
 use app_support::*;
+mod app_clipboard;
+use app_clipboard::*;
+mod app_service;
+// 下面八个模块是 `app_main.rs` 的工具函数按职责拆出的，2026-12-02 一次性搬完：
+// 主循环只剩 `main` / `preview_main` 两个入口，辅助逻辑各归其位。
+mod app_input;
+use app_input::*;
+mod app_window;
+use app_window::*;
+mod app_terminal;
+use app_terminal::*;
+mod app_layout;
+use app_layout::*;
+mod app_wayland;
+// 只在 Linux 主循环与单元测试里被调用；开发机（非 test）构建下确实没人用，故显式放行
+#[allow(unused_imports)]
+use app_wayland::*;
+mod app_palette;
+#[allow(unused_imports)] // 同上：面板逻辑的调用点在 Linux 输入循环与测试里
+use app_palette::*;
+mod app_keys;
+use app_keys::*;
+mod app_setup;
+#[cfg(target_os = "linux")]
+use app_setup::*;
 
 fn main() -> anyhow::Result<()> {
     app_main::main()

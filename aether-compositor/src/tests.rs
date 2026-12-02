@@ -2021,7 +2021,8 @@ mod wayland_sync_tests {
     /// 允许的是**一处**：`CtrlIntent::CloseWindow => close_window(...)`。
     #[test]
     fn only_one_place_in_apply_ctrl_closes_a_window() {
-        let src = include_str!("app_main.rs");
+        // 2026-12-02：`apply_ctrl` 随 Ctrl 快捷键整簇搬到 `app_keys.rs`。
+        let src = include_str!("app_keys.rs");
         // 只看 `apply_ctrl` 的函数体：从它的签名到下一个顶层 `fn `
         let start = src.find("fn apply_ctrl(").expect("找不到 apply_ctrl");
         let rest = &src[start..];

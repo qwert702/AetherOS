@@ -165,6 +165,32 @@ mod tests {
     ///
     /// 每条快捷键的探针都必须在真实源码里找到。改了实现（例如把 Ctrl+Z 挪走）
     /// 而没改这张表，这条测试就会变红 —— 这正是它存在的意义。
+    /// 事件循环相关源码：主循环拆成多个模块后（2026-12-02），探针落在哪一份都得能扫到。
+    macro_rules! main_source {
+        () => {
+            concat!(
+                include_str!("main.rs"),
+                "\n",
+                include_str!("app_main.rs"),
+                "\n",
+                include_str!("app_input.rs"),
+                "\n",
+                include_str!("app_window.rs"),
+                "\n",
+                include_str!("app_terminal.rs"),
+                "\n",
+                include_str!("app_layout.rs"),
+                "\n",
+                include_str!("app_palette.rs"),
+                "\n",
+                include_str!("app_keys.rs"),
+                "\n",
+                include_str!("fbdev_app.rs"),
+                "\n"
+            )
+        };
+    }
+
     #[test]
     fn every_listed_shortcut_is_actually_wired_in_the_source() {
         // 探针比对前把空白压平成单个空格：否则 rustfmt / clippy 只是把守卫折了一行，
@@ -172,14 +198,9 @@ mod tests {
         fn squashed(s: &str) -> String {
             s.split_whitespace().collect::<Vec<_>>().join(" ")
         }
-        // 事件循环在 2026-10-24 拆到 app_main.rs / fbdev_app.rs；三处都扫，避免拆分后探针静默失效。
-        let main_src = squashed(concat!(
-            include_str!("main.rs"),
-            "\n",
-            include_str!("app_main.rs"),
-            "\n",
-            include_str!("fbdev_app.rs")
-        ));
+        // 事件循环在 2026-10-24 拆到 app_main.rs / fbdev_app.rs；2026-12-02 又按职责
+        // 拆成 app_*.rs 一组模块。全都扫，避免拆分后探针静默失效。
+        let main_src = squashed(main_source!());
         let input_src = squashed(include_str!("input.rs"));
         for s in SHORTCUTS {
             let hay = if s.in_input { input_src.as_str() } else { main_src.as_str() };
@@ -225,13 +246,7 @@ mod tests {
     /// 所以顺带断言探针不能太短）。
     #[test]
     fn the_probe_mechanism_itself_rejects_fabricated_entries() {
-        let main_src = concat!(
-            include_str!("main.rs"),
-            "\n",
-            include_str!("app_main.rs"),
-            "\n",
-            include_str!("fbdev_app.rs")
-        );
+        let main_src = main_source!();
         let fabricated = "input::UiEvent::CtrlAltDel('x') => {";
         assert!(
             !main_src.contains(fabricated),
