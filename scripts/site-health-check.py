@@ -74,11 +74,16 @@ def _fetch_with_system_tls(url: str, timeout: float) -> tuple[int, dict[str, str
     exe = shutil.which("curl")
     if not exe:
         raise RuntimeError("证书校验失败，且本机没有 curl 可回退系统 TLS 栈")
+    # Windows 的 Schannel 默认要做吊销检查；离线/受限网络下会以
+    # CRYPT_E_REVOCATION_OFFLINE 直接失败，把回退路径本身也打断。
+    # 这条只跳过"查不到吊销列表就判死"，证书链校验仍然照做。
+    # 该开关是 Schannel 专用，别的平台传了会报未知选项。
+    extra = ["--ssl-no-revoke"] if os.name == "nt" else []
     with tempfile.TemporaryDirectory() as tmp:
         hdr = os.path.join(tmp, "headers.txt")
         body_path = os.path.join(tmp, "body.txt")
         proc = subprocess.run(
-            [exe, "-sS", "-L", "--max-time", str(int(timeout)), "-D", hdr,
+            [exe, "-sS", "-L", *extra, "--max-time", str(int(timeout)), "-D", hdr,
              "-o", body_path, "-w", "%{http_code}", url],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
         )
