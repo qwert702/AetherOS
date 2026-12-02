@@ -1,0 +1,400 @@
+//! 文件导航、Dock 动作与已装应用（从 `app_support.rs` 拆出，2026-12-02；行为不变）。
+//!
+//! 只做搬运，不改逻辑：函数体与拆分前逐字节一致。
+
+use super::*;
+pub(crate) fn open_app(desktop: &mut Desktop, icon: usize) -> Option<ToastMsg> {
+    if icon >= APP_TITLES.len() {
+        return Some(toast_msg("未知应用", "Unknown app"));
+    }
+    if desktop.wins.len() >= 8 {
+        return Some(toast_msg("窗口数量已达上限（8）", "Window limit reached (8)"));
+    }
+    let idx = desktop.wins.len();
+    // 2026-09-29 P3：**设置有了专门内容**（设置中心），不再复用文件管理器的纸面；
+    // 浏览器仍暂用文件管理器纸面渲染。
+    let kind = match icon {
+        1 => draw::WinKind::Terminal,
+        3 => draw::WinKind::Music,
+        4 => draw::WinKind::Settings,
+        _ => draw::WinKind::Files,
+    };
+    let (win_w, win_h) = if matches!(kind, draw::WinKind::Settings) {
+        // 设置中心目标 720×620；但 620 会盖住居中的浮动 AI 指令条 ——
+        // AI 条顶端在 `屏高 - BOTTOM_DOCK - AI_BAR_H - INSET_SM`，设置窗口必须
+        // 停在它上方并留 8px。760 高屏下因此是 548，800 高屏下是 588。
+        // 侧栏不再靠"压扁到 17px"去塞 17 页：分组从 9 段收敛到 5 段，
+        // 同样高度下每页反而拿到 24px 左右的行高，最后一页也不会贴底。
+        let want_w = draw::theme::size::px(720);
+        let want_h = draw::theme::size::px(620);
+        let avail_w = (desktop.screen.0 - 80).max(draw::theme::size::px(480));
+        let bottom_ui = draw::theme::metric::BOTTOM_DOCK
+            + draw::theme::size::px(draw::theme::size::AI_BAR_H)
+            + draw::theme::size::px(draw::theme::size::INSET_SM);
+        let avail_h = (desktop.screen.1 - 32 - bottom_ui - 8)
+            .max(draw::theme::size::px(360));
+        (want_w.min(avail_w), want_h.min(avail_h))
+    } else {
+        (draw::theme::size::px(500), draw::theme::size::px(380))
+    };
+    let win = Win {
+        id: new_win_id(),
+        // 设置窗口往上放：720×548/588 若沿用 90px 起点会压到底部 AI 指令条，
+        // Apple 的 Spotlight 也是浮在窗口之上，但不该挡住正文第一屏。
+        rect: Rect {
+            // 设置窗口横向居中：旧版固定 x=200（再按窗口序号叠 40px），1280 屏上
+            // 左留 200、右留 360，视觉重心明显偏左；macOS 的系统设置是居中的。
+            // 大缩放档下窗口变宽后仍夹在屏内，左右至少留 8px。
+            x: if matches!(kind, draw::WinKind::Settings) {
+                ((desktop.screen.0 - win_w) / 2).max(8)
+            } else {
+                (200 + (idx % 4) as i32 * 40)
+                    .min((desktop.screen.0 - win_w - 20).max(8))
+            },
+            y: if matches!(kind, draw::WinKind::Settings) { 32 } else { 90 + (idx % 3) as i32 * 30 },
+            w: win_w,
+            h: win_h,
+        },
+        target: None,
+        // 标题走 i18n（英文实拍：设置窗口标题栏仍是「设置」，附录 DN）。
+        // 注意：APP_TITLES **列表本身不能翻译** —— 3311 行用它反查图标索引（`*t == app`）。
+        // 翻译只发生在显示这一步。
+        title: text::strings::win_label(APP_TITLES[icon]).to_string(),
+        kind,
+        app: Some(draw::AppId::Builtin(icon)),
+        floating: true,
+        restore: None,
+        restore_floating: false,
+        minimized_rect: None,
+        preview: None,
+        // 终端窗口在建立时就开会话（尺寸稍后由每帧维护同步给 PTY）
+        term: if kind == draw::WinKind::Terminal {
+            Some(term::Terminal::spawn(80, 24, Some(&desktop.cwd)))
+        } else {
+            None
+        },
+        wayland: None,
+    };
+    desktop.wins.push(win);
+    desktop.active = desktop.wins.len() - 1;
+    None
+}
+
+/// 已装应用的根目录。与 `aetherd/src/apps.rs` 同一约定（`AETHER_APPS_DIR` 可覆盖）。
+pub(crate) fn apps_root() -> std::path::PathBuf {
+    if let Some(p) = std::env::var_os("AETHER_APPS_DIR") {
+        if !p.is_empty() {
+            return std::path::PathBuf::from(p);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::path::PathBuf::from("/var/apps")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        std::env::temp_dir().join("aether-apps")
+    }
+}
+
+/// 扫描已装应用，供 Dock 显示。返回 `(id, 显示名)`，按 id 排序。
+///
+/// 为什么合成器自己读、而不问 aetherd：Dock 在**启动第一帧**就要画出来，
+/// 不该依赖另一个服务在线（aetherd 挂了也该先看见桌面）。只读 `id`/`name`，
+/// 与 `aetherd/src/apps.rs` 的清单是同一份约定，但这里**不做校验** ——
+/// 装的时候已经校验过，这里只负责"显示得出来"，读不出的目录跳过就行。
+pub(crate) fn load_installed_apps(root: &std::path::Path) -> Vec<(String, String)> {
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let reserved = [
+        text::strings::WIN_FILES,
+        text::strings::WIN_TERM,
+        text::strings::WIN_BROWSER,
+        text::strings::WIN_MUSIC,
+        text::strings::WIN_SETTINGS,
+        text::strings::INSTALLER,
+    ];
+    let mut out = Vec::new();
+    for e in rd.flatten() {
+        let dir = e.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let Ok(txt) = std::fs::read_to_string(dir.join("app.json")) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) else {
+            continue;
+        };
+        let id = v.get("id").and_then(|x| x.as_str()).unwrap_or_default();
+        let name = v.get("name").and_then(|x| x.as_str()).unwrap_or_default();
+        // 这几个名字在 Dock 里有保留含义（内建图标 + 安装向导）：撞名会让图标被读成
+        // 别的功能，所以不显示。应用本身照常能在终端里用。
+        if id.is_empty() || name.is_empty() || reserved.contains(&name) {
+            continue;
+        }
+        out.push((id.to_string(), name.to_string()));
+    }
+    out.sort();
+    out
+}
+
+/// 从 Dock 启动一个已装应用：**开一个终端窗口，让它在里面跑**。
+///
+/// 为什么是终端窗口而不是独立窗口：这系统上的应用现在都是终端程序 ——
+/// 没有 Wayland 客户端支持，别的程序也没法往这块 framebuffer 上画。
+/// 所以"启动应用"＝"开个终端把它跑起来"，这也正好复用已经审过的 PTY 通路
+/// （而不是新开一条"让合成器 fork 任意程序"的路径 —— 那会是个新的逃逸面）。
+/// 读已装应用的 `entry`：直接执行包里的入口，而不是依赖 `/usr/local/bin/<id>`
+/// 包装脚本。这样商店在运行时安装完，立刻就能从 Dock 打开，不用重启等 `aetherd link`。
+pub(crate) fn installed_app_entry(id: &str) -> Option<String> {
+    let root = apps_root();
+    let txt = std::fs::read_to_string(root.join(id).join("app.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&txt).ok()?;
+    let entry = v.get("entry").and_then(|x| x.as_str())?;
+    crate::store::safe_rel_path(entry).map(str::to_string)
+}
+
+pub(crate) fn open_installed_app(desktop: &mut Desktop, id: &str, name: &str) -> Option<ToastMsg> {
+    if desktop.wins.len() >= 8 {
+        return Some(toast_msg("窗口数量已达上限（8）", "Window limit reached (8)"));
+    }
+    let idx = desktop.wins.len();
+    let mut term = term::Terminal::spawn(80, 24, None);
+    // 把 `exec <absolute entry>` 写进 PTY：shell 起来后立刻执行。
+    // 早写不会丢 —— 行规程会缓冲，shell 读到就读（真实终端也是这个行为）。
+    // 老应用仍用 `exec <id>` 走 /usr/local/bin 包装脚本；新商店安装的应用
+    // 直接读 app.json 的 entry，避免"装完必须重启"。
+    let cmd = if let Some(entry) = installed_app_entry(id) {
+        let root = apps_root();
+        let bin = root.join(id).join(entry);
+        let lib = root.join(id).join("lib");
+        // 路径由 valid_id + safe_rel_path 限定，不含引号/空白。
+        if lib.is_dir() {
+            format!("exec env LD_LIBRARY_PATH='{}' '{}'\r", lib.display(), bin.display())
+        } else {
+            format!("exec '{}'\r", bin.display())
+        }
+    } else {
+        format!("exec {id}\r")
+    };
+    term.write(cmd.as_bytes());
+    desktop.wins.push(Win {
+        id: new_win_id(),
+        rect: Rect { x: 200 + (idx % 4) as i32 * 40, y: 90 + (idx % 3) as i32 * 30, w: draw::theme::size::px(500), h: draw::theme::size::px(380) },
+        target: None,
+        title: name.to_string(),
+        kind: draw::WinKind::Terminal,
+        app: Some(draw::AppId::Installed(id.to_string())),
+        floating: true,
+        restore: None,
+        restore_floating: false,
+        minimized_rect: None,
+        preview: None,
+        term: Some(term),
+        wayland: None,
+    });
+    desktop.active = desktop.wins.len() - 1;
+    Some(ToastMsg::new(format!("启动应用：{name}"), format!("Launching app: {name}")))
+}
+
+/// 每 ~3 秒重扫一次已装应用。
+///
+/// 为什么不每帧扫：`read_dir` + 几个小文件读，每帧做是浪费（60fps 下就是每秒 60 次）。
+/// 为什么不只在启动时扫：装应用最常见的路径是"跟 AI 说一句"，那时合成器已经在跑了，
+/// 不重扫就得重启才能看见 —— 那不像一个能用的系统。
+pub(crate) fn refresh_apps_throttled(renderer: &mut draw::Renderer, last: &mut Instant) {
+    if last.elapsed() < std::time::Duration::from_secs(3) {
+        return;
+    }
+    *last = Instant::now();
+    let found = load_installed_apps(&apps_root());
+    if found != renderer.installed_apps {
+        renderer.installed_apps = found;
+    }
+}
+
+/// Dock 图标被点击后该做什么。
+///
+/// 抽成纯函数是为了**能测**：这里的区间算术（内建 5 个 → 已装应用 → 安装向导）
+/// 一旦错位，症状是"点了 A 打开 B"或"点安装却启动了个应用"，而且只有真的点过才发现。
+/// 单测能挡住它，也省得每次都靠 QEMU 里挪光标去撞。
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DockAction<'a> {
+    /// 内建应用（文件/终端/浏览器/音乐/设置），索引进 `APP_TITLES`
+    Builtin(usize),
+    /// 已装应用：`(id, 显示名)`
+    Installed(&'a str, &'a str),
+    /// 安装向导（仅 Live ISO 显示）
+    Installer,
+    /// 空处：安装向导没显示，或者越界
+    Nothing,
+}
+
+pub(crate) fn dock_action<'a>(
+    icon: usize,
+    installed: &'a [(String, String)],
+    live_installer: bool,
+) -> DockAction<'a> {
+    if icon < APP_TITLES.len() {
+        return DockAction::Builtin(icon);
+    }
+    let i = icon - APP_TITLES.len();
+    if i < installed.len() {
+        return DockAction::Installed(&installed[i].0, &installed[i].1);
+    }
+    if live_installer && i == installed.len() {
+        return DockAction::Installer;
+    }
+    DockAction::Nothing
+}
+
+/// 返回上级目录。已在根目录或读不到时返回提示。
+pub(crate) fn go_up(desktop: &mut Desktop) -> Option<ToastMsg> {
+    let up = draw::parent_of(&desktop.cwd);
+    if up == desktop.cwd {
+        return Some(toast_msg("已在最上层目录", "Already at the top level"));
+    }
+    navigate_to(desktop, &up, "上级目录", "Parent folder")
+}
+
+/// 导航到指定目录（侧栏、面包屑、上级都走这一条路径）。
+///
+/// 只有一处实现，才不会出现"从侧栏进去没重置选中项、从面包屑进去重置了"这类差异。
+pub(crate) fn navigate_to(desktop: &mut Desktop, path: &str, label_zh: &str, label_en: &str) -> Option<ToastMsg> {
+    let (entries, err) = draw::read_dir_entries(path);
+    if let Some(e) = err {
+        // 保留原目录与旧条目：导航失败不该把用户丢到一个读不了的目录里
+        desktop.dir_error = Some(format!("无法打开「{label_zh}」：{e}"));
+        return Some(ToastMsg::new(
+            format!("无法打开「{label_zh}」"),
+            format!("Cannot open \"{label_en}\""),
+        ));
+    }
+    desktop.cwd = path.to_string();
+    desktop.entries = entries;
+    // 换目录必须重置选中与滚动，否则会指向上一个目录的第 N 项
+    desktop.selected = None;
+    desktop.scroll = 0;
+    desktop.dir_error = None;
+    sync_files_title(desktop);
+    None
+}
+
+/// 侧栏"位置"列表：只列**真实存在**的目录，不存在的不显示（而不是画一个点了没反应的项）。
+pub(crate) fn sidebar_targets() -> Vec<(String, String)> {
+    let home = draw::default_cwd();
+    // 走 i18n（英文实拍发现同一栏里 "Parent folder" 是英文、「主目录」是中文，审计附录 DL/DM）。
+    let mut out = vec![(
+        crate::i18n::pick(crate::i18n::lang(), "主目录", "Home").to_string(),
+        home.clone(),
+    )];
+    for (label, sub) in [
+        ("文档", "Documents"),
+        ("图片", "Pictures"),
+        ("音乐", "Music"),
+        ("下载", "Downloads"),
+        ("桌面", "Desktop"),
+    ] {
+        let p = draw::join_path(&home, sub);
+        if std::path::Path::new(&p).is_dir() {
+            out.push((label.to_string(), p));
+        }
+    }
+    out
+}
+
+/// 让文件窗口的标题跟随当前目录（只显示末段 —— 全路径会挤掉红绿灯）。
+pub(crate) fn sync_files_title(desktop: &mut Desktop) {
+    let leaf = draw::path_leaf(&desktop.cwd);
+    for w in desktop.wins.iter_mut() {
+        // 只改真正的文件管理器（Dock 0 号）。浏览器也用 `WinKind::Files` 渲染，
+        // 不能靠 kind 判断，否则它的标题会被改成文件目录名。
+        if matches!(&w.app, Some(draw::AppId::Builtin(0))) {
+            w.title = leaf.clone();
+        }
+    }
+}
+
+/// 打开文件管理器里选中的条目：目录则进入，文件则开预览窗口。
+///
+/// 返回 `Some(msg)` 表示需要提示用户（进不去 / 打不开），`None` 表示静默成功。
+pub(crate) fn open_entry(desktop: &mut Desktop, idx: usize) -> Option<ToastMsg> {
+    let ent = desktop.entries.get(idx).cloned()?;
+    if ent.is_dir {
+        let next = draw::join_path(&desktop.cwd, &ent.name);
+        let (entries, err) = draw::read_dir_entries(&next);
+        if let Some(e) = err {
+            // 进不去就留在原地并说明原因，而不是进一个空目录让人猜
+            desktop.dir_error = Some(format!("无法进入 {}：{e}", ent.name));
+            return Some(ToastMsg::new(
+                format!("无法进入「{}」", ent.name),
+                format!("Cannot enter \"{}\"", ent.name),
+            ));
+        }
+        desktop.cwd = next;
+        desktop.entries = entries;
+        desktop.selected = None;
+        // 换目录必须把滚动位置归零：否则从滚动到第 10 项的目录点进一个只有
+        // 两三个条目的子目录，会落在旧 scroll 的空白页，看起来像“目录是空的”。
+        // `navigate_to` 已经做这件事；这条路径是文件格双击/回车专用，必须同步。
+        desktop.scroll = 0;
+        desktop.dir_error = None;
+        sync_files_title(desktop);
+        None
+    } else {
+        let path = draw::join_path(&desktop.cwd, &ent.name);
+        // 同一路径已经开着预览 → 把它提到最前，而不是再开一个。
+        // 这是第二道保险：文件格的 click_pending 已保证一次点击只触发一次，
+        // 但键盘回车、命令面板等入口也可能重复请求同一文件。
+        if let Some(pos) = desktop.wins.iter().position(|w| {
+            w.kind == draw::WinKind::Preview
+                && w.preview.as_ref().map(|p| p.path == path).unwrap_or(false)
+        }) {
+            let win = desktop.wins.remove(pos);
+            desktop.wins.push(win);
+            let idx = desktop.wins.len() - 1;
+            // 已最小化时也要先恢复，否则“提到最前”只是把一扇屏外窗口设成活动窗。
+            restore_if_minimized(desktop, idx);
+            desktop.active = idx;
+            return None;
+        }
+        if desktop.wins.len() >= 8 {
+            return Some(toast_msg("窗口数量已达上限（8）", "Window limit reached (8)"));
+        }
+        let data = draw::read_preview(&path);
+        let failed = data.error.is_some();
+        // 多个不同文件的预览不要精确叠在同一坐标：按已有预览数做 26px 级联。
+        // 只影响新窗口落点，不改用户已经拖动过的旧窗口。
+        let cascade = desktop
+            .wins
+            .iter()
+            .filter(|w| w.kind == draw::WinKind::Preview)
+            .count()
+            .min(5) as i32
+            * 26;
+        let win = Win {
+            id: new_win_id(),
+            rect: Rect { x: 240 + cascade, y: 110 + cascade, w: 620, h: 420 },
+            target: None,
+            title: ent.name.clone(),
+            kind: draw::WinKind::Preview,
+            app: None,
+            floating: true,
+            restore: None,
+            restore_floating: false,
+            minimized_rect: None,
+            preview: Some(data),
+            term: None,
+            wayland: None,
+        };
+        desktop.wins.push(win);
+        desktop.active = desktop.wins.len() - 1;
+        if failed {
+            Some(ToastMsg::new(format!("「{}」无法以文本预览", ent.name), format!("\"{}\" cannot be previewed as text", ent.name)))
+        } else {
+            None
+        }
+    }
+}

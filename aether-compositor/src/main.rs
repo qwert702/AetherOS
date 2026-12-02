@@ -45,6 +45,28 @@ use app_keys::*;
 mod app_setup;
 #[cfg(target_os = "linux")]
 use app_setup::*;
+// 第四刀（2026-12-02）：`app_support.rs` 的辅助逻辑也按职责拆开，
+// 它自己只留跨模块共用的事件枚举与少数基础函数。
+mod app_demo;
+use app_demo::*;
+mod app_confirm;
+use app_confirm::*;
+mod app_install;
+use app_install::*;
+mod app_bridge;
+use app_bridge::*;
+mod app_undo;
+use app_undo::*;
+mod app_notify;
+use app_notify::*;
+mod app_toast;
+use app_toast::*;
+mod app_control;
+use app_control::*;
+mod app_window_mgr;
+use app_window_mgr::*;
+mod app_files;
+use app_files::*;
 
 fn main() -> anyhow::Result<()> {
     app_main::main()
