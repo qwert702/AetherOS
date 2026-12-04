@@ -13,6 +13,7 @@ mod intent;
 mod llm;
 mod clipboard;
 mod modelcfg;
+mod net_fetch;
 mod netset;
 mod policy;
 mod timesync;
