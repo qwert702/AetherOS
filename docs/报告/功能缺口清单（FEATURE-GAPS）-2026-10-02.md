@@ -587,9 +587,9 @@ M3 才是"能不能长大"（更新、分发、国际化）。§4.2/§4.3 贯穿
 `⛔ 阻塞` = **代码可能已就绪，但本机环境无法验证**（不等于没做）；
 `🚫 有意不做` = 划边界，理由成立，**不是欠账**；`📋 待办` = 顺延，有明确触发条件。
 
-**本表共 54 行，按类别数**（由 `scripts/ledger-count-check.py` 按上表实际统计，进 `gates.py` 门禁 ——
+**本表共 55 行，按类别数**（由 `scripts/ledger-count-check.py` 按上表实际统计，进 `gates.py` 门禁 ——
 原来自称"由脚本统计"但**仓库里并没有那个脚本**，2026-10-11 把它补上并且真的挂了门禁）：
-✅ 已完成 **37** · 🟡 部分 **4** · ⛔ 阻塞 **1** · 🚫 有意不做 **8** · 📋 待办/已记录 **4**。合计 **54**。
+✅ 已完成 **38** · 🟡 部分 **4** · ⛔ 阻塞 **1** · 🚫 有意不做 **8** · 📋 待办/已记录 **4**。合计 **55**。
 （2026-10-14 纠偏：#43 通知正文多语言 已实现却仍写 📋 → ✅；#49 依赖 CVE 已核对并修掉漏洞 → ✅；
 #33 ISO 已重建**且装机验证四步全过** → ✅。2026-10-15：#46 等宽字体 代码 + 判据 + **ISO 重构建 + guest 实测** → ✅。）
 
@@ -649,6 +649,7 @@ M3 才是"能不能长大"（更新、分发、国际化）。§4.2/§4.3 贯穿
 | 52 | `gates.py --fast` **必然判红** | ✅ 已完成 | `--fast` 只跑子集（14 步），而文档数字判据拿"本次运行步数"比对文档声明的全量步数 → 永不相等。本批：子集模式在 `docs/证据/gate-count.txt` 里带标记，判据据此 `[SKIP] 子集模式`；验收 `python scripts/gates.py --fast` 退出码 0。见 `更新日志/2026-10-11.md` |
 | 53 | **`aetherd` 根本无法为 Linux/musl 编译 → ISO 自 2026-10-03 起构建不出来** | ✅ 已完成 | 2026-10-11 **第一次真正重建镜像**时炸出来，同一根因的两个缺陷：①`aetherd/src/timesync.rs` 用 `libc::clock_gettime/clock_settime/adjtime`，而 `aetherd/Cargo.toml` **没声明 libc**；②同一文件的 `#[cfg(unix)]` 平台函数 `match how` 没覆盖 `Adjustment::Refused`（E0004），且用了 musl 下已废弃的 `libc::time_t`。为什么能藏 8 天：那段代码在 `#[cfg(unix)]` 里，**Windows 构建根本不编译它**；而 `musl-warn-check.py` **特意跳过 aetherd**（ring 需要 musl-gcc）；单测也全跑在 Windows 上 —— 三条判据同时漏掉。修复：补 `[target.'cfg(unix)'.dependencies] libc`、补齐 `Refused` 分支（语义 = 不动时钟）、`as _` 替代废弃别名；**并新增纯静态门禁 `scripts/crate-dep-check.py`（用到就必须声明 + 6 条自检含正向对照）**。见 `更新日志/2026-10-11.md` §十二 |
 | 54 | **同步工具两处缺陷：静默跳过 `platform/build-iso.sh` + 丢失可执行位 → ISO 无 MBR 签名（装机被堵死）** | ✅ 已完成 | ①`vm-sync.py` 的跳过规则写成**字符串前缀** `startswith(("platform/build", …))`，于是 `platform/build-iso.sh` 也被跳掉 —— 构建机上的 `build-iso.sh` 一直是 **2026-09-30 的旧版**，**没有** isohybrid + MBR 自检（2026-10-02 审计 H-6 才加的那段）。后果：构建**照样报 PASS**，但产出的 ISO 前 512 字节全零、无 `0x55AA`，把 `aether-install` 的装机前提静默堵死（这正是 README 里"当前 ISO 不可 dd 到 U 盘"的真正原因）。②同一脚本的可执行位白名单只写了 `platform/overlay/init`，`platform/br2-external/board/aether/post-build.sh` 上传后丢 `+x`，构建跑到 `target-finalize` 才报 `Permission denied`（Error 126）。修复：跳过改**路径段**比较、可执行位改由 **git 索引的 100755 位**驱动（Windows 上唯一可靠来源）、`import vm` 延迟到 `main()` 让 `--selftest` 无需 paramiko 也能跑；新增门禁「同步工具跳过规则自检」。修复后实测：同步数 564 → **565**（多的那个正是它），日志出现 `==> isohybrid 完成，MBR 签名自检通过`，ISO 长度 42,137,600 → **42,991,616**，offset 510 = **`55aa`**，446 处有隐藏 ISO 分区表。见 `更新日志/2026-10-11.md` §十二 |
+| 55 | **AI 看不到屏幕**（清单 A3） | ✅ 已完成 | 2026-12-04 落地：屏幕快照随 `Chat` 上行（`Request::Chat.frame: Option<FrameWire>`，关闭时序列化结果不含 `frame` 键，有测试守着）—— **不做成工具**，因为快照是「这句话的旁证」而不是 AI 发起的动作，且 aetherd 没有反向连回合成器的通道。compositor 新增 `src/image.rs`（303 行）：`shrink` 整数步长最近邻（不插值，避免小字糊掉）、`encode_png` RGB8/无 filter/zlib、自写 `base64`（RFC 4648）与 `crc32`；`frame_for_model` 按 1 MiB IPC 行长预算逐级缩到 `MIN_SIDE=480`，仍超就不发图（不发半张）。许可证：`flate2 1.1.10`/`miniz_oxide 0.9.1` **本就在锁文件里**（MIT OR Apache-2.0），不新增 crate、不引入解码器（可商用）。`aetherd` 侧 `wire_messages` 只把最后一条 user 消息换成 `image_url` 形状，带图时单次追加系统提示。**默认关**（全项目唯一「默认不外发用户数据」的开关），设置 → AI 页有开关 + 隐私提示。验证：+12 项测试（合计 877 全绿）、三平台 0 警告、10 档像素一致。**边界**：需要视觉模型，纯文本模型回 400 |
 
 ### 9.2 10-03 ~ 10-11 修掉的高危 / 严重问题（逐条有提交）
 
