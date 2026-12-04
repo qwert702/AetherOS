@@ -1109,6 +1109,11 @@ mod wayland_sync_tests {
     const SURFACE: u32 = 6;
     const BUFFER: u32 = 7;
 
+    /// 单连接包装：绝大多数用例只关心"一条连接里发生了什么"。
+    fn with_conn(s: &Session) -> Vec<(u32, Session)> {
+        vec![(1, s.clone())]
+    }
+
     /// 手工构造一个"已 map"的 surface 状态（协议流程在 session 的测试里验过，
     /// 这里只需要终态）。
     fn mapped_session(title: &str, pixels: Vec<u8>) -> Session {
@@ -1143,7 +1148,7 @@ mod wayland_sync_tests {
         let mut desktop = demo_desktop();
         let n0 = desktop.wins.len();
         let s = mapped_session("测试窗口", vec![0xff, 0, 0, 255]);
-        sync_wayland(&mut desktop, &s);
+        sync_wayland(&mut desktop, &with_conn(&s));
         assert_eq!(desktop.wins.len(), n0 + 1, "应新增一个窗口");
         let w = desktop.wins.last().unwrap();
         assert_eq!(w.kind, draw::WinKind::Wayland);
@@ -1156,9 +1161,9 @@ mod wayland_sync_tests {
     fn sync_is_idempotent() {
         let mut desktop = demo_desktop();
         let s = mapped_session("w", vec![0, 0, 0, 255]);
-        sync_wayland(&mut desktop, &s);
+        sync_wayland(&mut desktop, &with_conn(&s));
         let n1 = desktop.wins.len();
-        sync_wayland(&mut desktop, &s);
+        sync_wayland(&mut desktop, &with_conn(&s));
         assert_eq!(desktop.wins.len(), n1, "第二次同步不该新建窗口");
     }
 
@@ -1167,12 +1172,12 @@ mod wayland_sync_tests {
         let mut desktop = demo_desktop();
         let n0 = desktop.wins.len();
         let s = mapped_session("w", vec![0, 0, 0, 255]);
-        sync_wayland(&mut desktop, &s);
+        sync_wayland(&mut desktop, &with_conn(&s));
         assert_eq!(desktop.wins.len(), n0 + 1);
         // surface 消失（unmap/destroy）
         let mut s2 = mapped_session("w", vec![0, 0, 0, 255]);
         s2.mapped.clear();
-        sync_wayland(&mut desktop, &s2);
+        sync_wayland(&mut desktop, &with_conn(&s2));
         assert_eq!(desktop.wins.len(), n0, "Wayland 窗口应移除");
         // 原有窗口（demo 的 Files/Music/Terminal）必须完好
         assert!(
@@ -1185,12 +1190,12 @@ mod wayland_sync_tests {
     fn existing_window_updates_content_without_recreating() {
         let mut desktop = demo_desktop();
         let s = mapped_session("v1", vec![0xff, 0, 0, 255]);
-        sync_wayland(&mut desktop, &s);
+        sync_wayland(&mut desktop, &with_conn(&s));
         let w = desktop.wins.last().unwrap();
         let rect_before = w.rect;
         // 客户端改了标题和像素（下一帧 commit）
         let s2 = mapped_session("v2", vec![0, 0, 0xff, 255]);
-        sync_wayland(&mut desktop, &s2);
+        sync_wayland(&mut desktop, &with_conn(&s2));
         let w = desktop.wins.last().unwrap();
         assert_eq!(w.title, "v2", "标题应更新");
         assert_eq!(w.rect, rect_before, "窗口位置不应被重建冲掉");
@@ -1208,13 +1213,37 @@ mod wayland_sync_tests {
         let mut desktop = demo_desktop();
         let n0 = desktop.wins.len();
         let s1 = mapped_session("wl-1", vec![0, 0, 0, 255]);
-        sync_wayland(&mut desktop, &s1);
+        sync_wayland(&mut desktop, &with_conn(&s1));
         // 两个 Wayland surface，只保留第一个 —— 第二个的窗口应被移除
         let mut s2 = mapped_session("wl-1", vec![0, 0, 0, 255]);
         s2.mapped.clear();
-        sync_wayland(&mut desktop, &s2);
+        sync_wayland(&mut desktop, &with_conn(&s2));
         assert_eq!(desktop.wins.len(), n0, "全部移除后回到初始数量");
     }
+    /// A2 接线时补的回归：两个客户端的 surface id **都会从 1 开始编号**，
+    /// 所以 (conn, surface_id) 才是身份。只用 id 的话，第二个客户端 map 时会被
+    /// 当成"第一个已经有的窗口"直接跳过 —— 表现是"开第二个 GUI 程序没反应"。
+    #[test]
+    fn two_connections_with_same_surface_id_do_not_collide() {
+        let mut desktop = demo_desktop();
+        let n0 = desktop.wins.len();
+        let s1 = mapped_session("客户端 A", vec![0xff, 0, 0, 255]);
+        let s2 = mapped_session("客户端 B", vec![0, 0xff, 0, 255]);
+        let sessions = vec![(1u32, s1.clone()), (2u32, s2.clone())];
+        sync_wayland(&mut desktop, &sessions);
+        assert_eq!(desktop.wins.len(), n0 + 2, "两个客户端各一个窗口");
+        // 其中一个断开：只掉它自己的窗口，另一个不动
+        sync_wayland(&mut desktop, &[(1u32, s1)]);
+        assert_eq!(desktop.wins.len(), n0 + 1);
+        let left = desktop
+            .wins
+            .iter()
+            .find(|w| w.kind == draw::WinKind::Wayland)
+            .expect("应剩下一个 Wayland 窗口");
+        assert_eq!(left.title, "客户端 A");
+        assert_eq!(left.wayland.as_ref().unwrap().conn, 1);
+    }
+
     /// §5.10：HUD 文本的三条性质 —— 真数字、不除零、拿不到内存时如实说明。
     #[test]
     fn perf_hud_text_is_honest_about_edges() {

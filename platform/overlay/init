@@ -5,6 +5,14 @@
 # 它必须在 PATH 里，否则用户装了应用却在终端里敲不到。
 export PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
 
+# Wayland 运行目录（A2，2026-12-04）：socket 必须在一个"合成器与客户端都认"的位置。
+# 合成器 bind 时自己也会 mkdir + chmod（幂等），这里提前建是为了让**别的**工具
+# （wl-copy 之流）在桌面起来之前也有地方放；export 出去则让 aether-init 派生的
+# 所有服务（compositor / aetherd / 终端子进程）自动继承，客户端不必自己设。
+mkdir -p /run/user/0 2>/dev/null && chmod 700 /run/user/0 2>/dev/null
+export XDG_RUNTIME_DIR=/run/user/0
+export WAYLAND_DISPLAY=wayland-0
+
 mount -t proc proc /proc 2>/dev/null
 mount -t sysfs sysfs /sys 2>/dev/null
 mount -t devtmpfs devtmpfs /dev 2>/dev/null

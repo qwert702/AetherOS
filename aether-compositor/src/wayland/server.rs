@@ -31,8 +31,10 @@
 #[cfg(target_os = "linux")]
 mod imp {
     use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
 
     /// 同时连接的客户端上限（2026-10-02 审计 L-16）：此前每来一个连接就 push 一个
@@ -52,11 +54,53 @@ mod imp {
     use crate::wayland::session::{iface_by_name, Session};
     use crate::wayland::wire::{Arg, Message};
 
+    /// 一个连接槽：**连接号 + 会话**。
+    ///
+    /// 连接号必须与 `Session` 存在一起，而不是由渲染侧按下标推 —— 槽位会被
+    /// 复用到别的客户端身上（见 `alloc_slot`），下标不等于身份。
+    struct Slot {
+        conn: u32,
+        session: Session,
+    }
+
     /// 监听中的 Wayland 服务端。
     pub struct WaylandServer {
-        /// 所有连接的会话快照（渲染主循环每帧读）；`None` = 已断开的空槽
-        sessions: Arc<Mutex<Vec<Option<Session>>>>,
+        /// 所有连接的会话快照（渲染主循环按 `revision` 增量读）；`None` = 已断开的空槽
+        slots: Arc<Mutex<Vec<Option<Slot>>>>,
+        /// 状态版本号：连接线程每同步一次 +1，渲染侧据此跳过整帧无变化的重拷贝
+        rev: Arc<AtomicU64>,
+        /// 连接号分配器（从 1 起，**不复用**：复用了就会把旧窗口认成新客户端的）
+        next_conn: Arc<AtomicU32>,
         socket_path: PathBuf,
+    }
+
+    /// 给 Wayland 客户端用的 runtime 目录。
+    ///
+    /// 优先 `$XDG_RUNTIME_DIR`（若存在且是目录），否则 `/run/user/<uid>`。
+    /// 都没有时退回 `/run/aether` —— 一个确定的、root 可写的位置，
+    /// 好过"什么都连不上但不说是哪一步失败"。
+    pub fn runtime_dir() -> PathBuf {
+        if let Some(d) = std::env::var_os("XDG_RUNTIME_DIR") {
+            let p = PathBuf::from(d);
+            if p.is_dir() {
+                return p;
+            }
+        }
+        // SAFETY: getuid 无参数、不会失败，读的是本进程真实 uid
+        let uid = unsafe { libc::getuid() };
+        let p = PathBuf::from(format!("/run/user/{uid}"));
+        if p.is_dir() {
+            return p;
+        }
+        PathBuf::from("/run/aether")
+    }
+
+    /// 默认 socket 路径：`<runtime_dir>/wayland-0`。
+    ///
+    /// 名字是 `wayland-0` 而不是 `aether-0`：客户端库按这个约定找显示，
+    /// 换名字等于要用户自己设 `WAYLAND_DISPLAY`，那这道门就白开了。
+    pub fn socket_path() -> PathBuf {
+        runtime_dir().join("wayland-0")
     }
 
     impl WaylandServer {
@@ -67,30 +111,69 @@ mod imp {
             let _ = std::fs::remove_file(path);
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
+                // 客户端要能连上：目录 0700（只有本用户）。失败不改流程 ——
+                // 例如在已有 /run/user/0（0755 但属 root）的环境里这步本来就会失败
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
             }
             let listener = UnixListener::bind(path)?;
-            let sessions = Arc::new(Mutex::new(Vec::new()));
-            let shared = Arc::clone(&sessions);
-            std::thread::spawn(move || accept_loop(listener, shared));
-            Ok(Self { sessions, socket_path: path.to_path_buf() })
+            // socket 本身也收紧：默认受 umask 影响，可能是 0777
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+            let slots = Arc::new(Mutex::new(Vec::new()));
+            let rev = Arc::new(AtomicU64::new(0));
+            let next_conn = Arc::new(AtomicU32::new(1));
+            {
+                // 线程拿的是**同一组** Arc（克隆），断掉任何一个链接都会让渲染侧
+                // 的版本号永远不变 —— 那表现是"第一个客户端之后就再也不刷新"
+                let (s, r, n) = (Arc::clone(&slots), Arc::clone(&rev), Arc::clone(&next_conn));
+                std::thread::spawn(move || accept_loop(listener, s, r, n));
+            }
+            Ok(Self { slots, rev, next_conn, socket_path: path.to_path_buf() })
         }
 
-        /// 当前活着的连接的会话（已断开连接的槽位不在结果里）。
-        pub fn sessions(&self) -> Vec<Session> {
-            self.sessions
+        /// 当前活着的连接（连接号 + 会话快照）。已断开的槽位不在结果里。
+        pub fn sessions(&self) -> Vec<(u32, Session)> {
+            self.slots
                 .lock()
-                .map(|g| g.iter().flatten().cloned().collect())
+                .map(|g| {
+                    g.iter()
+                        .flatten()
+                        .map(|s| (s.conn, s.session.clone()))
+                        .collect()
+                })
                 .unwrap_or_default()
+        }
+
+        /// 状态版本号。变了才需要重新取 `sessions()`。
+        pub fn revision(&self) -> u64 {
+            self.rev.load(Ordering::Acquire)
+        }
+
+        /// 只有状态变化过才返回快照，否则 `None`。
+        ///
+        /// 为什么需要：`sessions()` 会克隆每个会话（含每个 surface 的像素，
+        /// 960×540 就是 2 MB/帧）。空闲时每帧白拷一次，CPU 与内存带宽都白烧。
+        pub fn sessions_if_changed(&self, seen: &mut u64) -> Option<Vec<(u32, Session)>> {
+            let now = self.revision();
+            if now == *seen {
+                return None;
+            }
+            *seen = now;
+            Some(self.sessions())
         }
 
         /// 有客户端在连吗（没有任何 surface 时可以让渲染省一次同步）。
         pub fn has_clients(&self) -> bool {
-            self.sessions
+            self.slots
                 .lock()
-                .map(|g| g.iter().flatten().any(|s| !s.mapped.is_empty()))
+                .map(|g| {
+                    g.iter()
+                        .flatten()
+                        .any(|s| !s.session.mapped.is_empty())
+                })
                 .unwrap_or(false)
         }
     }
+
 
     impl Drop for WaylandServer {
         fn drop(&mut self) {
@@ -102,25 +185,32 @@ mod imp {
     /// 分配一个连接槽：优先复用已断开的空槽，其次追加；满则 `None`。
     ///
     /// 抽成独立函数是为了能在开发机上单测"断开后槽位能被复用"——
-    /// 这正是早期版本丢掉的那条不变量。
-    fn alloc_slot(slots: &mut Vec<Option<Session>>) -> Option<usize> {
+    /// 这正是早期版本丢掉的那条不变量。**连接号由调用方给且不复用**：
+    /// 槽位可以复用，身份不行。
+    fn alloc_slot(slots: &mut Vec<Option<Slot>>, conn: u32) -> Option<usize> {
         if let Some(i) = slots.iter().position(|s| s.is_none()) {
-            slots[i] = Some(Session::new());
+            slots[i] = Some(Slot { conn, session: Session::new() });
             return Some(i);
         }
         if slots.len() < MAX_WAYLAND_CONNS {
-            slots.push(Some(Session::new()));
+            slots.push(Some(Slot { conn, session: Session::new() }));
             return Some(slots.len() - 1);
         }
         None
     }
 
-    fn accept_loop(listener: UnixListener, sessions: Arc<Mutex<Vec<Option<Session>>>>) {
+    fn accept_loop(
+        listener: UnixListener,
+        slots: Arc<Mutex<Vec<Option<Slot>>>>,
+        rev: Arc<AtomicU64>,
+        next_conn: Arc<AtomicU32>,
+    ) {
         for stream in listener.incoming() {
             let Ok(stream) = stream else { continue };
+            let conn = next_conn.fetch_add(1, Ordering::Relaxed);
             // 占一个槽位；连接线程之后一直写这个索引
-            let idx = match sessions.lock() {
-                Ok(mut g) => match alloc_slot(&mut g) {
+            let idx = match slots.lock() {
+                Ok(mut g) => match alloc_slot(&mut g, conn) {
                     Some(i) => i,
                     None => {
                         drop(g);
@@ -134,8 +224,9 @@ mod imp {
                 },
                 Err(_) => continue,
             };
-            let shared = Arc::clone(&sessions);
-            std::thread::spawn(move || handle_conn(stream, shared, idx));
+            let shared = Arc::clone(&slots);
+            let shared_rev = Arc::clone(&rev);
+            std::thread::spawn(move || handle_conn(stream, shared, shared_rev, idx, conn));
         }
     }
 
@@ -147,7 +238,13 @@ mod imp {
         crate::wayland::wire::complete_prefix_len(buf)
     }
 
-    fn handle_conn(mut stream: UnixStream, sessions: Arc<Mutex<Vec<Option<Session>>>>, idx: usize) {
+    fn handle_conn(
+        mut stream: UnixStream,
+        slots: Arc<Mutex<Vec<Option<Slot>>>>,
+        rev: Arc<AtomicU64>,
+        idx: usize,
+        conn: u32,
+    ) {
         let mut session = Session::new();
         let mut buf = [0u8; 16384];
         // 跨读残留（不足一条完整消息的尾巴），见 complete_prefix_len 的说明
@@ -199,10 +296,11 @@ mod imp {
                 }
             };
             pending.drain(..complete);
-            // 把会话状态同步出去（渲染主循环每帧读它）
-            if let Ok(mut g) = sessions.lock() {
+            // 把会话状态同步出去（渲染主循环按版本号增量读）
+            if let Ok(mut g) = slots.lock() {
                 if idx < g.len() {
-                    g[idx] = Some(session.clone());
+                    g[idx] = Some(Slot { conn, session: session.clone() });
+                    rev.fetch_add(1, Ordering::Release);
                 }
             }
             for ev in &events {
@@ -217,9 +315,12 @@ mod imp {
         for fd in fd_queue {
             crate::wayland::shm::close_fd(fd);
         }
-        if let Ok(mut g) = sessions.lock() {
+        if let Ok(mut g) = slots.lock() {
             if idx < g.len() {
                 g[idx] = None;
+                // 断开也要 +1：否则最后一个客户端关掉后，渲染侧永远收不到
+                // "这个窗口该消失"的信号，窗口会一直挂在桌面上
+                rev.fetch_add(1, Ordering::Release);
             }
         }
     }
@@ -244,34 +345,77 @@ mod imp {
 
         #[test]
         fn slots_are_reused_after_disconnect() {
-            let mut slots: Vec<Option<Session>> = Vec::new();
-            for _ in 0..MAX_WAYLAND_CONNS {
-                assert!(alloc_slot(&mut slots).is_some());
+            let mut slots: Vec<Option<Slot>> = Vec::new();
+            for i in 1..=MAX_WAYLAND_CONNS as u32 {
+                assert!(alloc_slot(&mut slots, i).is_some());
             }
             assert_eq!(slots.len(), MAX_WAYLAND_CONNS);
             // 满了：拒绝，而不是无限增长
-            assert_eq!(alloc_slot(&mut slots), None);
+            assert_eq!(alloc_slot(&mut slots, 99), None);
 
             // 第 3 个客户端断开
             slots[3] = None;
-            // 新客户端复用这个槽，而不是被上限拒绝
-            assert_eq!(alloc_slot(&mut slots), Some(3));
+            // 新客户端复用这个槽，而不是被上限拒绝 —— 但**连接号是新的**
+            assert_eq!(alloc_slot(&mut slots, 100), Some(3));
             assert_eq!(slots.len(), MAX_WAYLAND_CONNS);
+            assert_eq!(slots[3].as_ref().map(|s| s.conn), Some(100));
         }
 
         #[test]
         fn allocate_prefers_lowest_free_slot() {
-            let mut slots: Vec<Option<Session>> = vec![None; 4];
-            assert_eq!(alloc_slot(&mut slots), Some(0));
+            // `vec![None; n]` 要求元素 Clone，Slot 不是（它持有 Session）——
+            // 用 repeat_with 造空槽，别给 Slot 加一个只为测试存在的 Clone
+            let mut slots: Vec<Option<Slot>> = std::iter::repeat_with(|| None).take(4).collect();
+            assert_eq!(alloc_slot(&mut slots, 1), Some(0));
             slots[1] = None;
-            slots[2] = Some(Session::new());
+            slots[2] = Some(Slot { conn: 2, session: Session::new() });
             // 0 已占，1 空 → 取 1
-            assert_eq!(alloc_slot(&mut slots), Some(1));
+            assert_eq!(alloc_slot(&mut slots, 3), Some(1));
+        }
+
+        /// A2 的端到端证据：**真的 bind、真的连、真的回包**。
+        ///
+        /// 之前所有测试都在 `Session` 层，socket 这一层从没跑过 —— 那正是
+        /// "实现了但没接线"能藏这么久的原因（编译通过 ≠ 客户端连得上）。
+        /// 只在 Linux 上跑（CI 的 ubuntu job 覆盖）。
+        #[test]
+        fn bind_accepts_client_and_advertises_globals() {
+            use std::io::Read;
+            let dir = std::env::temp_dir().join(format!("aether-wl-{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&dir);
+            let path = dir.join("wayland-0");
+            let srv = WaylandServer::bind(&path).expect("bind 应成功");
+            let mut s = UnixStream::connect(&path).expect("客户端应能连上");
+            s.set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                .expect("设读超时");
+
+            // wl_display.get_registry(new_id = 2)，签名 "n"
+            let msg = Message {
+                object_id: DISPLAY_ID,
+                opcode: 1,
+                args: vec![Arg::NewId(2)],
+            }
+            .encode("n");
+            s.write_all(&msg).expect("写请求");
+
+            let mut buf = [0u8; 8192];
+            let n = s.read(&mut buf).expect("服务端应回包");
+            assert!(n >= 8, "至少一条完整消息头，实际 {n} 字节");
+            let text = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                text.contains("wl_compositor") || text.contains("wl_shm"),
+                "回包应 advertise 全局接口：{text:?}"
+            );
+
+            // 版本号机制：客户端连上并 commit 后，rev 必须动过
+            assert!(srv.revision() > 0, "收到消息后版本号应递增");
+            drop(srv);
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 }
 
-// 接线在 W5 剩余部分（渲染主循环启动服务端）之前，这个 re-export 暂时没人用
+// W5：渲染主循环已接（2026-12-04，A2）。`runtime_dir`/`socket_path` 供启动侧取默认位置，
+// 客户端通过环境变量 `XDG_RUNTIME_DIR` + `WAYLAND_DISPLAY=wayland-0` 找到这里。
 #[cfg(target_os = "linux")]
-#[allow(unused_imports)]
-pub use imp::WaylandServer;
+pub use imp::{runtime_dir, socket_path, WaylandServer};

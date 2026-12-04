@@ -118,6 +118,12 @@ pub struct Win {
 /// 不与客户端共享内存指针，避免"客户端改一半、合成器读一半"的撕裂。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct WaylandSurface {
+    /// 连接号（服务端分配、**不复用**）。
+    ///
+    /// `surface_id` 只在**一个连接内**唯一：两个客户端的 surface 都从 1 开始编号，
+    /// 所以 (conn, surface_id) 才是全局身份。2026-12-04 接生产路径时补的 ——
+    /// 只用 surface_id 会让第二个客户端的窗口把第一个的顶掉。
+    pub conn: u32,
     /// 来源 surface 的对象 id（同步时的身份）
     pub surface_id: u32,
     pub app_id: String,

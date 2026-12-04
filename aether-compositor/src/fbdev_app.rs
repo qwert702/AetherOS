@@ -52,6 +52,39 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
     let start = Instant::now();
     let mut frames: u64 = 0;
 
+    // ---- Wayland 服务端（A2 接线，2026-12-04）----
+    //
+    // 在这之前 `server::bind` 没有生产调用点，所以"实现了 Wayland"这句话
+    // 只对协议层成立：没有任何客户端连得上（没有 socket、也没有指向它的环境变量）。
+    //
+    // 两件事必须一起做，缺一个都等于没接：
+    // 1. 在 `$XDG_RUNTIME_DIR/wayland-0` 上监听（socket 名字是**约定**，不是自选）；
+    // 2. 把 `XDG_RUNTIME_DIR` / `WAYLAND_DISPLAY` 放进**本进程环境** ——
+    //    终端里启动的客户端继承的是合成器的环境，不是用户的 shell。
+    //
+    // 失败不阻断启动：桌面照常可用，只是 GUI 客户端连不上。日志要说清是哪一步
+    // 失败（"客户端连不上"是最难排查的那种症状）。
+    let wayland_srv: Option<crate::wayland::server::WaylandServer> = {
+        let path = crate::wayland::server::socket_path();
+        match crate::wayland::server::WaylandServer::bind(&path) {
+            Ok(s) => {
+                std::env::set_var("XDG_RUNTIME_DIR", crate::wayland::server::runtime_dir());
+                std::env::set_var("WAYLAND_DISPLAY", "wayland-0");
+                tty_log(&format!("Wayland 服务端已监听：{}", path.display()));
+                Some(s)
+            }
+            Err(e) => {
+                tty_log(&format!(
+                    "Wayland 服务端启动失败（{}）：{e} —— 桌面照常可用，但 GUI 客户端连不上",
+                    path.display()
+                ));
+                None
+            }
+        }
+    };
+    // 上次同步到的状态版本号；没变就跳过（`sessions()` 会克隆像素，空闲时不该白拷）
+    let mut wayland_rev: u64 = 0;
+
     // 输入/UI 状态
     let mut mouse = (w as f32 / 2.0, h as f32 / 2.0);
     let mut mouse_down = false;
@@ -126,6 +159,14 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
 
         // 终端会话维护（读 PTY / 同步 winsize）—— 每帧一次
         maintain_terminals(&mut desktop, tr.as_ref());
+
+        // Wayland 客户端同步（A2）：状态变了才重取快照，然后把窗口画进桌面。
+        // 放在输入之前：本帧到达的输入要能点到这一帧刚出现的窗口。
+        if let Some(srv) = wayland_srv.as_ref() {
+            if let Some(sessions) = srv.sessions_if_changed(&mut wayland_rev) {
+                sync_wayland(&mut desktop, &sessions);
+            }
+        }
 
         // ---- 1. evdev 输入（drain 本帧积累的全部事件）----
         while let Ok(ev) = input_rx.try_recv() {
