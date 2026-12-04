@@ -486,12 +486,17 @@ impl StoreView {
     }
 
     /// 第 `i` 项的**包目录**（安装时交给 `app_install` 的 `path`）。
+    ///
+    /// 应用商店的"安装"按钮尚未接线（见 `app_files.rs` 里的应用扫描），
+    /// 这条路径目前只有测试在用 —— 接线时就是它。
+    #[allow(dead_code)]
     pub fn path_of(&self, i: usize) -> Option<std::path::PathBuf> {
         let it = self.items.get(i)?;
         Some(self.dir.join(&it.id))
     }
 
     /// 版本变化提示（如 `1.0 → 1.2`）。没有版本信息或版本相同 → `None`。
+    #[allow(dead_code)] // 与 `path_of` 同批：商店视图接线前只有测试与 `row_hint` 在用
     pub fn version_note(&self, i: usize) -> Option<String> {
         let it = self.items.get(i)?;
         let (_, v) = self.installed.iter().find(|(id, _)| *id == it.id)?;
@@ -502,6 +507,7 @@ impl StoreView {
     }
 
     /// 行的副标题：版本 + 该做什么。
+    #[allow(dead_code)] // 同上：商店视图接线前只有测试在调用
     pub fn row_hint(&self, i: usize, lang: crate::i18n::Lang) -> String {
         let Some(it) = self.items.get(i) else {
             return String::new();

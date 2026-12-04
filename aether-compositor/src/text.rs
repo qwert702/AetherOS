@@ -8,6 +8,14 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// 字形缓存表：`(粗体, 字符, 取整字号)` → 光栅化结果（见 `GlyphKey`）。
+type GlyphMap = HashMap<GlyphKey, Arc<(fontdue::Metrics, Vec<u8>)>>;
+
+/// 带区报表的一行：`(x0, y0, x1, y1, 文字, 窗口身份, 裁剪区)`。
+///
+/// 窗口身份与裁剪区都是可选的：不在窗口内绘制时为 `None`（判据只在同窗口内比重叠）。
+type Band = (f32, f32, f32, f32, String, Option<u32>, Option<(i32, i32, i32, i32)>);
+
 pub struct TextRenderer {
     regular: fontdue::Font,
     bold: fontdue::Font,
@@ -21,7 +29,7 @@ pub struct TextRenderer {
     /// 分配 bitmap）。终端 9 行、音乐列表 12 行、文件网格 16 个标签，一帧要
     /// 重算上百个字形 —— 这是 `windows` 阶段最大的一笔浪费。
     /// 光栅化结果只取决于 (字体, 字符, 字号)，缓存后每帧只剩查表 + 混合。
-    glyphs: RefCell<HashMap<GlyphKey, Arc<(fontdue::Metrics, Vec<u8>)>>>,
+    glyphs: RefCell<GlyphMap>,
     /// 可选的**矩形裁剪区** `(x0, y0, x1, y1)`（屏幕坐标）。
     ///
     /// 为什么要它：控制中心滚起来后内容会越过面板上边界，而 `render()` 只按**屏幕**边界检查 ——
@@ -42,9 +50,7 @@ pub struct TextRenderer {
     /// 当前正在绘制的**窗口序号**（判据 ⑪ 用它分组，见附录 GH）。
     win_id: std::cell::Cell<Option<u32>>,
 
-    bands: std::cell::RefCell<
-        Vec<(f32, f32, f32, f32, String, Option<u32>, Option<(i32, i32, i32, i32)>)>,
-    >,
+    bands: std::cell::RefCell<Vec<Band>>,
     report_cjk: std::cell::Cell<bool>,
     cjk_hits: std::cell::RefCell<Vec<String>>,
 }
@@ -322,7 +328,7 @@ impl TextRenderer {
     #[cfg_attr(target_os = "linux", allow(dead_code))] // 仅走查路径（--shot / --dump-layout）使用
     pub fn take_bands(
         &self,
-    ) -> Vec<(f32, f32, f32, f32, String, Option<u32>, Option<(i32, i32, i32, i32)>)> {
+    ) -> Vec<Band> {
         std::mem::take(&mut *self.bands.borrow_mut())
     }
 

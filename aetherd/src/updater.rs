@@ -13,7 +13,7 @@
 //! 2. **拒降级**：`stage()` 自己会挡（`version_is_newer`），这里也先挡一次，省一次下载；
 //! 3. **整包拒绝**：任一文件哈希/大小不符就不投递（`verify_bundle` 的语义）；
 //! 4. **只写 incoming/**：目标路径的白名单与路径形态由既有的 `parse_manifest` 校验
-//!   （绝对、无 `..`、无控制字符、命中 `/var/apps` `/etc/aether` `/var/lib/aether`）。
+//!    （绝对、无 `..`、无控制字符、命中 `/var/apps` `/etc/aether` `/var/lib/aether`）。
 //!
 //! ## 安全边界（诚实写在这里）
 //!

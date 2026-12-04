@@ -133,13 +133,11 @@ fn compress(h: &mut [u64; 8], block: &[u8; 128]) {
 /// SHA-512 摘要（64 字节）。
 pub fn sha512(data: &[u8]) -> [u8; 64] {
     let mut h = H0;
-    let mut chunks = data.chunks_exact(128);
-    for c in &mut chunks {
-        let mut b = [0u8; 128];
-        b.copy_from_slice(c);
-        compress(&mut h, &b);
+    // 128 字节一块直接拿到 `&[u8; 128]`，省掉一次 `copy_from_slice`。
+    let (chunks, rem) = data.as_chunks::<128>();
+    for c in chunks {
+        compress(&mut h, c);
     }
-    let rem = chunks.remainder();
     // 填充：0x80 + 若干 0 + 128 位长度（大端）
     let bit_len = (data.len() as u128) * 8;
     let mut tail = Vec::with_capacity(256);

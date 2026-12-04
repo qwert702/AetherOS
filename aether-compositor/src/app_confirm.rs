@@ -102,7 +102,7 @@ pub(crate) fn dispatch_approved(req: ConfirmRequest, tx: &mpsc::Sender<AiEvent>)
 /// 请求删除文件管理器里选中的项（4.1）。
 ///
 /// **只发起，不执行**：服务端把 `file_delete` 判为 L2 → 回 `NeedsConfirmation`
-/// + 令牌 → 主循环弹确认卡片 → 用户点「允许一次」才真的删。
+/// 并附一次性令牌 → 主循环弹确认卡片 → 用户点「允许一次」才真的删。
 /// 所以这个函数做的事只有"把请求发出去"。
 ///
 /// 不复用 `apply_nav`：那里拿不到 `ai_tx`，而删除必须走 IPC（不能本地直接删 ——

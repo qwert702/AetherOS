@@ -729,9 +729,8 @@ pub fn write_bmp(path: &str, buf: &[u32], w: usize, h: usize) -> anyhow::Result<
             out.push(((p >> 8) & 0xff) as u8);
             out.push(((p >> 16) & 0xff) as u8);
         }
-        for _ in 0..row_pad {
-            out.push(0);
-        }
+        // 行填充是纯零字节：resize 一次比逐字节 push 更直白（也与上面的 extend 一致）。
+        out.resize(out.len() + row_pad, 0);
     }
     std::fs::write(path, out).with_context(|| format!("write {path}"))?;
     Ok(())

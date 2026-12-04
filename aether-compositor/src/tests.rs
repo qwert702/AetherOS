@@ -1503,7 +1503,9 @@ mod wayland_sync_tests {
         d.wins[1].rect = Rect { x: 16, y: 48, w: 1200, h: 700 };
         d.wins[1].restore = Some(Rect { x: 200, y: 100, w: 700, h: 500 });
         d.wins[1].restore_floating = false;
-        let before: Vec<(u64, Rect, Option<Rect>, bool, Option<Rect>, bool)> = d
+        // 窗口指纹：id + 当前矩形 + 目标矩形 + 浮动标志 + 还原矩形 + 还原时是否浮动
+        type WinFingerprint = (u64, Rect, Option<Rect>, bool, Option<Rect>, bool);
+        let before: Vec<WinFingerprint> = d
             .wins
             .iter()
             .map(|w| (w.id, w.rect, w.target, w.floating, w.restore, w.restore_floating))

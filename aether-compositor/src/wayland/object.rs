@@ -183,8 +183,9 @@ mod tests {
     /// 两个 id 空间不能重叠 —— 重叠意味着客户端和服务端会互相覆盖对象。
     #[test]
     fn id_spaces_do_not_overlap() {
-        assert!(CLIENT_ID_START < SERVER_ID_START);
-        assert!(DISPLAY_ID < SERVER_ID_START, "wl_display 的 id 属于客户端半区");
+        // 两半区的边界是常量：编译期钉死，比运行期断言更早暴露改坏常量的提交。
+        const _: () = assert!(CLIENT_ID_START < SERVER_ID_START);
+        const _: () = assert!(DISPLAY_ID < SERVER_ID_START, "wl_display 的 id 属于客户端半区");
     }
 
     #[test]

@@ -575,7 +575,8 @@ mod tests {
     #[test]
     fn production_audit_limit_is_eight_megabytes() {
         assert_eq!(MAX_AUDIT_BYTES, 8 * 1024 * 1024);
-        assert!(
+        // 编译期即可判定：写成 const 断言，构建失败比测试失败更早、更响。
+        const _: () = assert!(
             TEST_AUDIT_BYTES < MAX_AUDIT_BYTES,
             "测试上限必须远小于生产上限（测试要跑得快、不占磁盘）"
         );

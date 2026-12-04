@@ -1,6 +1,9 @@
 //! 壁纸：低饱和中性垂直渐变，分帧生成行带。
 use super::*;
 
+/// 一团方向光：`(cx, cy, 半径x, 半径y, 颜色, 强度)`（都是相对屏幕的 0..1 比例）。
+type LightLobe = (f32, f32, f32, f32, [u8; 3], f32);
+
 /// 壁纸分帧生成时每帧生成的行数。
 ///
 /// 760 行 ÷ 32 ≈ 24 帧（30fps 下 0.8 秒铺完），单帧增量约 17ms —— 落在
@@ -72,7 +75,7 @@ pub fn draw_background_rows(
     let base_top = if default_wallpaper && !dark { [244, 247, 255] } else { top };
     let base_bottom = if default_wallpaper && !dark { [198, 211, 235] } else { bottom };
     // 光源从左上方来；不是均匀渐变，而是有方向的冷光。
-    let lobes: &[(f32, f32, f32, f32, [u8; 3], f32)] = if !default_wallpaper {
+    let lobes: &[LightLobe] = if !default_wallpaper {
         &[]
     } else if dark {
         &[

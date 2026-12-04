@@ -36,7 +36,6 @@ pub enum Kind {
 
 impl Kind {
     /// 展示用标签（中文）。
-
     pub fn label(self) -> &'static str {
         match self {
             Kind::App => "应用",

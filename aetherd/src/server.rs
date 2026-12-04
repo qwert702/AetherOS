@@ -342,18 +342,17 @@ fn handle_conn<R: Read, W: Write>(
     }
 }
 
-/// 写一条审计，失败时打 stderr。
-///
-/// `docs/AI权限模型（AI-PERMISSIONS）-2026-09-05.md` 机制 2 承诺"审计写入失败不阻断执行，但**不允许静默
-/// 零留痕**"。用 `let _ = gate.audit(...)` 恰恰就是静默 —— 磁盘满之后审计会停止，
-/// 而系统继续正常运行，没有任何人会发现。这里把它显式化。
-
 /// 上次对时的偏移（毫秒）。`i64::MIN` = **从未对过** —— 不假装是 0：
 /// "偏移 0" 是一个有意义的结果（完全准），与"没对过"必须区分开。
 static LAST_OFFSET_MS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(i64::MIN);
 /// 上次对时的 Unix 秒（0 = 从未对过）。
 static LAST_SYNC_UNIX: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 
+/// 写一条审计，失败时打 stderr。
+///
+/// `docs/AI权限模型（AI-PERMISSIONS）-2026-09-05.md` 机制 2 承诺"审计写入失败不阻断执行，但**不允许静默
+/// 零留痕**"。用 `let _ = gate.audit(...)` 恰恰就是静默 —— 磁盘满之后审计会停止，
+/// 而系统继续正常运行，没有任何人会发现。这里把它显式化。
 fn audit_or_warn(gate: &Gate, tool: &str, level: Level, verdict: &str) {
     if let Err(e) = gate.audit_note(tool, level, verdict) {
         eprintln!("[aetherd] 审计日志写入失败（{tool}/{verdict}）: {e}");
@@ -482,9 +481,8 @@ fn handle_request(
                 }
                 None => false,
             };
-            let mut ctx = tools::ToolCtx::default();
             // §3.5：工具返回给用户的文案跟着**连接**的语言（如剪贴板超长）
-            ctx.en = *ui_en;
+            let mut ctx = tools::ToolCtx { en: *ui_en, ..Default::default() };
             let out = match tools::execute(gate, &mut ctx, &tool, &arguments, approved) {
                 Ok(tools::ExecOutcome::Done(output)) => vec![Response::ToolResult { tool, ok: true, output }],
                 Ok(tools::ExecOutcome::NeedsConfirmation { tool, level, arguments, consequence, echo_required }) => {

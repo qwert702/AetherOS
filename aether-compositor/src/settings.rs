@@ -450,6 +450,11 @@ pub struct PageDef {
     /// 英文页名（§3.5）。**每页都必须有** —— 有一条测试扫全表，空的会变红。
     pub title_en: &'static str,
     /// 英文分组名。
+    ///
+    /// 左栏当前只画分隔线、不画分组标题（见 `draw/settings.rs` 的"分组隔离线"），
+    /// 所以生产路径读不到它；但**测试仍在扫全表**校验中英双语都写全，
+    /// 且它决定了未来要不要恢复分组标题时的文案来源 —— 保留而不是删。
+    #[allow(dead_code)]
     pub group_en: &'static str,
     /// 页标题
     pub title: &'static str,
@@ -471,6 +476,8 @@ impl PageDef {
         crate::i18n::pick(lang, self.title, self.title_en)
     }
 
+    /// 按语言取分组名（与 `title_in` 对称）。当前无绘制调用点，理由见 `group_en`。
+    #[allow(dead_code)]
     pub fn group_in(&self, lang: crate::i18n::Lang) -> &'static str {
         crate::i18n::pick(lang, self.group, self.group_en)
     }
