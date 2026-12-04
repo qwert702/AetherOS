@@ -556,20 +556,30 @@ mod imp {
             s.write_all(&m.encode(sig)).expect("写请求");
         }
 
-        /// 读一次并把消息头解成 `(object_id, opcode)` 列表。
-        fn recv_heads(s: &mut UnixStream) -> Vec<(u32, u16)> {
+        /// 读若干条消息头。
+        ///
+        /// **必须按"期望条数"读，不能假设一次 `read` 就是全部**：服务端对
+        /// capabilities 与 name 是两次 `write_all`，Unix socket 上客户端一次
+        /// read 可能只拿到第一条 —— 第一次写这个测试时就是这么在 CI 上挂的。
+        fn recv_heads(s: &mut UnixStream, want: usize) -> Vec<(u32, u16)> {
             use std::io::Read;
-            let mut buf = [0u8; 8192];
-            let n = s.read(&mut buf).expect("服务端应回包");
             let mut out = Vec::new();
-            let mut rest = &buf[..n];
-            while rest.len() >= 8 {
-                let Ok((obj, op, len)) = crate::wayland::wire::peek_header(rest) else { break };
-                out.push((obj, op));
-                if len == 0 || len > rest.len() {
-                    break;
+            let mut buf = [0u8; 8192];
+            while out.len() < want {
+                let n = match s.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(_) => break, // 超时：把已有的还给调用方去断言
+                };
+                let mut rest = &buf[..n];
+                while rest.len() >= 8 {
+                    let Ok((obj, op, len)) = crate::wayland::wire::peek_header(rest) else { break };
+                    out.push((obj, op));
+                    if len == 0 || len > rest.len() {
+                        break;
+                    }
+                    rest = &rest[len..];
                 }
-                rest = &rest[len..];
             }
             out
         }
@@ -586,12 +596,12 @@ mod imp {
             let mut s = UnixStream::connect(&path).expect("客户端应能连上");
             s.set_read_timeout(Some(std::time::Duration::from_secs(3))).expect("读超时");
 
-            // 1) registry → 拿到 globals（顺序固定：compositor/shm/xdg/seat）
+            // 1) registry → 4 个 global（compositor / shm / xdg_wm_base / seat）
             send_req(&mut s, DISPLAY_ID, 1, vec![Arg::NewId(2)], "n");
-            let globals = recv_heads(&mut s);
+            let globals = recv_heads(&mut s, 4);
             assert!(globals.len() >= 4, "应有 4 个 global，实得 {globals:?}");
 
-            // 2) bind wl_compositor（name=1）→ create_surface(5)
+            // 2) bind wl_compositor（name=1）→ create_surface(5)；两者都无回包
             send_req(
                 &mut s,
                 2,
@@ -600,7 +610,6 @@ mod imp {
                 "usun",
             );
             send_req(&mut s, 3, 0, vec![Arg::NewId(5)], "n");
-            let _ = recv_heads(&mut s);
 
             // 3) bind wl_seat（name=4）→ capabilities + name
             send_req(
@@ -610,32 +619,29 @@ mod imp {
                 vec![Arg::Uint(4), Arg::Str("wl_seat".into()), Arg::Uint(4), Arg::NewId(4)],
                 "usun",
             );
-            let seat = recv_heads(&mut s);
-            assert_eq!(seat[0], (4, 0), "第一条应是 capabilities");
-            assert_eq!(seat[1], (4, 1), "第二条应是 name");
+            let seat = recv_heads(&mut s, 2);
+            assert_eq!(seat.first(), Some(&(4, 0)), "第一条应是 capabilities：{seat:?}");
+            assert_eq!(seat.get(1), Some(&(4, 1)), "第二条应是 name：{seat:?}");
 
-            // 4) get_pointer(new_id = 6)
-            send_req(&mut s, 4, 0, vec![Arg::NewId(6)], "n");
-
-            // 4.5) **必须同步一次再推事件**：服务端是另一个线程、16ms 一个 poll
-            // 周期，`pointer_enter` 若在它处理 get_pointer 之前到达，会话里还没有
+            // 4) get_pointer(new_id = 6) + sync(7)
+            //
+            // **sync 不能省**：服务端是另一个线程、16ms 一个 poll 周期，
+            // `pointer_enter` 若在它处理 get_pointer 之前到达，会话里还没有
             // `wl_pointer` 对象，事件会被正确但"过早"地丢弃 —— 那是协议语义，
-            // 不是 bug。`wl_display.sync` 保证了"到这为止的请求都已处理"。
+            // 不是 bug。`wl_display.sync` 保证"到这为止的请求都已处理"。
+            send_req(&mut s, 4, 0, vec![Arg::NewId(6)], "n");
             send_req(&mut s, DISPLAY_ID, 0, vec![Arg::NewId(7)], "n");
-            for _ in 0..10 {
-                if recv_heads(&mut s).iter().any(|h| *h == (7, 0)) {
-                    break;
-                }
-            }
+            let done = recv_heads(&mut s, 2);
+            assert!(done.iter().any(|h| *h == (7, 0)), "sync 应回 done：{done:?}");
 
             // 5) 合成器推 enter —— 这是"指针能进窗口"的全部含义
             srv.pointer_enter(1, 5, 12.0, 34.0);
-            let ev = recv_heads(&mut s);
+            let ev = recv_heads(&mut s, 1);
             assert_eq!(ev.first(), Some(&(6, 0)), "客户端应收到 wl_pointer.enter：{ev:?}");
 
             // 6) 移出 → leave 也必须到
             srv.pointer_leave(1);
-            let ev = recv_heads(&mut s);
+            let ev = recv_heads(&mut s, 1);
             assert_eq!(ev.first(), Some(&(6, 1)), "应收到 wl_pointer.leave：{ev:?}");
 
             drop(srv);
