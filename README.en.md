@@ -15,27 +15,29 @@
 one line in the terminal — `wget -O- http://10.0.2.2/i|sh` — pulls a package from the host,
 `aetherd` installs htop, and typing `htop` runs it on the desktop.*
 
-**A desktop operating system whose entire user space is written from scratch in Rust on top of the Linux kernel — no X11 or Wayland client stack, no off-the-shelf desktop toolkit.** That screenshot is not a mockup: it is htop 3.3.0, taken straight out of the Ubuntu 24.04 archive, running on an AetherOS desktop.
+**A desktop operating system whose entire user space is written from scratch in Rust on top of the Linux kernel — no X11, no off-the-shelf desktop toolkit, and a self-written Wayland protocol stack on both ends.** That screenshot is not a mockup: it is htop 3.3.0, taken straight out of the Ubuntu 24.04 archive, running on an AetherOS desktop.
 
 The kernel is deliberately the one piece that is *not* rewritten — Android and ChromeOS use Linux too, and rewriting it buys nothing. All the engineering effort goes above it: **from PID 1 to the window compositor, the terminal, the Chinese input method and the AI hub, there is not a single off-the-shelf desktop component in the tree.**
 
 | | |
 |---|---|
-| **Scale** | 60,399 lines of Rust / 112 source files / 7 crates (measured 2026-12-04) |
-| **Verification** | 890 unit tests green (incl. 1 live-network probe, which only runs with `AETHER_LIVE_TESTS=1`) · 0 compiler warnings on Windows and on 6/7 crates for musl (`aetherd` cannot be cross-checked because of ring) · 12 h 43 m of continuous uptime without a crash · permission chain proven end to end |
+| **Scale** | 61,226 lines of Rust / 112 source files / 7 crates (measured 2026-12-04) |
+| **Verification** | 900 unit tests green (incl. 1 live-network probe, which only runs with `AETHER_LIVE_TESTS=1`) · 0 compiler warnings on Windows and on 6/7 crates for musl (`aetherd` cannot be cross-checked because of ring) · 12 h 43 m of continuous uptime without a crash · permission chain proven end to end |
 | **Artifact** | bootable ISO ≈ 26.0 MB, tested booting in QEMU, VirtualBox and VMware |
 
 ## What makes it unusual
 
 - **The whole user space is home-grown.** The compositor rasterizes in software over `fbdev` and needs no GPU; the VT/ANSI parser, the PTY glue layer, the Chinese input method, PID 1, the IPC protocol and the disk installer are all first-party code. None of the seven crates is glued together from an existing desktop stack.
 - **The AI is a first-class part of the system, not a chat window.** `aetherd` runs as a daemon and exposes 17 tools that actually operate the machine — including `fetch_url`, which reads a web page as plain text (http/https only, private and loopback addresses refused, at most 3 redirects, 512 KB / 8,000 chars truncated, output prefixed as untrusted input). Simple commands are answered by an offline rule-based intent channel (**no model call at all**); only complex requests reach an LLM, which is routed locally or to the cloud according to privacy and complexity.
-- **Real Wayland clients can connect (2026-12-04).** The self-written `wl_display` subset
-  listens on `<XDG_RUNTIME_DIR>/wayland-0`; a `wl_shm` client's mapped surface appears as a
-  desktop window, synced per frame by revision (no pixel copies while idle). **`wl_seat` is not
-  implemented yet — you can see it, you cannot click it.** That is the current scope boundary,
-  not an unfinished wire-up.
+- **Real Wayland clients connect — and can be clicked (2026-12-04).** The self-written
+  `wl_display` subset listens on `<XDG_RUNTIME_DIR>/wayland-0`; a `wl_shm` client's mapped surface
+  appears as a desktop window, synced per frame by revision (no pixel copies while idle).
+  `wl_seat` advertises **pointer** capability: enter/leave, motion, buttons and wheel are forwarded
+  to the window (its title bar stays ours, otherwise windows could not be dragged).
+  **Keyboard is not implemented** — `keymap` needs a memfd carrying an xkb keymap and the socket
+  layer only writes bytes today, so the boundary is "clickable, not typable".
 - **The permission model is the most carefully designed part of the system.** Four authorization levels (L0–L3), one-time confirmation tokens bound to both the tool and its arguments (5-minute expiry, single use), six distinct audit verdicts, and a rejection cooldown. The key invariant is **sensitive output is pinned local**: once `read_file` or `clipboard_read` results enter the context, every later round of that conversation stays on-device and never goes to the cloud. This was not inferred — the exfiltration path was demonstrated end to end with **two fake LLM endpoints and a canary file** (a 13-character input and two file reads, with the canary indeed arriving at the cloud endpoint), and the fixed behavior is pinned by two `router` unit tests.
-- **Verifiable, not "looks fine to me".** Beyond the 890 unit tests there is a **per-pixel regression gate over 19 archived walkthrough images** (fails on more than 0.02% difference), a 12 h 43 m stability soak (3,053 patrol rounds: 0 service exits, 0 restarts, 0 panics, no memory leak trend), and four full code-review rounds with **zero unresolved findings**.
+- **Verifiable, not "looks fine to me".** Beyond the 900 unit tests there is a **per-pixel regression gate over 19 archived walkthrough images** (fails on more than 0.02% difference), a 12 h 43 m stability soak (3,053 patrol rounds: 0 service exits, 0 restarts, 0 panics, no memory leak trend), and four full code-review rounds with **zero unresolved findings**.
 - **It really installs applications.** On a system with no package manager at all, it ships its own application package format (manifest + dependency preflight). Installed programs are immediately callable from `/usr/local/bin`, **an icon appears in the Dock**, and clicking it opens a terminal and runs the program.
 
 ## Quick start
@@ -51,7 +53,7 @@ cd AetherOS
 cargo run -p aether-compositor                     # interactive preview (light theme by default)
 cargo run -p aether-compositor -- --theme dark     # deep-space theme
 cargo run -p aether-compositor -- --shot 2         # single-frame screenshot self-check
-cargo test --workspace                             # unit tests (890 on Windows, see "Testing and verification")
+cargo test --workspace                             # unit tests (900 on Windows, see "Testing and verification")
 ```
 
 Building the bootable ISO requires a Linux build host running Buildroot — see `platform/README.md`.
@@ -241,7 +243,7 @@ A few invariants hold this together:
 
 | Method | Status |
 |---|---|
-| Unit tests | 890 green on Windows (incl. 1 live-network probe gated by `AETHER_LIVE_TESTS=1`; measured 2026-12-04, `cargo test --workspace`); the Linux side is **not measured here** (a Windows host cannot run Linux binaries — needs a build-host run) |
+| Unit tests | 900 green on Windows (incl. 1 live-network probe gated by `AETHER_LIVE_TESTS=1`; measured 2026-12-04, `cargo test --workspace`); the Linux side is **not measured here** (a Windows host cannot run Linux binaries — needs a build-host run) |
 | Compiler warnings | 0 on Windows; 0 on the 6 crates that can be musl-checked (`aetherd` cannot: ring needs x86_64-linux-musl-gcc) |
 | Visual regression | **57 `--shot` modes compared byte by byte** (baseline `docs/证据/shot-baseline.json`), currently 57/57 identical |
 | Code review | Four full and incremental review rounds, every finding fixed (zero unresolved); the consolidated report is [`docs/归档/代码审查总集（CODE-REVIEW）-2026-09-29.md`](docs/归档/代码审查总集（CODE-REVIEW）-2026-09-29.md) |
@@ -345,4 +347,4 @@ GPL-2.0 and GPL-3.0 are mutually incompatible. The current architecture is unaff
 
 Repository: **https://github.com/qwert702/AetherOS**
 
-A note on scope for developers: AetherOS is not trying to replace your daily desktop yet, and some things are deliberately out of scope rather than pending — for example, no X11/Wayland *client* stack in the image and no interpreter runtime, to keep it small (the Wayland protocol side is self-written and wired into the compositor since 2026-12-04; what the image lacks is `libwayland-client` and `wl_seat` support). The Linux kernel is used as-is; everything above it is the project.
+A note on scope for developers: AetherOS is not trying to replace your daily desktop yet, and some things are deliberately out of scope rather than pending — for example, no X11/Wayland *client* stack in the image and no interpreter runtime, to keep it small (the Wayland protocol side is self-written and wired into the compositor since 2026-12-04; its `libwayland` client library now ships in the image, while keyboard input and the rest of a GTK/Qt stack remain out of scope). The Linux kernel is used as-is; everything above it is the project.

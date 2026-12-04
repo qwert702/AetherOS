@@ -587,9 +587,9 @@ M3 才是"能不能长大"（更新、分发、国际化）。§4.2/§4.3 贯穿
 `⛔ 阻塞` = **代码可能已就绪，但本机环境无法验证**（不等于没做）；
 `🚫 有意不做` = 划边界，理由成立，**不是欠账**；`📋 待办` = 顺延，有明确触发条件。
 
-**本表共 57 行，按类别数**（由 `scripts/ledger-count-check.py` 按上表实际统计，进 `gates.py` 门禁 ——
+**本表共 58 行，按类别数**（由 `scripts/ledger-count-check.py` 按上表实际统计，进 `gates.py` 门禁 ——
 原来自称"由脚本统计"但**仓库里并没有那个脚本**，2026-10-11 把它补上并且真的挂了门禁）：
-✅ 已完成 **40** · 🟡 部分 **4** · ⛔ 阻塞 **1** · 🚫 有意不做 **8** · 📋 待办/已记录 **4**。合计 **57**。
+✅ 已完成 **41** · 🟡 部分 **4** · ⛔ 阻塞 **1** · 🚫 有意不做 **8** · 📋 待办/已记录 **4**。合计 **58**。
 （2026-10-14 纠偏：#43 通知正文多语言 已实现却仍写 📋 → ✅；#49 依赖 CVE 已核对并修掉漏洞 → ✅；
 #33 ISO 已重建**且装机验证四步全过** → ✅。2026-10-15：#46 等宽字体 代码 + 判据 + **ISO 重构建 + guest 实测** → ✅。）
 
@@ -652,6 +652,7 @@ M3 才是"能不能长大"（更新、分发、国际化）。§4.2/§4.3 贯穿
 | 55 | **AI 看不到屏幕**（清单 A3） | ✅ 已完成 | 2026-12-04 落地：屏幕快照随 `Chat` 上行（`Request::Chat.frame: Option<FrameWire>`，关闭时序列化结果不含 `frame` 键，有测试守着）—— **不做成工具**，因为快照是「这句话的旁证」而不是 AI 发起的动作，且 aetherd 没有反向连回合成器的通道。compositor 新增 `src/image.rs`（303 行）：`shrink` 整数步长最近邻（不插值，避免小字糊掉）、`encode_png` RGB8/无 filter/zlib、自写 `base64`（RFC 4648）与 `crc32`；`frame_for_model` 按 1 MiB IPC 行长预算逐级缩到 `MIN_SIDE=480`，仍超就不发图（不发半张）。许可证：`flate2 1.1.10`/`miniz_oxide 0.9.1` **本就在锁文件里**（MIT OR Apache-2.0），不新增 crate、不引入解码器（可商用）。`aetherd` 侧 `wire_messages` 只把最后一条 user 消息换成 `image_url` 形状，带图时单次追加系统提示。**默认关**（全项目唯一「默认不外发用户数据」的开关），设置 → AI 页有开关 + 隐私提示。验证：+12 项测试（合计 877 全绿）、三平台 0 警告、10 档像素一致。**边界**：需要视觉模型，纯文本模型回 400 |
 | 56 | **AI 不能读网页**（清单 A4） | ✅ 已完成 | 2026-12-04 新增工具 `fetch_url`（L0，第 17 个）。三道闸：①地址闸（只 http/https、拒 userinfo、拒内网/本机/CGNAT/云元数据/IPv4-mapped IPv6，域名 DNS 结果**全部**必须公网，单标签主机名与 `.local`/`.internal`/`.lan` 拒）；②跳转闸（`max_redirects(0)` 自己跟，**每一跳重新过闸**，防公网 302 → 内网，上限 3 跳）；③体积闸（正文 512 KiB、文本 8000 字，截断即明说）。HTML→文本为手写扫描器（跳过 script/style/注释、块级换行、title、实体 + 数字实体），不引 html5ever。**零新增依赖**（ureq 3.5.1 原在树内，MIT/Apache-2.0）。提示注入：工具描述写明不可信，输出**首行**标「外部网页内容 · 不可信输入」。验证：11 项单测（19 个地址拒绝用例、数字实体、按字符截断）+ 1 项真实网络探针（`AETHER_LIVE_TESTS=1`）实测通过；全量 890 全绿，clippy 0。**边界**：无 JS 渲染、无 Cookie、DNS rebinding 窗口未堵（已在模块头注明） |
 | 57 | **第三方 Wayland 客户端连不上**（清单 A2） | ✅ 已完成（有界） | 2026-12-04 接线：`wl_display` 服务端在 `socket_path()`（`$XDG_RUNTIME_DIR` → `/run/user/<uid>` → `/run/aether`，名固定 `wayland-0`，目录 0700 / socket 0600）上真监听，`run_fbdev` bind 后 `set_var` 进合成器环境，`platform/overlay/init` 设 `/run/user/0` 与 `WAYLAND_DISPLAY`。四个必解问题：①身份是 `(conn, surface id)`（对象 id 只在一条连接内唯一，否则两客户端互相删窗口）；②`rev: AtomicU64` 版本号，空闲帧零拷贝（`sessions_if_changed`）；③槽位复用而连接号不复用（`Slot{conn,session}`、`alloc_slot`）；④环境变量必须进合成器进程（终端里的客户端继承的是它的环境）。验证：`two_connections_with_same_surface_id_do_not_collide`（Windows 可跑）+ `bind_accepts_client_and_advertises_globals`（Linux-only，CI ubuntu 跑，断言第一条 global 是 `wl_compositor`）；890 全绿、clippy 0、双平台 0 警告。**零新增 crate**。**诚实边界**：`wl_seat`（键鼠/焦点）未实现，`wl_output`/decoration/popup 也没有 → 第三方 GUI「能看不能操作」；镜像 defconfig 未编 `libwayland-client`，所以还不能真的装一个 GTK 程序上去点 |
+| 58 | **第三方窗口能看不能点**（清单 A2 后续） | ✅ 已完成（有界） | 2026-12-04 补 `wl_seat` v4 + `wl_pointer` v4：capabilities **只声明 POINTER**（键盘要 memfd 送 xkb keymap，socket 层不发 fd，不能骗客户端）；`pointer_focus` 保证 motion 的坐标系；button 的毫秒时间戳由连接线程算（拿 serial 冒充会让每次点击都判双击）；`set_cursor` 接受但忽略；surface destroy 时清焦点。连接线程从阻塞 `recvmsg` 改为 `poll(16ms)` + 意图队列（放意图而非消息：serial 与对象存在性只有会话知道）。接线只覆盖窗口**内容区**（坐标算式与绘制同源），标题栏仍归合成器。镜像 defconfig 加 `BR2_PACKAGE_WAYLAND`。验证：10 项逻辑单测 + 1 项 Linux 端到端（真 socket、推 enter、断言客户端收到，写它时踩到「推事件前必须先 sync」）；900 全绿、clippy 0。**边界**：键盘未实现、`wl_output`/decoration/popup 无、跑 GTK/Qt 还差整套 GUI 依赖 |
 
 ### 9.2 10-03 ~ 10-11 修掉的高危 / 严重问题（逐条有提交）
 
