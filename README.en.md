@@ -21,7 +21,7 @@ The kernel is deliberately the one piece that is *not* rewritten — Android and
 
 | | |
 |---|---|
-| **Scale** | 61,226 lines of Rust / 112 source files / 7 crates (measured 2026-12-04) |
+| **Scale** | 61,232 lines of Rust / 112 source files / 7 crates (measured 2026-12-04) |
 | **Verification** | 900 unit tests green (incl. 1 live-network probe, which only runs with `AETHER_LIVE_TESTS=1`) · 0 compiler warnings on Windows and on 6/7 crates for musl (`aetherd` cannot be cross-checked because of ring) · 12 h 43 m of continuous uptime without a crash · permission chain proven end to end |
 | **Artifact** | bootable ISO ≈ 26.0 MB, tested booting in QEMU, VirtualBox and VMware |
 

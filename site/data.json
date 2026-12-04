@@ -1,8 +1,8 @@
 {
   "version": "v0.1.1",
-  "rust_lines": "61,226",
+  "rust_lines": "61,232",
   "rust_files": "112",
-  "rust_lines_num": 61226,
+  "rust_lines_num": 61232,
   "crates": 7,
   "tests": "900",
   "iso_bytes": 27262976,

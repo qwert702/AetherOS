@@ -14,7 +14,7 @@
 
 | | |
 |---|---|
-| **规模** | 合计 61,226 行 Rust / 112 个源文件 / 7 个 crate（2026-11-13 实测） |
+| **规模** | 合计 61,232 行 Rust / 112 个源文件 / 7 个 crate（2026-11-13 实测） |
 | **验证** | 900 项单元测试全绿（含 1 项真实网络探针，需 `AETHER_LIVE_TESTS=1` 才真跑）· Windows 侧 0 编译警告、musl 侧 6/7 crate 0 警告（`aetherd` 受 ring 交叉编译限制查不了）· 连续 **12 小时 43 分**不崩 · 权限链路端到端实证 |
 | **产物** | 可引导 ISO 约 26.0 MB，QEMU / VirtualBox / VMware 三个平台都实测开机过 |
 
@@ -227,7 +227,7 @@ aether-ops 巡检 ─▶ init 服务状态 + /var/log/aether ─▶ 自愈重启
 
 | 目录 | 行数 | 说明 | 里程碑 |
 |---|---|---|---|
-| `aether-compositor/` | 39,552 | 合成器 + 桌面 Shell 职责（渲染 / 布局 / 终端 / IME / Wayland spike） | M1–M2 |
+| `aether-compositor/` | 39,558 | 合成器 + 桌面 Shell 职责（渲染 / 布局 / 终端 / IME / Wayland spike） | M1–M2 |
 | `aetherd/` | 14,626 | AI 中枢守护进程（agent / 工具 / 权限 / 路由 / 模型配置 / 回收站 / 应用安装） | M4 |
 | `aether-init/` | 3,491 | PID 1 与服务管理 | M3 |
 | `aether-ops/` | 1,026 | AI 运维与自修复 | M5 |
