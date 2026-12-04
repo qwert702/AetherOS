@@ -15,6 +15,7 @@
 #![allow(clippy::too_many_arguments)]
 
 mod draw;
+mod image;
 // 通知历史（§3.2）：纯逻辑模块，接线在后续提交里做
 mod notifications;
 // 音频（提示音 + 音量）：纯逻辑可单测，实际播放走 alsa-utils 子进程（见模块说明）

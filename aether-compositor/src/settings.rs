@@ -79,6 +79,15 @@ pub struct Settings {
     pub perf_hud: bool,
     /// 是否记录通知历史（§3.2）。默认**开** —— 用户没关就不该悄悄不记。
     pub record_notifications: bool,
+    /// 「AI 可见屏幕」：发消息时是否把**当前画面**一起交给 AI。
+    ///
+    /// **默认关**，这是本项目里唯一一条"默认不外发"的用户数据：截图里可能有
+    /// 任何东西（聊天窗口、密码管理器、别人的名字），而它会离开这台机器
+    /// （云端通道时）或进入模型上下文。默认开等于替用户做了一个他会后悔的决定。
+    ///
+    /// 开启后每次发消息都带一张，不是"问一次带一次"—— 那会让用户每次都要点，
+    /// 最后一直点是，等于默认开。要更细的控制，关掉它、用终端里的 AI 即可。
+    pub ai_sees_screen: bool,
 }
 
 /// 界面缩放的允许档位。
@@ -142,6 +151,8 @@ impl Default for Settings {
             idle_blank_min: 10,
             perf_hud: false,
             record_notifications: true,
+            // 「AI 可见屏幕」默认关：截图可能含任何东西，且会外发给模型。
+            ai_sees_screen: false,
             // §5.8：全新安装时向导要弹（旧文件缺这个键会被当成「已完成」，见 from_json_with）
             setup_done: false,
         }
@@ -214,6 +225,11 @@ impl Settings {
         if let Some(b) = v.get("record_notifications").and_then(Value::as_bool) {
             s.record_notifications = b;
         }
+        // 「AI 可见屏幕」：缺键一律 false（默认关）。**手改设置文件也不能绕过**
+        // 这条 —— 它只影响"下次发消息带不带图"，用户随时可在设置里关掉。
+        if let Some(b) = v.get("ai_sees_screen").and_then(Value::as_bool) {
+            s.ai_sees_screen = b;
+        }
         // §5.8 首次启动向导：**缺键要视为「已完成」**，不能当成 false。
         //
         // 为什么：老设置文件没有这个键，而"有设置文件"本身就说明用户早就用过系统了。
@@ -277,6 +293,7 @@ impl Settings {
             "idle_blank_min": self.idle_blank_min,
             "perf_hud": self.perf_hud,
             "record_notifications": self.record_notifications,
+            "ai_sees_screen": self.ai_sees_screen,
             "setup_done": self.setup_done,
         });
         serde_json::to_string_pretty(&v).unwrap_or_else(|_| "{}".to_string())
@@ -439,6 +456,8 @@ pub enum SettingsHit {
     TogglePerfHud,
     /// 是否记录通知历史（§3.2）
     ToggleRecordNotifications,
+    /// 「AI 可见屏幕」：发消息时是否附带当前画面
+    ToggleAiSeesScreen,
     /// **动作类**：清空通知历史（§3.2）。不改设置状态，由事件循环执行。
     ClearNotifications,
     /// **动作类**：导出审计日志（§5.2）
@@ -895,6 +914,7 @@ pub fn apply_hit(s: &mut Settings, page: &mut usize, hit: SettingsHit) {
         SettingsHit::ToggleRecordNotifications => {
             s.record_notifications = !s.record_notifications
         }
+        SettingsHit::ToggleAiSeesScreen => s.ai_sees_screen = !s.ai_sees_screen,
         // 动作类：清空历史/导出审计由事件循环执行（`apply_hit` 不改状态）
         SettingsHit::ClearNotifications | SettingsHit::ExportAudit => {}
     }
@@ -961,6 +981,8 @@ mod tests {
             idle_blank_min: 10,
             perf_hud: false,
             record_notifications: true,
+            // 「AI 可见屏幕」：用非默认值（true）往返，漏写进 JSON 会立刻被这条抓住
+            ai_sees_screen: true,
             // §5.8：全新安装时向导要弹（旧文件缺这个键会被当成「已完成」，见 from_json_with）
             setup_done: false,
         };
@@ -1058,6 +1080,7 @@ mod tests {
             idle_blank_min: 10,
             perf_hud: false,
             record_notifications: true,
+            ai_sees_screen: true,
             // §5.8：全新安装时向导要弹（旧文件缺这个键会被当成「已完成」，见 from_json_with）
             setup_done: false,
         };

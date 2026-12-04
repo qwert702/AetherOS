@@ -29,19 +29,53 @@ pub struct Endpoint {
     pub model: String,
 }
 
+/// 把 `Message` 列表变成线上 messages 数组（`frame` 决定最后一条 user 是否带图）。
+///
+/// 独立成函数而不是留在 `complete` 里：这是**形状**逻辑，能被单测钉死；
+/// 而 `complete` 的另一半是网络，测不了。
+fn wire_messages(messages: &[Message], frame: Option<&aether_ipc::FrameWire>) -> Vec<Value> {
+    messages
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let mut v = serde_json::to_value(m).expect("Message 总能序列化");
+            if let Some(f) = frame {
+                if i + 1 == messages.len() && m.role == "user" {
+                    // OpenAI 多模态形状：content 从字符串变成 part 数组。
+                    // `data:` 前缀是必须的 —— 只给裸 base64，部分网关会当成 URL 去拉。
+                    v["content"] = serde_json::json!([
+                        { "type": "text", "text": m.content },
+                        { "type": "image_url", "image_url": {
+                            "url": format!("data:image/png;base64,{}", f.png_b64),
+                        }},
+                    ]);
+                }
+            }
+            v
+        })
+        .collect()
+}
+
+/// 请求一次补全。tools 传 OpenAI tools 数组；返回 assistant 消息。
+///
 /// `en`：界面是否英文（§3.5）—— 这些错误会被显示成「AI 通道不可用: …」，
 /// 所以**我们写的前缀**要跟着语言；url / HTTP 码 / 服务器正文是数据，保持原样。
-/// 请求一次补全。tools 传 OpenAI tools 数组；返回 assistant 消息。
+///
+/// `frame`：用户界面附带的屏幕快照（「AI 可见屏幕」）。只贴**最后一条 user 消息** ——
+/// 工具轮次里最后一条是工具结果，重复附图既费 token，也会让模型把"上一轮看到的"
+/// 当成新画面。
 pub fn complete(
     endpoint: &Endpoint,
     messages: &[Message],
     tools: Option<&Value>,
     en: bool,
+    frame: Option<&aether_ipc::FrameWire>,
 ) -> Result<Message> {
     let url = format!("{}/chat/completions", endpoint.base_url.trim_end_matches('/'));
+    let msgs = wire_messages(messages, frame);
     let mut body = serde_json::json!({
         "model": endpoint.model,
-        "messages": messages,
+        "messages": msgs,
         "temperature": 0.4,
     });
     if let Some(t) = tools {
@@ -246,7 +280,7 @@ mod tests {
             "HTTP/1.1 200 OK",
             r#"{"choices":[{"message":{"role":"assistant","content":"排成两列了"}}]}"#,
         );
-        let msg = complete(&endpoint(base), &[user_msg("排成两列")], None, false).expect("应成功");
+        let msg = complete(&endpoint(base), &[user_msg("排成两列")], None, false, None).expect("应成功");
         assert_eq!(msg.role, "assistant");
         assert_eq!(msg.content, "排成两列了");
         assert!(msg.tool_calls.is_none());
@@ -259,7 +293,7 @@ mod tests {
             "HTTP/1.1 401 Unauthorized",
             r#"{"error":{"message":"invalid api key"}}"#,
         );
-        let err = complete(&endpoint(base), &[user_msg("hi")], None, false)
+        let err = complete(&endpoint(base), &[user_msg("hi")], None, false, None)
             .expect_err("401 应当报错");
         let msg = format!("{err:#}");
         assert!(msg.contains("401"), "应含状态码: {msg}");
@@ -273,7 +307,7 @@ mod tests {
             "HTTP/1.1 200 OK",
             "<html><body>502 Bad Gateway</body></html>",
         );
-        let err = complete(&endpoint(base), &[user_msg("hi")], None, false)
+        let err = complete(&endpoint(base), &[user_msg("hi")], None, false, None)
             .expect_err("非 JSON 应当报错");
         let msg = format!("{err:#}");
         assert!(msg.contains("不是 JSON"), "应点明不是 JSON: {msg}");
@@ -297,5 +331,66 @@ mod tests {
     fn body_snippet_keeps_short_body_intact() {
         assert_eq!(body_snippet("invalid api key", false), "invalid api key");
         assert_eq!(body_snippet("", false), "");
+    }
+
+    fn msg(role: &str, content: &str) -> Message {
+        Message {
+            role: role.into(),
+            content: content.into(),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        }
+    }
+
+    /// 没有快照时，content 必须是**字符串** —— 而不是"只有一段文本的数组"。
+    /// 后者部分服务端也能吃，但会让"没开这个设置"的线上形状变样。
+    #[test]
+    fn wire_messages_keeps_plain_content_without_frame() {
+        let msgs = vec![msg("system", "S"), msg("user", "你好")];
+        let wire = wire_messages(&msgs, None);
+        assert_eq!(wire.len(), 2);
+        assert_eq!(wire[1]["content"], serde_json::json!("你好"));
+    }
+
+    /// 带快照时只有**最后一条 user** 变数组，且 `data:image/png;base64,` 前缀原样在
+    /// （网关靠它判类型，剥掉就会当 URL 去拉）。
+    #[test]
+    fn wire_messages_attaches_frame_to_last_user_only() {
+        let frame = aether_ipc::FrameWire {
+            png_b64: "AAA=".into(),
+            w: 10,
+            h: 8,
+        };
+        let msgs = vec![
+            msg("user", "第一句"),
+            msg("assistant", ""),
+            msg("user", "这个按钮在哪"),
+        ];
+        let wire = wire_messages(&msgs, Some(&frame));
+        assert_eq!(wire[0]["content"], serde_json::json!("第一句"), "历史消息不该被改写");
+        let parts = wire[2]["content"].as_array().expect("带图时应是数组");
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0]["type"], "text");
+        assert_eq!(parts[0]["text"], "这个按钮在哪");
+        assert_eq!(parts[1]["type"], "image_url");
+        assert_eq!(parts[1]["image_url"]["url"], "data:image/png;base64,AAA=");
+    }
+
+    /// 最后一条是工具结果时不附图：工具轮次里重复外发同一张屏既费 token，
+    /// 也会让模型把"上一轮看到的"当成新画面。
+    #[test]
+    fn wire_messages_skips_frame_when_last_is_tool() {
+        let frame = aether_ipc::FrameWire {
+            png_b64: "AAA=".into(),
+            w: 10,
+            h: 8,
+        };
+        let mut tool = msg("tool", "内容");
+        tool.tool_call_id = Some("c1".into());
+        tool.name = Some("read_file".into());
+        let wire = wire_messages(&[msg("user", "读一下"), tool], Some(&frame));
+        assert!(wire[0]["content"].is_string(), "历史 user 消息不该带图");
+        assert!(wire[1]["content"].is_string(), "tool 消息不该被改成数组");
     }
 }

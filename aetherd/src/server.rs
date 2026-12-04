@@ -439,8 +439,25 @@ fn handle_request(
                 }],
             }
         }
-        Request::Chat { session_id, text, en } => {
-            handle_chat(&session_id, &text, en, cfg, gate, approvals, *is_ui)
+        Request::Chat { session_id, text, en, frame } => {
+            // 「AI 可见屏幕」：是否带图由合成器按用户设置决定，服务端不二次判断
+            // （它是用户自己的选择）；但"这一轮带了图"要能在串口日志里看见 ——
+            // 排查"模型为什么答非所问"时，第一个要确认的就是它到底看没看到屏幕。
+            if let Some(f) = &frame {
+                eprintln!(
+                    "[aetherd] 本轮附带屏幕快照 {}×{}（base64 {} KiB）",
+                    f.w,
+                    f.h,
+                    f.png_b64.len() / 1024
+                );
+            }
+            handle_chat(
+                ChatIn { session_id: &session_id, text: &text, en, frame: frame.as_ref() },
+                cfg,
+                gate,
+                approvals,
+                *is_ui,
+            )
         }
         Request::ToolCall { tool, arguments, approval, .. } => {
             // 闸门的第一道：**资源敏感的工具**（剪贴板读写）必须由已注册的 UI 通道发起。
@@ -1328,15 +1345,27 @@ fn tool_level(name: &str) -> Level {
 /// Chat 请求：快速意图 → 命中则回复+桌面行为；未命中 → LLM agent。
 /// 注意：Action / NeedsConfirmation 必须在 done 前发送——客户端（compositor）
 /// 收到 done 即停止读取。
-fn handle_chat(
-    session_id: &str,
-    text: &str,
+/// 一条入站对话请求的四个字段。
+///
+/// 打包不是为了"少几个参数"，而是它们确实是一件事：同一条消息的正文、语言、
+/// 会话来源与随话附带的画面。拆成四个位置参数时，`en` 与 `frame` 都是"可省"的，
+/// 调用点很容易把两者顺序写反 —— 那种错编译器不会报，只会表现为"英文用户看到
+/// 中文"或"图没带上"。
+struct ChatIn<'a> {
+    session_id: &'a str,
+    text: &'a str,
     en: bool,
+    frame: Option<&'a aether_ipc::FrameWire>,
+}
+
+fn handle_chat(
+    inc: ChatIn<'_>,
     cfg: &Config,
     gate: &Gate,
     approvals: &Approvals,
     is_ui: bool,
 ) -> Vec<Response> {
+    let ChatIn { session_id, text, en, frame } = inc;
     if let Some((reply, action)) = intent::try_handle(text, en) {
         let mut out = Vec::new();
         if let Some(a) = action {
@@ -1356,7 +1385,7 @@ fn handle_chat(
     // `is_ui` 一路传下去：agent 可能调起"需要可信通道"的工具（剪贴板），
     // 未注册连接发起的对话不得通过 LLM 绕过这道闸门（2026-10-02 审计 H-2）。
     // en 也一路传下去：回答里由 aetherd 自己写的那几句要跟着界面语言
-    match crate::agent_run(cfg, gate, text, is_ui, en) {
+    match crate::agent_run(cfg, gate, text, is_ui, en, frame) {
         Ok(outcome) => {
             let mut out = Vec::new();
             for a in outcome.actions {

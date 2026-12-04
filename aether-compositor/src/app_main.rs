@@ -752,7 +752,15 @@ pub(crate) fn preview_main() -> anyhow::Result<()> {
                         ai_reply = Some((text.clone(), draw::BubbleKind::User, Instant::now()));
                         thinking = true;
                         let tx = tx.clone();
-                        std::thread::spawn(move || query_aether(text, 130, tx));
+                        // 「AI 可见屏幕」：按设置把**当前帧拷贝**带进请求。
+                        // 拷贝在这里做（3 MB memcpy，亚毫秒），PNG 编码放到后台线程 ——
+                        // zlib + CRC 要几十毫秒，压在主循环里就是两帧卡顿。
+                        let shot = if renderer.settings.ai_sees_screen {
+                            Some((buffer.clone(), WIDTH, HEIGHT))
+                        } else {
+                            None
+                        };
+                        std::thread::spawn(move || query_aether(text, 130, tx, shot));
                     }
                 }
                 minifb::Key::Key1 if alt => {

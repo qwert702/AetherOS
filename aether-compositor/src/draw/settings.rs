@@ -1809,6 +1809,22 @@ pub fn draw_settings_content(
             }
             ry += 10;
             draw_wrapped(tr, buf, w, h, (content.x + theme::size::px(theme::size::CONTENT_PAD)) as f32, &mut ry, crate::i18n::pick(lang, "模型与密钥由 aetherd 管理，不经过合成器进程。", "The model and its key are managed by aetherd; they never pass through the compositor process."), font::CAPTION, color::text_dim(), 0.8, (content.w - theme::size::px(theme::size::CONTENT_PAD) * 2) as f32,);
+            // 「AI 可见屏幕」：把当前画面随每条消息一起交给模型。
+            //
+            // 只有开关、没有「每次询问」档：每次询问在真实使用里会被一路点是，
+            // 等于默认开启，还多一层摩擦；默认关 + 用户自己打开才是诚实的选择。
+            // 副标题必须写明"会发给模型" —— 这是本页唯一一条会外发用户数据的能力。
+            ry += theme::size::px(20);
+            widgets::group_header(buf, w, h, content.x + theme::size::px(theme::size::CONTENT_PAD), ry, crate::i18n::pick(lang, "屏幕共享", "Screen sharing"), Some(tr));
+            ry += theme::size::px(theme::size::LINE_GAP);
+            let shot_row = Rect { x: content.x + theme::size::px(theme::size::CONTROL_INSET), y: ry, w: row_w + 12, h: theme::size::px(theme::size::ROW_H) };
+            toggle_in_group(
+                buf, w, h, mouse, tr, shot_row,
+                crate::i18n::pick(lang, "允许 AI 看到屏幕", "Let AI see the screen"),
+                Some(crate::i18n::pick(lang, "发消息时附带当前画面；可能含隐私内容，会发给模型", "Attaches the current screen to each message; may contain private content and is sent to the model")),
+                s.ai_sees_screen, SettingsHit::ToggleAiSeesScreen, hits,
+            );
+            ry += theme::size::px(theme::size::ROW_H) + theme::size::px(theme::size::LINE_GAP);
             ry += theme::size::px(28);
             // 第二个"能改系统"的动作（P4.4）：AI 卡住时把 aetherd 重启一次
             let ai_act = Rect { x: content.x + theme::size::px(theme::size::CONTROL_INSET), y: ry, w: row_w + 12, h: theme::size::px(theme::size::ROW_H) };

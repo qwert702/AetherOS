@@ -24,6 +24,17 @@ pub enum Request {
         /// 仍然可用，默认中文。
         #[serde(default)]
         en: bool,
+        /// 用户界面附带的屏幕快照（「AI 可见屏幕」）。
+        ///
+        /// **为什么是消息字段而不是工具**：快照是"这句话的旁证"，不是 AI 发起的动作 ——
+        /// 用户说"这个怎么点"时，屏幕就是上下文的一部分。做成工具就要 `aetherd`
+        /// 反向连回合成器（那条通道现在不存在，也不该为一张图开），而且工具只能
+        /// "事后要图"，补不上"说话那一刻"的样子。
+        ///
+        /// 只有用户**开启了设置**才会带；`#[serde(default)]` 保证不带此字段的旧客户端
+        /// 与关闭该设置时**线上形状完全不变**（`skip_serializing_if` 连空字段都不写）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frame: Option<FrameWire>,
     },
     /// 请求 AI 执行一个已授权的工具调用。
     ToolCall {
@@ -200,6 +211,24 @@ pub enum ToolPolicyWire {
     Allow,
     /// 禁止（优先于一切）
     Deny,
+}
+
+/// 一张屏幕快照（「AI 可见屏幕」）。
+///
+/// **只带 PNG 的 base64，不带原始像素**：原始 1024×768 的 `u32` 缓冲是 3 MB，
+/// 而同一帧的 PNG 在合成器侧压完通常只有几十 KB —— IPC 行长上限是 1 MiB
+/// （见 `aetherd` 的 `MAX_LINE_BYTES`），传原始像素会直接被判超长。
+///
+/// `w`/`h` 是**被缩放到**之后的尺寸（不是物理分辨率）：模型只需要看清布局与文字，
+/// 1280 宽足够，而原尺寸会让 base64 体积翻几倍。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrameWire {
+    /// PNG 字节的**标准 base64**（带 `=` 填充）。
+    pub png_b64: String,
+    /// 图像宽（像素，缩放后）。
+    pub w: u32,
+    /// 图像高（像素，缩放后）。
+    pub h: u32,
 }
 
 /// 一个显示输出（界面要显示的信息）。
@@ -864,6 +893,7 @@ mod tests {
             session_id: "s1".into(),
             text: "hi".into(),
             en: false,
+            frame: None,
         });
         let without = line.replace(",\"en\":false", "");
         assert_ne!(line, without, "删不掉 en 字段说明编码形状变了，测试需要更新");
@@ -876,12 +906,55 @@ mod tests {
         }
     }
 
+    /// 「AI 可见屏幕」：不带快照时，**线上形状必须与加字段之前一字不差**。
+    ///
+    /// 这条比"能解析"更严：`skip_serializing_if` 一旦漏写，就会多出 `"frame":null`，
+    /// 整条 IPC 线的字节跟着变 —— 而线上还有不认这个字段的旧版 `aetherd`。
+    #[test]
+    fn chat_without_frame_has_no_frame_key() {
+        let line = encode(&Request::Chat {
+            session_id: "s1".into(),
+            text: "hi".into(),
+            en: true,
+            frame: None,
+        });
+        assert!(!line.contains("frame"), "关闭设置时不该出现 frame 键：{line}");
+        match decode(&line).unwrap() {
+            Request::Chat { frame, .. } => assert!(frame.is_none()),
+            other => panic!("应是 Chat，实得 {other:?}"),
+        }
+    }
+
+    /// 带快照时 base64 原样往返（它是二进制，不该被任何一层重编码）。
+    #[test]
+    fn chat_frame_roundtrip() {
+        let frame = FrameWire {
+            png_b64: "iVBORw0KGgo=".into(),
+            w: 1024,
+            h: 768,
+        };
+        let line = encode(&Request::Chat {
+            session_id: "s1".into(),
+            text: "这个按钮在哪".into(),
+            en: false,
+            frame: Some(frame.clone()),
+        });
+        match decode(&line).unwrap() {
+            Request::Chat { frame: got, text, .. } => {
+                assert_eq!(got, Some(frame));
+                assert_eq!(text, "这个按钮在哪");
+            }
+            other => panic!("应是 Chat，实得 {other:?}"),
+        }
+    }
+
     #[test]
     fn request_roundtrip() {
         let req = Request::Chat {
             session_id: "s1".into(),
             text: "把窗口排成两列".into(),
             en: false,
+            frame: None,
         };
         let line = encode(&req);
         assert!(line.ends_with('\n'));

@@ -12,6 +12,8 @@ log = { workspace = true }
 fontdue = "0.9"
 aether-ipc = { path = "../aether-ipc" }
 serde_json = { workspace = true }
+# PNG 的 zlib 压缩（「AI 可见屏幕」，见 src/image.rs）。MIT OR Apache-2.0。
+flate2 = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

@@ -738,7 +738,14 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                                 Some((text.clone(), draw::BubbleKind::User, Instant::now()));
                             thinking = true;
                             let tx = ai_tx.clone();
-                            std::thread::spawn(move || query_aether(text, 15, tx));
+                            // 「AI 可见屏幕」：与预览路径同一条规则 —— 设置开着才带，
+                            // 这次拷贝的是**本帧刚画完的**缓冲（Enter 在渲染之后处理）。
+                            let shot = if renderer.settings.ai_sees_screen {
+                                Some((buf.clone(), w, h))
+                            } else {
+                                None
+                            };
+                            std::thread::spawn(move || query_aether(text, 15, tx, shot));
                         }
                         // 空回车：什么都不做（**明确的兜底**，不是"忘了处理"）
                         input::EnterIntent::Nothing => {}

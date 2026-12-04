@@ -336,7 +336,16 @@ pub(crate) fn run_e2e_script(
 
 /// 在后台线程里连接 aetherd、发送 Chat、收集响应直到 done。
 /// 每一步都打串口/控制台日志（QEMU TCG 下截图窗口太窄，日志是可靠诊断通路）。
-pub(crate) fn query_aether(text: String, timeout_secs: u64, tx: mpsc::Sender<AiEvent>) {
+///
+/// `frame`：调用方按设置决定是否携带的屏幕快照 —— **当前帧的拷贝**，不是渲染器引用。
+/// 之所以拷贝：主循环不能在这里停下来等 PNG 压缩（zlib + CRC 要几十毫秒，
+/// 足够掉两帧），所以编码放在本线程里做。
+pub(crate) fn query_aether(
+    text: String,
+    timeout_secs: u64,
+    tx: mpsc::Sender<AiEvent>,
+    frame: Option<(Vec<u32>, usize, usize)>,
+) {
     let run = || -> anyhow::Result<()> {
         println!("aether-compositor: AI 查询「{text}」连接 aetherd…");
         // connect_timeout：aetherd 不可达时快速失败，而不是无限阻塞
@@ -347,11 +356,28 @@ pub(crate) fn query_aether(text: String, timeout_secs: u64, tx: mpsc::Sender<AiE
         let mut reader = BufReader::new(stream.try_clone()?);
         // 先注册为 UI 通道：否则 AI 触发的 L2+ 操作拿不到确认令牌（P1-8）
         register_ui(&mut stream, &mut reader)?;
+        // 缩放到送模型尺寸 + PNG + base64（在**本线程**里做，见函数文档）
+        let wire = frame
+            .as_ref()
+            .and_then(|(b, w, h)| crate::image::frame_for_model(b, *w, *h));
+        match &wire {
+            Some(f) => println!(
+                "aether-compositor: 附带屏幕快照 {}×{}（base64 {} KiB）",
+                f.w,
+                f.h,
+                f.png_b64.len() / 1024
+            ),
+            None if frame.is_some() => {
+                println!("aether-compositor: 快照压缩后仍超出 IPC 行长上限，本轮不带图")
+            }
+            None => {}
+        }
         stream.write_all(
             aether_ipc::encode(&Request::Chat {
         session_id: "shell-preview".into(),
         text,
         en: crate::i18n::is_en(),
+        frame: wire,
     }).as_bytes(),
         )?;
         // 响应行在循环里读（每轮覆盖），这里不预置初值 —— 预置了反而会得到

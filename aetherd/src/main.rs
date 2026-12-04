@@ -141,6 +141,9 @@ pub(crate) fn agent_run(
     user_text: &str,
     trusted_channel: bool,
     en: bool,
+    // 「AI 可见屏幕」：用户界面这一句附带的那张图（关了设置就是 None）。
+    // 不落盘、不进日志，只在本次请求里用一次。
+    frame: Option<&aether_ipc::FrameWire>,
 ) -> Result<AgentOutcome> {
     const MAX_ROUNDS: usize = 4;
     let local_ok = llm::local_available(&cfg.local.base_url);
@@ -151,8 +154,18 @@ pub(crate) fn agent_run(
     // 上下文里是否已含敏感工具结果（如 read_file 读到的文件内容）。
     // 一旦置位，后续轮次强制本地——这是 P0-4b：读到的文件内容不得离开本机。
     let mut sensitive_context = false;
+    // 带图时**只在这一次**给系统提示补一段：不开设置的用户不该看到"你能看到屏幕"
+    // 这种暗示 —— 模型会顺着它去猜画面，然后一本正经地编。
+    let sys_prompt = match frame {
+        Some(f) => format!(
+            "{SYSTEM_PROMPT}\n\n用户已开启「AI 可见屏幕」：本条消息附带他们此刻的桌面截图（{}×{} 像素）。\
+可以直接引用图里看到的内容（窗口标题、按钮文字、当前页面）；看不清就说看不清，不要猜。",
+            f.w, f.h
+        ),
+        None => SYSTEM_PROMPT.to_string(),
+    };
     let mut messages = vec![
-        llm::Message { role: "system".into(), content: SYSTEM_PROMPT.into(), tool_calls: None, tool_call_id: None, name: None },
+        llm::Message { role: "system".into(), content: sys_prompt, tool_calls: None, tool_call_id: None, name: None },
         llm::Message { role: "user".into(), content: user_text.into(), tool_calls: None, tool_call_id: None, name: None },
     ];
 
@@ -178,7 +191,7 @@ pub(crate) fn agent_run(
         };
         eprintln!("[aetherd] 通道: {:?} · 模型: {}", channel, endpoint.model);
 
-        let resp = llm::complete(endpoint, &messages, Some(&tools_json()), en)
+        let resp = llm::complete(endpoint, &messages, Some(&tools_json()), en, frame)
             .inspect_err(|e| eprintln!("[aetherd] ERROR LLM 请求失败（{}/{}）: {e}", endpoint.base_url, endpoint.model))?;
 
         // 无工具调用 → 最终回答
@@ -331,8 +344,8 @@ fn main() -> Result<()> {
             let cfg = config_from_env();
             let gate = Gate::new(PathBuf::from("/var/log/aether/aether-audit.log"));
             // CLI 没有 UI 通道（`false`）⇒ 剪贴板/读文件这类工具一律拒绝，见 agent_run 的说明
-            let out = // CLI 自检路径不是界面，固定中文
-        agent_run(&cfg, &gate, &text, false, false).context("agent 运行失败")?;
+            let out = // CLI 自检路径不是界面，固定中文；CLI 也没有屏幕可看
+        agent_run(&cfg, &gate, &text, false, false, None).context("agent 运行失败")?;
             if let Some(p) = out.pending {
                 // CLI 无 UI 通道：说明需确认及原因，退出码 3 供脚本区分
                 eprintln!(
