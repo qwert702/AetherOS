@@ -171,15 +171,86 @@ pub const XDG_TOPLEVEL: Interface = Interface {
     events: &[("configure", "iia"), ("close", "")],
 };
 
+// ---- 输入：wl_seat / wl_pointer（2026-12-04，A2 后续）----
+
+/// `wl_seat`。**advertise v4 而不是 v5**，这是刻意的：
+///
+/// `wl_pointer.frame` 是 v5 加的，v5 起每个指针事件都要用 frame 包一层
+/// （客户端按 frame 提交状态）。我们一次只发一两个事件，没有"一帧"的概念，
+/// 报 v5 却不发 frame 会让客户端卡在"等这一帧结束"。v4 是最后一版
+/// "逐事件即生效"的语义，正好匹配当前实现。
+///
+/// `release` 也是 v5 才有的请求，所以 v4 的 requests 只有三个 —— 列上去反而
+/// 会让客户端在 v4 上调到不存在的 opcode。
+pub const WL_SEAT: Interface = Interface {
+    name: "wl_seat",
+    version: 4,
+    requests: &[("get_pointer", "n"), ("get_keyboard", "n"), ("get_touch", "n")],
+    events: &[("capabilities", "u"), ("name", "s")],
+};
+
+/// `wl_pointer` v4。事件签名里的 `f` 是 24.8 定点（屏幕/窗口坐标）。
+///
+/// `set_cursor` 的第二个参数是**可空对象**（`?o`）：0 表示"服务端不管光标"。
+/// 线协议里可空对象与普通对象编码一致，所以签名写 `o`，由实现判断 0。
+pub const WL_POINTER: Interface = Interface {
+    name: "wl_pointer",
+    version: 4,
+    requests: &[("set_cursor", "uoii")],
+    events: &[
+        ("enter", "uoff"),
+        ("leave", "uo"),
+        ("motion", "uff"),
+        ("button", "uuuu"),
+        ("axis", "uuf"),
+    ],
+};
+
 /// 服务端要 advertise 给客户端的全局对象：`(接口定义, 全局名, 版本)`。
 ///
-/// **没有 `wl_seat` / `wl_output`** —— spike 不做输入与多显示器（见 mod 头注释）。
-/// 客户端（如 wlr-randr）若因此报缺接口，那是范围划定，不是 bug。
+/// **没有 `wl_output`** —— 多显示器仍不做（见 mod 头注释）。
+/// `wl_seat` 从 2026-12-04 起提供，但 capabilities 只报 `POINTER`：
+/// 键盘还没实现（没有 keymap 通道），报 KEYBOARD 等于骗客户端。
 pub const GLOBALS: &[(&Interface, &str, u32)] = &[
     (&WL_COMPOSITOR, "wl_compositor", 4),
     (&WL_SHM, "wl_shm", 1),
     (&XDG_WM_BASE, "xdg_wm_base", 1),
+    (&WL_SEAT, "wl_seat", 4),
 ];
+
+/// `wl_keyboard` v4 —— **只定义、不 advertise**。
+///
+/// 键盘需要一条 `keymap` 事件把 xkb 键位表用 memfd 送进客户端，而 socket 层
+/// 目前只写字节、不发 `SCM_RIGHTS`（见 `server` 头注释）。所以 capabilities
+/// 里不报 KEYBOARD，这个接口只是为了让 `get_keyboard` 拿到的对象有一个
+/// 合法的类型名（否则客户端一调就是"服务端未实现接口"并断连）。
+pub const WL_KEYBOARD: Interface = Interface {
+    name: "wl_keyboard",
+    version: 4,
+    requests: &[("release", "")],
+    events: &[
+        ("keymap", "uhu"),
+        ("enter", "uoa"),
+        ("leave", "uo"),
+        ("key", "uuuu"),
+        ("modifiers", "uuuuu"),
+        ("repeat_info", "ii"),
+    ],
+};
+
+/// `wl_seat.capabilities` 的位。
+pub mod seat_cap {
+    pub const POINTER: u32 = 1;
+    pub const KEYBOARD: u32 = 2;
+    pub const TOUCH: u32 = 4;
+}
+
+/// `wl_pointer.button` 的按键号：Linux input 事件的 `BTN_LEFT/MIDDLE/RIGHT`。
+pub mod btn {
+    pub const LEFT: u32 = 0x110;
+    pub const RIGHT: u32 = 0x111;
+    pub const MIDDLE: u32 = 0x112;
+}
 
 #[cfg(test)]
 mod tests {
@@ -225,6 +296,7 @@ mod tests {
             &WL_DISPLAY, &WL_REGISTRY, &WL_CALLBACK, &WL_COMPOSITOR, &WL_SURFACE,
             &WL_SHM, &WL_SHM_POOL, &WL_BUFFER, &WL_REGION,
             &XDG_WM_BASE, &XDG_SURFACE, &XDG_TOPLEVEL,
+            &WL_SEAT, &WL_POINTER,
         ];
         for iface in all {
             for (name, sig) in iface.requests {
@@ -240,13 +312,40 @@ mod tests {
         }
     }
 
-    /// spike 只 advertise 这三个全局 —— 输入与显示器是范围外。
+    /// 全局按顺序 advertise；`wl_seat` 排在最后是刻意的 ——
+    /// global name 由下标决定，插在中间会让已有 name 全部漂移。
     #[test]
-    fn globals_are_the_expected_three() {
+    fn globals_are_the_expected_four() {
         let names: Vec<&str> = GLOBALS.iter().map(|(_, n, _)| *n).collect();
-        assert_eq!(names, ["wl_compositor", "wl_shm", "xdg_wm_base"]);
-        // 没做输入：谁要 wl_seat 就会拿到"全局不存在"，而不是挂死
-        assert!(!names.contains(&"wl_seat"));
+        assert_eq!(names, ["wl_compositor", "wl_shm", "xdg_wm_base", "wl_seat"]);
+        // 多显示器仍不做：要 wl_output 的客户端拿到"全局不存在"
+        assert!(!names.contains(&"wl_output"));
+    }
+
+    /// 输入相关的 opcode 同样不能漂。`set_cursor` 必须是 0、
+    /// `enter` 必须是 0 —— 客户端按官方表发请求，错位不会报错，只会行为诡异。
+    #[test]
+    fn seat_and_pointer_opcodes_are_stable() {
+        assert_eq!(WL_SEAT.request_of(0), Some("get_pointer"));
+        assert_eq!(WL_SEAT.request_of(1), Some("get_keyboard"));
+        assert_eq!(WL_SEAT.event_of(0), Some("capabilities"));
+        assert_eq!(WL_SEAT.event_of(1), Some("name"));
+
+        assert_eq!(WL_POINTER.request_of(0), Some("set_cursor"));
+        assert_eq!(WL_POINTER.request_of(1), None, "v4 的 wl_pointer 只有 set_cursor");
+        assert_eq!(WL_POINTER.event_of(0), Some("enter"));
+        assert_eq!(WL_POINTER.event_of(1), Some("leave"));
+        assert_eq!(WL_POINTER.event_of(2), Some("motion"));
+        assert_eq!(WL_POINTER.event_of(3), Some("button"));
+        assert_eq!(WL_POINTER.event_of(4), Some("axis"));
+        assert_eq!(WL_POINTER.event_of(5), None, "frame 是 v5，v4 不该有");
+    }
+
+    /// v4 是刻意的选择：v5 的 pointer 必须发 `frame`，而当前实现没有"帧"概念。
+    #[test]
+    fn seat_version_stays_below_frame_semantics() {
+        assert_eq!(WL_SEAT.version, 4);
+        assert_eq!(WL_POINTER.version, 4);
     }
 
     /// advertise 的版本不能超过接口定义的版本（客户端会按 advertise 的版本 bind）。

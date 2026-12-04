@@ -80,6 +80,15 @@ BR2_PACKAGE_LIBOPENSSL=y
 BR2_PACKAGE_LIBFFI=y
 BR2_PACKAGE_EXPAT=y
 
+# ── Wayland 客户端库（2026-12-04，A2 后续）────────────────────────────────
+# 合成器侧是**自研协议实现**（不用 libwayland），这一项只给客户端程序用：
+# 它们要链接 libwayland-client.so.0 才能连上 /run/user/0/wayland-0。
+#
+# ⚠️ 只有它还不够跑 GTK/Qt 程序 —— 那需要 glib/cairo/pango/freetype/harfbuzz
+# 一整套（镜像会涨几十 MB），是另一个决定。这里只把"协议侧的门槛"去掉：
+# 一个自己用 libwayland-client 写的程序，现在能连、能 map 窗口。
+BR2_PACKAGE_WAYLAND=y
+
 # OpenSSL 安全基线：Buildroot 默认把 OpenSSL 3.x 的 legacy 算法与调试机制全部打开
 # （RC2/RC4/MD2/MD4/MDC2/IDEA/SEED/DES/RMD160/Whirlpool/Blowfish/CAST/SSL3/WEAK_SSL + mdebug）。
 # 本项目安全基线要求"不得使用已废弃的加密算法"，所以逐项关掉。

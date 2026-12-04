@@ -63,6 +63,21 @@ mod imp {
         session: Session,
     }
 
+    /// 合成器要推给某个连接的输入意图。
+    ///
+    /// **为什么不直接推 `Message`**：事件要带 serial、而且只有连接线程手里的
+    /// `Session` 才知道客户端有没有 `wl_pointer` 对象、指针停在哪个 surface。
+    /// 所以队列里放"意图"，由连接线程在自己的会话上生成事件 —— 这样协议状态
+    /// 始终只有一个所有者，不需要跨线程加锁。
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub enum Input {
+        Enter { surface: u32, x: f32, y: f32 },
+        Leave,
+        Motion { x: f32, y: f32 },
+        Button { button: u32, pressed: bool },
+        Axis { axis: u32, value: f32 },
+    }
+
     /// 监听中的 Wayland 服务端。
     pub struct WaylandServer {
         /// 所有连接的会话快照（渲染主循环按 `revision` 增量读）；`None` = 已断开的空槽
@@ -71,6 +86,8 @@ mod imp {
         rev: Arc<AtomicU64>,
         /// 连接号分配器（从 1 起，**不复用**：复用了就会把旧窗口认成新客户端的）
         next_conn: Arc<AtomicU32>,
+        /// 输入通道：连接号 → 该连接线程的收件箱
+        sinks: Arc<Mutex<Vec<(u32, std::sync::mpsc::Sender<Input>)>>>,
         socket_path: PathBuf,
     }
 
@@ -121,13 +138,19 @@ mod imp {
             let slots = Arc::new(Mutex::new(Vec::new()));
             let rev = Arc::new(AtomicU64::new(0));
             let next_conn = Arc::new(AtomicU32::new(1));
+            let sinks = Arc::new(Mutex::new(Vec::new()));
             {
                 // 线程拿的是**同一组** Arc（克隆），断掉任何一个链接都会让渲染侧
                 // 的版本号永远不变 —— 那表现是"第一个客户端之后就再也不刷新"
-                let (s, r, n) = (Arc::clone(&slots), Arc::clone(&rev), Arc::clone(&next_conn));
-                std::thread::spawn(move || accept_loop(listener, s, r, n));
+                let (s, r, n, k) = (
+                    Arc::clone(&slots),
+                    Arc::clone(&rev),
+                    Arc::clone(&next_conn),
+                    Arc::clone(&sinks),
+                );
+                std::thread::spawn(move || accept_loop(listener, s, r, n, k));
             }
-            Ok(Self { slots, rev, next_conn, socket_path: path.to_path_buf() })
+            Ok(Self { slots, rev, next_conn, sinks, socket_path: path.to_path_buf() })
         }
 
         /// 当前活着的连接（连接号 + 会话快照）。已断开的槽位不在结果里。
@@ -172,6 +195,44 @@ mod imp {
                 })
                 .unwrap_or(false)
         }
+
+        /// 把输入意图投给某个连接。
+        ///
+        /// 找不到连接（已断开）就丢弃：合成器不该因为"刚才那个客户端关了"
+        /// 而改变输入处理流程。**不阻塞、不重试** —— 有界通道满了说明这个
+        /// 客户端已经不读自己的 socket 了，丢事件比拖住 60fps 的主循环正确。
+        fn push(&self, conn: u32, input: Input) {
+            if let Ok(g) = self.sinks.lock() {
+                if let Some((_, tx)) = g.iter().find(|(c, _)| *c == conn) {
+                    let _ = tx.send(input);
+                }
+            }
+        }
+
+        /// 指针进入某个 surface（坐标是 surface 本地坐标）。
+        pub fn pointer_enter(&self, conn: u32, surface: u32, x: f32, y: f32) {
+            self.push(conn, Input::Enter { surface, x, y });
+        }
+
+        /// 指针离开当前 surface。
+        pub fn pointer_leave(&self, conn: u32) {
+            self.push(conn, Input::Leave);
+        }
+
+        /// 指针在 surface 内移动（本地坐标，调用方负责换算）。
+        pub fn pointer_motion(&self, conn: u32, x: f32, y: f32) {
+            self.push(conn, Input::Motion { x, y });
+        }
+
+        /// 按键（`btn::LEFT/MIDDLE/RIGHT`）。
+        pub fn pointer_button(&self, conn: u32, button: u32, pressed: bool) {
+            self.push(conn, Input::Button { button, pressed });
+        }
+
+        /// 滚轮：`value` 以 10 为一格，正值向下。
+        pub fn pointer_axis(&self, conn: u32, axis: u32, value: f32) {
+            self.push(conn, Input::Axis { axis, value });
+        }
     }
 
 
@@ -204,6 +265,7 @@ mod imp {
         slots: Arc<Mutex<Vec<Option<Slot>>>>,
         rev: Arc<AtomicU64>,
         next_conn: Arc<AtomicU32>,
+        sinks: Arc<Mutex<Vec<(u32, std::sync::mpsc::Sender<Input>)>>>,
     ) {
         for stream in listener.incoming() {
             let Ok(stream) = stream else { continue };
@@ -224,9 +286,18 @@ mod imp {
                 },
                 Err(_) => continue,
             };
+            // 每连接一条输入通道。有界（默认无界，但发送端只有本进程主循环，
+            // 且 `push` 不做重试 —— 真正的背压保护是"丢了就丢了"）。
+            let (tx, rx) = std::sync::mpsc::channel::<Input>();
+            if let Ok(mut g) = sinks.lock() {
+                g.push((conn, tx));
+            }
             let shared = Arc::clone(&slots);
             let shared_rev = Arc::clone(&rev);
-            std::thread::spawn(move || handle_conn(stream, shared, shared_rev, idx, conn));
+            let shared_sinks = Arc::clone(&sinks);
+            std::thread::spawn(move || {
+                handle_conn(stream, shared, shared_rev, idx, conn, rx, shared_sinks)
+            });
         }
     }
 
@@ -244,7 +315,10 @@ mod imp {
         rev: Arc<AtomicU64>,
         idx: usize,
         conn: u32,
+        rx: std::sync::mpsc::Receiver<Input>,
+        sinks: Arc<Mutex<Vec<(u32, std::sync::mpsc::Sender<Input>)>>>,
     ) {
+        use std::os::unix::io::AsRawFd;
         let mut session = Session::new();
         let mut buf = [0u8; 16384];
         // 跨读残留（不足一条完整消息的尾巴），见 complete_prefix_len 的说明
@@ -254,7 +328,59 @@ mod imp {
         // 队列里残余的 fd 必须关闭 —— `SCM_RIGHTS` 传过来的是独立描述符
         // 副本，不关会泄漏在合成器进程里。
         let mut fd_queue: Vec<i32> = Vec::new();
-        loop {
+        // 输入事件的时间戳基准（协议里 button/axis 要毫秒时间）
+        let start = std::time::Instant::now();
+        let raw_fd = stream.as_raw_fd();
+        'conn: loop {
+            // ---- 1) 先发输入事件 ----
+            //
+            // 为什么在这里而不是另起线程：事件要带 serial、要知道客户端有没有
+            // `wl_pointer` —— 那些状态只有本线程手里的 `Session` 有。
+            while let Ok(input) = rx.try_recv() {
+                let ms = start.elapsed().as_millis() as u32;
+                let events = match input {
+                    Input::Enter { surface, x, y } => session.pointer_enter(surface, x, y),
+                    Input::Leave => session.pointer_leave(None),
+                    Input::Motion { x, y } => session.pointer_motion(x, y),
+                    Input::Button { button, pressed } => {
+                        session.pointer_button(button, pressed, ms)
+                    }
+                    Input::Axis { axis, value } => session.pointer_axis(axis, value, ms),
+                };
+                for ev in &events {
+                    if stream.write_all(&encode_event(&session, ev)).is_err() {
+                        break 'conn;
+                    }
+                }
+            }
+
+            // ---- 2) 等 socket 可读（16ms 超时）----
+            //
+            // 为什么不用阻塞 read：输入事件要主动推给客户端，阻塞在 read 上
+            // 就没有机会看输入队列。16ms 是"约一帧"，人感知不到，而 16 个
+            // 连接全空闲时也只是每秒 960 次空转。
+            //
+            // 不用 eventfd/自管道唤醒：那要把 poll 从 1 个 fd 变成 2 个、
+            // 还要管 pipe 的读写端生命周期，收益只有 16ms 延迟。
+            let mut pfd = libc::pollfd {
+                fd: raw_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: pfd 是栈上单个合法结构，nfds=1，poll 只读该内存
+            let rc = unsafe { libc::poll(&mut pfd, 1, 16) };
+            if rc < 0 {
+                let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if errno == libc::EINTR {
+                    continue;
+                }
+                break;
+            }
+            if rc == 0 {
+                continue; // 超时：只是没数据，回去看输入队列
+            }
+
+            // ---- 3) 读请求 ----
             // 必须用 `recvmsg`（而不是 `read`）：pool fd 在 ancillary data 里，
             // 普通读会把 fd 丢掉，pool 永远停在 Pending。
             let received = match crate::wayland::fd::recvmsg_fds(&stream, &mut buf) {
@@ -314,6 +440,10 @@ mod imp {
         // `sync_wayland` 会把对应窗口移除。
         for fd in fd_queue {
             crate::wayland::shm::close_fd(fd);
+        }
+        // 输入通道也要摘掉：留着会让 `pointer_*` 一直往一个没人收的队列里塞
+        if let Ok(mut g) = sinks.lock() {
+            g.retain(|(c, _)| *c != conn);
         }
         if let Ok(mut g) = slots.lock() {
             if idx < g.len() {
@@ -409,6 +539,105 @@ mod imp {
 
             // 版本号机制：客户端连上并 commit 后，rev 必须动过
             assert!(srv.revision() > 0, "收到消息后版本号应递增");
+            drop(srv);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        fn path_for(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+            let dir = std::env::temp_dir()
+                .join(format!("aether-wl-{tag}-{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&dir);
+            let path = dir.join("wayland-0");
+            (dir, path)
+        }
+
+        fn send_req(s: &mut UnixStream, obj: u32, op: u16, args: Vec<Arg>, sig: &str) {
+            let m = Message { object_id: obj, opcode: op, args };
+            s.write_all(&m.encode(sig)).expect("写请求");
+        }
+
+        /// 读一次并把消息头解成 `(object_id, opcode)` 列表。
+        fn recv_heads(s: &mut UnixStream) -> Vec<(u32, u16)> {
+            use std::io::Read;
+            let mut buf = [0u8; 8192];
+            let n = s.read(&mut buf).expect("服务端应回包");
+            let mut out = Vec::new();
+            let mut rest = &buf[..n];
+            while rest.len() >= 8 {
+                let Ok((obj, op, len)) = crate::wayland::wire::peek_header(rest) else { break };
+                out.push((obj, op));
+                if len == 0 || len > rest.len() {
+                    break;
+                }
+                rest = &rest[len..];
+            }
+            out
+        }
+
+        /// 输入链路的端到端证据（Linux-only）：真客户端 bind `wl_seat` →
+        /// `get_pointer` → 合成器推 `enter` → 客户端真的收到。
+        ///
+        /// 这条比"Session 层生成的事件对不对"重要得多：它同时覆盖 poll 循环、
+        /// 输入通道（mpsc）、事件编码与 socket 写 —— 任何一环断了都收不到。
+        #[test]
+        fn pointer_events_reach_a_real_client() {
+            let (dir, path) = path_for("seat");
+            let srv = WaylandServer::bind(&path).expect("bind 应成功");
+            let mut s = UnixStream::connect(&path).expect("客户端应能连上");
+            s.set_read_timeout(Some(std::time::Duration::from_secs(3))).expect("读超时");
+
+            // 1) registry → 拿到 globals（顺序固定：compositor/shm/xdg/seat）
+            send_req(&mut s, DISPLAY_ID, 1, vec![Arg::NewId(2)], "n");
+            let globals = recv_heads(&mut s);
+            assert!(globals.len() >= 4, "应有 4 个 global，实得 {globals:?}");
+
+            // 2) bind wl_compositor（name=1）→ create_surface(5)
+            send_req(
+                &mut s,
+                2,
+                0,
+                vec![Arg::Uint(1), Arg::Str("wl_compositor".into()), Arg::Uint(4), Arg::NewId(3)],
+                "usun",
+            );
+            send_req(&mut s, 3, 0, vec![Arg::NewId(5)], "n");
+            let _ = recv_heads(&mut s);
+
+            // 3) bind wl_seat（name=4）→ capabilities + name
+            send_req(
+                &mut s,
+                2,
+                0,
+                vec![Arg::Uint(4), Arg::Str("wl_seat".into()), Arg::Uint(4), Arg::NewId(4)],
+                "usun",
+            );
+            let seat = recv_heads(&mut s);
+            assert_eq!(seat[0], (4, 0), "第一条应是 capabilities");
+            assert_eq!(seat[1], (4, 1), "第二条应是 name");
+
+            // 4) get_pointer(new_id = 6)
+            send_req(&mut s, 4, 0, vec![Arg::NewId(6)], "n");
+
+            // 4.5) **必须同步一次再推事件**：服务端是另一个线程、16ms 一个 poll
+            // 周期，`pointer_enter` 若在它处理 get_pointer 之前到达，会话里还没有
+            // `wl_pointer` 对象，事件会被正确但"过早"地丢弃 —— 那是协议语义，
+            // 不是 bug。`wl_display.sync` 保证了"到这为止的请求都已处理"。
+            send_req(&mut s, DISPLAY_ID, 0, vec![Arg::NewId(7)], "n");
+            for _ in 0..10 {
+                if recv_heads(&mut s).iter().any(|h| *h == (7, 0)) {
+                    break;
+                }
+            }
+
+            // 5) 合成器推 enter —— 这是"指针能进窗口"的全部含义
+            srv.pointer_enter(1, 5, 12.0, 34.0);
+            let ev = recv_heads(&mut s);
+            assert_eq!(ev.first(), Some(&(6, 0)), "客户端应收到 wl_pointer.enter：{ev:?}");
+
+            // 6) 移出 → leave 也必须到
+            srv.pointer_leave(1);
+            let ev = recv_heads(&mut s);
+            assert_eq!(ev.first(), Some(&(6, 1)), "应收到 wl_pointer.leave：{ev:?}");
+
             drop(srv);
             let _ = std::fs::remove_dir_all(&dir);
         }

@@ -84,6 +84,11 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
     };
     // 上次同步到的状态版本号；没变就跳过（`sessions()` 会克隆像素，空闲时不该白拷）
     let mut wayland_rev: u64 = 0;
+    // 指针当前落在哪个 Wayland 窗口（连接号, surface id）—— 每帧算一次，
+    // 与上一次比较才知道该发 enter 还是 motion（见 `sync_wayland_pointer`）
+    let mut wayland_ptr: Option<(u32, u32)> = None;
+    // 上一帧的按键状态：用来把 `mouse_down` 这个电平变成按下/松开两个边沿
+    let mut wayland_down_prev = false;
 
     // 输入/UI 状态
     let mut mouse = (w as f32 / 2.0, h as f32 / 2.0);
@@ -166,6 +171,16 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
             if let Some(sessions) = srv.sessions_if_changed(&mut wayland_rev) {
                 sync_wayland(&mut desktop, &sessions);
             }
+            // 指针转发（A2 后续）：enter/leave/motion + 按键边沿。
+            // 放在同步之后：这一帧刚出现的窗口也要能立刻被指到。
+            sync_wayland_pointer(
+                srv,
+                &desktop,
+                mouse,
+                &mut wayland_ptr,
+                mouse_down,
+                &mut wayland_down_prev,
+            );
         }
 
         // ---- 1. evdev 输入（drain 本帧积累的全部事件）----
@@ -299,6 +314,11 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                     press_at = (mouse.0, mouse.1);
                 }
                 input::UiEvent::Wheel { dy } => {
+                    // Wayland 客户端滚动（A2 后续）：指针正停在某个客户端窗口上时，
+                    // 滚轮归它 —— 一格 = 10（协议约定），正值向下。
+                    if let (Some(srv), Some((conn, _))) = (wayland_srv.as_ref(), wayland_ptr) {
+                        srv.pointer_axis(conn, 0, dy as f32 * 10.0);
+                    }
                     // P1：滚轮此前**完全没有映射**（长列表只能一页页翻）。
                     // 归"当前活动窗口"的内容：文件网格滚动。
                     //

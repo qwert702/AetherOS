@@ -76,6 +76,15 @@ pub struct Session {
     next_serial: u32,
     /// 已 map（有 buffer + 有角色 + 已 ack）的 surface，按 map 顺序
     pub mapped: Vec<u32>,
+    /// bind 过的 `wl_seat` 对象 id（一个连接通常只有一个）
+    pub seat: Option<u32>,
+    /// `get_pointer` 创建的 `wl_pointer` 对象 id —— 没有它就不产生任何指针事件
+    pub pointer: Option<u32>,
+    /// 指针当前所在的 surface（本连接内的对象 id）。
+    ///
+    /// **没有它就没法收敛事件**：`wl_pointer.motion` 的语义是"相对 enter 时的
+    /// 那个 surface"，服务端必须记住是谁，否则客户端收到一个它不认识坐标系的运动。
+    pub pointer_focus: Option<u32>,
 }
 
 impl Default for Session {
@@ -104,6 +113,9 @@ impl Session {
             globals,
             next_serial: 1,
             mapped: Vec::new(),
+            seat: None,
+            pointer: None,
+            pointer_focus: None,
         }
     }
 
@@ -233,6 +245,8 @@ impl Session {
             "xdg_surface" => self.handle_xdg_surface(msg),
             "xdg_toplevel" => self.handle_xdg_toplevel(msg),
             "wl_buffer" => self.handle_buffer(msg),
+            "wl_seat" => self.handle_seat(msg),
+            "wl_pointer" => self.handle_pointer(msg),
             // wl_callback / wl_region：无需要响应的请求
             _ => Ok(vec![]),
         }
@@ -316,7 +330,8 @@ impl Session {
         }
         // 客户端要求的版本不能超过我们 advertise 的版本 —— 夹到交集，
         // 否则客户端会按它自己以为的版本发请求，服务端解析不了
-        self.insert_object(new_id, iface.name, ver.min(iface.version))?;
+        let ver = ver.min(iface.version);
+        self.insert_object(new_id, iface.name, ver)?;
         let mut out = Vec::new();
         if iface.name == "wl_shm" {
             // 协议要求：bind wl_shm 后服务端逐个发 format 事件，客户端据此
@@ -324,6 +339,17 @@ impl Session {
             // XRGB8888=1，常量见 `shm::format`）。
             out.push(event(new_id, 0, vec![Arg::Uint(super::shm::format::ARGB8888)]));
             out.push(event(new_id, 0, vec![Arg::Uint(super::shm::format::XRGB8888)]));
+        }
+        if iface.name == "wl_seat" {
+            // bind 之后必须立刻告诉客户端"这张椅子有什么"：不发 capabilities
+            // 客户端会一直等（它不知道要不要 get_pointer）。只报 POINTER ——
+            // 键盘没实现，报了就是骗。
+            self.seat = Some(new_id);
+            out.push(event(new_id, 0, vec![Arg::Uint(seat_cap::POINTER)]));
+            // name 是 v2 起才有的字段；客户端按 v1 bind 时发它会被当成未知事件
+            if ver >= 2 {
+                out.push(event(new_id, 1, vec![Arg::Str("seat0".into())]));
+            }
         }
         Ok(out)
     }
@@ -549,6 +575,138 @@ impl Session {
         }
     }
 
+    /// `wl_seat` 的请求（2026-12-04）。
+    ///
+    /// `get_pointer` 是唯一真正提供能力的：返回的 `wl_pointer` 对象本身不发事件，
+    /// 事件由合成器在指针位置变化时通过 [`Self::pointer_enter`] 等方法生成。
+    ///
+    /// `get_keyboard` 也**创建对象但不发事件**：capabilities 里没报 KEYBOARD，
+    /// 守规矩的客户端不会调它；万一调了，给一个死对象比断连接好 ——
+    /// 至少窗口还活着，只是打字没反应。
+    fn handle_seat(&mut self, msg: &Message) -> Result<Vec<Message>, ProtocolError> {
+        match msg.opcode {
+            0 => {
+                let id = arg_newid(msg, 0)?;
+                self.insert_object(id, "wl_pointer", 4)?;
+                self.pointer = Some(id);
+                Ok(vec![])
+            }
+            1 => {
+                let id = arg_newid(msg, 0)?;
+                self.insert_object(id, "wl_keyboard", 4)?;
+                Ok(vec![])
+            }
+            2 => Err(ProtocolError {
+                object_id: msg.object_id,
+                code: 0,
+                message: "本合成器没有触摸设备（capabilities 未声明 TOUCH）".into(),
+            }),
+            _ => Err(bad_opcode(msg, "wl_seat")),
+        }
+    }
+
+    /// `wl_pointer` 只有一个请求：`set_cursor`。
+    ///
+    /// 我们**忽略**它：光标是合成器自己画的（桌面光标要支持缩放、主题、隐藏）。
+    /// 但必须接受这个请求 —— 客户端每次 enter 后都会调一次，回错误就等于
+    /// "指针一进入窗口连接就断"。
+    fn handle_pointer(&mut self, msg: &Message) -> Result<Vec<Message>, ProtocolError> {
+        match msg.opcode {
+            0 => {
+                // 参数是 (serial, surface, hotspot_x, hotspot_y)。
+                // surface 为 0 表示"客户端不想管光标"，两种都不需要动作。
+                Ok(vec![])
+            }
+            _ => Err(bad_opcode(msg, "wl_pointer")),
+        }
+    }
+
+    // ---- 指针事件生成（合成器 → 客户端）----
+    //
+    // 四个方法都是"没有 `wl_pointer` 对象就静默返回空" —— 客户端没要指针
+    // 就没有事件通道，这不是错误（很多客户端只画不交互）。
+
+    /// 指针进入 `surface`。`x`/`y` 是 surface 本地坐标。
+    pub fn pointer_enter(&mut self, surface: u32, x: f32, y: f32) -> Vec<Message> {
+        let Some(ptr) = self.pointer else { return Vec::new() };
+        if !self.surfaces.contains_key(&surface) {
+            return Vec::new();
+        }
+        self.pointer_focus = Some(surface);
+        let serial = self.next_serial();
+        vec![event(
+            ptr,
+            0,
+            vec![
+                Arg::Uint(serial),
+                Arg::Object(surface),
+                Arg::Fixed(x),
+                Arg::Fixed(y),
+            ],
+        )]
+    }
+
+    /// 指针离开当前 surface。参数必须是 enter 时的那个 surface ——
+    /// 传 None 时用记下来的那个，避免调用方算错。
+    pub fn pointer_leave(&mut self, surface: Option<u32>) -> Vec<Message> {
+        let Some(ptr) = self.pointer else { return Vec::new() };
+        let target = surface.or(self.pointer_focus);
+        let Some(target) = target else { return Vec::new() };
+        if self.pointer_focus != Some(target) {
+            return Vec::new();
+        }
+        self.pointer_focus = None;
+        let serial = self.next_serial();
+        vec![event(ptr, 1, vec![Arg::Uint(serial), Arg::Object(target)])]
+    }
+
+    /// 指针在当前 surface 内移动（本地坐标）。没有 focus 时不发 ——
+    /// 协议规定 motion 只能跟在 enter 之后。
+    pub fn pointer_motion(&mut self, x: f32, y: f32) -> Vec<Message> {
+        let Some(ptr) = self.pointer else { return Vec::new() };
+        if self.pointer_focus.is_none() {
+            return Vec::new();
+        }
+        vec![event(ptr, 2, vec![Arg::Fixed(x), Arg::Fixed(y)])]
+    }
+
+    /// 按键。`button` 用 Linux input 的 `BTN_LEFT/MIDDLE/RIGHT`；
+    /// `time_ms` 是毫秒时间戳（协议要求，客户端靠它做双击判定）。
+    ///
+    /// **不要拿 serial 冒充时间**：单调 +1 的"时间"会让每次点击都落在双击窗口内。
+    pub fn pointer_button(&mut self, button: u32, pressed: bool, time_ms: u32) -> Vec<Message> {
+        let Some(ptr) = self.pointer else { return Vec::new() };
+        if self.pointer_focus.is_none() {
+            return Vec::new();
+        }
+        let serial = self.next_serial();
+        let state = if pressed { 1 } else { 0 };
+        vec![event(
+            ptr,
+            3,
+            vec![
+                Arg::Uint(serial),
+                Arg::Uint(time_ms),
+                Arg::Uint(button),
+                Arg::Uint(state),
+            ],
+        )]
+    }
+
+    /// 滚轮。`axis` 0 = 垂直，`value` 用 10 的整数倍表示"一格"
+    /// （协议约定：一步 = 10，正值 = 向下/向右）。
+    pub fn pointer_axis(&mut self, axis: u32, value: f32, time_ms: u32) -> Vec<Message> {
+        let Some(ptr) = self.pointer else { return Vec::new() };
+        if self.pointer_focus.is_none() {
+            return Vec::new();
+        }
+        vec![event(
+            ptr,
+            4,
+            vec![Arg::Uint(time_ms), Arg::Uint(axis), Arg::Fixed(value)],
+        )]
+    }
+
     fn handle_xdg_wm_base(&mut self, msg: &Message) -> Result<Vec<Message>, ProtocolError> {
         match msg.opcode {
             2 => {
@@ -681,6 +839,11 @@ impl Session {
         self.objects.remove(surface);
         self.surfaces.remove(&surface);
         self.mapped.retain(|m| *m != surface);
+        // 指针还停在这块 surface 上时也要断开：否则下一次 motion 会对着
+        // 一个已销毁的对象发事件，客户端收到就是协议错误
+        if self.pointer_focus == Some(surface) {
+            self.pointer_focus = None;
+        }
     }
 
     /// 移除一个 buffer：参数表、对象表，以及所有 surface 对它的引用。
@@ -793,6 +956,9 @@ pub(crate) fn iface_by_name(name: &str) -> Option<&'static Interface> {
         "xdg_wm_base" => &XDG_WM_BASE,
         "xdg_surface" => &XDG_SURFACE,
         "xdg_toplevel" => &XDG_TOPLEVEL,
+        "wl_seat" => &WL_SEAT,
+        "wl_pointer" => &WL_POINTER,
+        "wl_keyboard" => &WL_KEYBOARD,
         _ => return None,
     })
 }
@@ -820,11 +986,60 @@ mod tests {
     const BUFFER: u32 = 7;
     const XDG_SURFACE: u32 = 8;
     const TOPLEVEL: u32 = 9;
+    /// 输入相关的对象 id（避开上面那组，免得撞车）
+    const SEAT: u32 = 20;
+    const POINTER: u32 = 21;
 
     fn setup_registry() -> Session {
         let mut s = Session::new();
         s.handle(&Message { object_id: DISPLAY_ID, opcode: 1, args: vec![Arg::NewId(REGISTRY)] }
             .encode("n"))
+        .unwrap();
+        s
+    }
+
+    /// 建一个"有 compositor + surface + seat + pointer"的会话，
+    /// 让指针事件的测试不必每次都把协议握手抄一遍。
+    fn setup_input() -> Session {
+        let mut s = setup_registry();
+        let cname = s.global_name_of("wl_compositor");
+        s.handle(
+            &Message {
+                object_id: REGISTRY,
+                opcode: 0,
+                args: vec![
+                    Arg::Uint(cname),
+                    Arg::Str("wl_compositor".into()),
+                    Arg::Uint(4),
+                    Arg::NewId(COMPOSITOR),
+                ],
+            }
+            .encode("usun"),
+        )
+        .unwrap();
+        s.handle(
+            &Message { object_id: COMPOSITOR, opcode: 0, args: vec![Arg::NewId(SURFACE)] }
+                .encode("n"),
+        )
+        .unwrap();
+        let sname = s.global_name_of("wl_seat");
+        s.handle(
+            &Message {
+                object_id: REGISTRY,
+                opcode: 0,
+                args: vec![
+                    Arg::Uint(sname),
+                    Arg::Str("wl_seat".into()),
+                    Arg::Uint(4),
+                    Arg::NewId(SEAT),
+                ],
+            }
+            .encode("usun"),
+        )
+        .unwrap();
+        s.handle(
+            &Message { object_id: SEAT, opcode: 0, args: vec![Arg::NewId(POINTER)] }.encode("n"),
+        )
         .unwrap();
         s
     }
@@ -860,7 +1075,10 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(names, ["wl_compositor", "wl_shm", "xdg_wm_base"]);
+        let expected: Vec<&str> = GLOBALS.iter().map(|(_, n, _)| *n).collect();
+        assert_eq!(names, expected);
+        assert!(names.contains(&"wl_seat"), "2026-12-04 起 seat 要在表里");
+        assert!(!names.contains(&"wl_output"), "多显示器仍不做");
         let _ = s;
     }
 
@@ -891,16 +1109,193 @@ mod tests {
     #[test]
     fn bind_rejects_unknown_global() {
         let mut s = setup_registry();
-        // spike 不做输入：wl_seat 不在 GLOBALS 里
+        // `wl_output` 仍不在 GLOBALS 里（多显示器是范围外）
         let err = s
             .handle(&Message {
                 object_id: REGISTRY,
                 opcode: 0,
-                args: vec![Arg::Uint(1), Arg::Str("wl_seat".into()), Arg::Uint(1), Arg::NewId(3)],
+                args: vec![
+                    Arg::Uint(1),
+                    Arg::Str("wl_output".into()),
+                    Arg::Uint(1),
+                    Arg::NewId(3),
+                ],
             }
             .encode("usun"))
             .expect_err("未实现的全局应报错");
         assert!(err.message.contains("未实现"), "实得: {}", err.message);
+    }
+
+    /// bind `wl_seat` 必须**立刻**回 capabilities 与 name。
+    ///
+    /// 不回 capabilities 的后果不是"少一个事件"：客户端会停在"我不知道这张
+    /// 椅子有什么"的状态上，永远不调 `get_pointer` —— 表现就是"窗口能看不能点"。
+    #[test]
+    fn bind_seat_advertises_pointer_and_name() {
+        let mut s = setup_registry();
+        let name = s.global_name_of("wl_seat");
+        let out = s
+            .handle(
+                &Message {
+                    object_id: REGISTRY,
+                    opcode: 0,
+                    args: vec![
+                        Arg::Uint(name),
+                        Arg::Str("wl_seat".into()),
+                        Arg::Uint(4),
+                        Arg::NewId(SEAT),
+                    ],
+                }
+                .encode("usun"),
+            )
+            .expect("bind wl_seat 不该报错");
+        assert_eq!(out.len(), 2, "capabilities + name");
+        assert_eq!(out[0].object_id, SEAT);
+        assert_eq!(out[0].opcode, 0, "第一个是 capabilities");
+        assert_eq!(out[0].args[0], Arg::Uint(seat_cap::POINTER));
+        assert_eq!(out[1].opcode, 1, "第二个是 name");
+        assert_eq!(out[1].args[0], Arg::Str("seat0".into()));
+        assert_eq!(s.seat, Some(SEAT), "会话要记住 seat 对象");
+    }
+
+    /// v1 客户端不该收到 name（那是 v2 才加的）—— 多发一个事件等于给它
+    /// 一个它不认识的 opcode。
+    #[test]
+    fn seat_bound_as_v1_gets_no_name_event() {
+        let mut s = setup_registry();
+        let name = s.global_name_of("wl_seat");
+        let out = s
+            .handle(
+                &Message {
+                    object_id: REGISTRY,
+                    opcode: 0,
+                    args: vec![
+                        Arg::Uint(name),
+                        Arg::Str("wl_seat".into()),
+                        Arg::Uint(1),
+                        Arg::NewId(SEAT),
+                    ],
+                }
+                .encode("usun"),
+            )
+            .unwrap();
+        assert_eq!(out.len(), 1, "只有 capabilities");
+        assert_eq!(out[0].opcode, 0);
+    }
+
+    /// **诚实性**：不能声明 KEYBOARD（没有 keymap 通道），也不能声明 TOUCH。
+    /// 声明了却发不出事件，客户端会等一个永远不来的事件。
+    #[test]
+    fn seat_claims_pointer_only() {
+        let mut s = setup_registry();
+        let name = s.global_name_of("wl_seat");
+        let out = s
+            .handle(
+                &Message {
+                    object_id: REGISTRY,
+                    opcode: 0,
+                    args: vec![
+                        Arg::Uint(name),
+                        Arg::Str("wl_seat".into()),
+                        Arg::Uint(4),
+                        Arg::NewId(SEAT),
+                    ],
+                }
+                .encode("usun"),
+            )
+            .unwrap();
+        let Arg::Uint(caps) = out[0].args[0] else { panic!("capabilities 应是 uint") };
+        assert_eq!(caps & seat_cap::KEYBOARD, 0, "键盘没实现，不能报");
+        assert_eq!(caps & seat_cap::TOUCH, 0, "没有触摸设备");
+    }
+
+    /// `get_pointer` 之前不产生任何指针事件（客户端只画不交互是合法的）。
+    #[test]
+    fn pointer_events_need_a_pointer_object() {
+        let mut s = setup_registry();
+        let out = s.pointer_enter(6, 10.0, 20.0);
+        assert!(out.is_empty(), "没有 wl_pointer 对象时不该发事件");
+        assert_eq!(s.pointer_focus, None);
+    }
+
+    /// 指针事件全链路：enter → motion → button → axis → leave。
+    #[test]
+    fn pointer_events_carry_local_coords_and_serial() {
+        let mut s = setup_input();
+        let enter = s.pointer_enter(SURFACE, 12.0, 34.0);
+        assert_eq!(enter.len(), 1);
+        assert_eq!(enter[0].opcode, 0, "enter");
+        assert_eq!(enter[0].object_id, POINTER);
+        assert_eq!(enter[0].args[1], Arg::Object(SURFACE), "第二个参数是 surface");
+        assert_eq!(enter[0].args[2], Arg::Fixed(12.0));
+        assert_eq!(enter[0].args[3], Arg::Fixed(34.0));
+        assert_eq!(s.pointer_focus, Some(SURFACE));
+
+        let motion = s.pointer_motion(13.5, 35.5);
+        assert_eq!(motion[0].opcode, 2);
+        assert_eq!(motion[0].args, vec![Arg::Fixed(13.5), Arg::Fixed(35.5)]);
+
+        // 时间戳必须真的用传入的毫秒值 —— 拿 serial 冒充会让每次点击都像双击
+        let btn = s.pointer_button(btn::LEFT, true, 12345);
+        assert_eq!(btn[0].opcode, 3);
+        assert_eq!(btn[0].args[1], Arg::Uint(12345), "时间戳");
+        assert_eq!(btn[0].args[2], Arg::Uint(btn::LEFT));
+        assert_eq!(btn[0].args[3], Arg::Uint(1), "1 = 按下");
+
+        let axis = s.pointer_axis(0, 10.0, 12346);
+        assert_eq!(axis[0].opcode, 4);
+        assert_eq!(axis[0].args[2], Arg::Fixed(10.0), "一格 = 10");
+
+        let leave = s.pointer_leave(None);
+        assert_eq!(leave[0].opcode, 1, "leave");
+        assert_eq!(leave[0].args[1], Arg::Object(SURFACE));
+        assert_eq!(s.pointer_focus, None);
+        // 离开之后 motion / button 一律不发 —— 协议要求它们在 enter 之后
+        assert!(s.pointer_motion(1.0, 1.0).is_empty());
+        assert!(s.pointer_button(btn::LEFT, false, 1).is_empty());
+    }
+
+    /// 离开必须是"当前的"那个 surface：对着别的 surface 发 leave
+    /// 是协议错误（客户端会认为自己的状态机被打乱）。
+    #[test]
+    fn leave_only_for_the_focused_surface() {
+        let mut s = setup_input();
+        s.pointer_enter(SURFACE, 0.0, 0.0);
+        assert!(s.pointer_leave(Some(SURFACE + 99)).is_empty(), "不是它就不发");
+        assert_eq!(s.pointer_focus, Some(SURFACE), "焦点也不能被误清");
+        assert_eq!(s.pointer_leave(Some(SURFACE)).len(), 1);
+    }
+
+    /// surface 被 destroy 之后焦点要断开：下一个 motion 不该对着已销毁的对象发。
+    #[test]
+    fn destroying_focused_surface_clears_pointer_focus() {
+        let mut s = setup_input();
+        s.pointer_enter(SURFACE, 0.0, 0.0);
+        assert_eq!(s.pointer_focus, Some(SURFACE));
+        s.handle(&Message { object_id: SURFACE, opcode: 0, args: vec![] }.encode(""))
+            .unwrap();
+        assert_eq!(s.pointer_focus, None, "destroy 后焦点必须清");
+        assert!(s.pointer_motion(1.0, 1.0).is_empty());
+    }
+
+    /// `set_cursor` 必须被接受但忽略：客户端每次 enter 后都会调，
+    /// 回错误等于"指针一进窗口连接就断"。
+    #[test]
+    fn set_cursor_is_accepted_and_ignored() {
+        let mut s = setup_input();
+        s.pointer_enter(SURFACE, 0.0, 0.0);
+        let out = s
+            .handle(
+                &Message {
+                    object_id: POINTER,
+                    opcode: 0,
+                    args: vec![Arg::Uint(7), Arg::Object(0), Arg::Int(0), Arg::Int(0)],
+                }
+                .encode("uoii"),
+            )
+            .expect("set_cursor 不该报错");
+        assert!(out.is_empty());
+        assert_eq!(s.pointer_focus, Some(SURFACE), "也不能顺手把焦点清了");
     }
 
     #[test]
