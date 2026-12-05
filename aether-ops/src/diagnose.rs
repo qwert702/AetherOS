@@ -4,7 +4,7 @@
 //! build_report 是纯函数（输入现场 → 输出报告文本），单测覆盖；
 //! 涉及文件的操作只在 main 侧执行。
 
-use crate::monitor::Metrics;
+use crate::monitor::{fmt_size, Metrics};
 use aether_ipc::ServiceStatus;
 
 /// 诊断事件类型。
@@ -57,6 +57,18 @@ pub fn build_report(
     match (metrics.mem_avail_mb, metrics.mem_total_mb) {
         (Some(a), Some(t)) => r.push_str(&format!("[内存] 可用 {a}/{t}MB（{:.0}%）\n", a as f32 / t.max(1) as f32 * 100.0)),
         _ => r.push_str("[内存] 未知\n"),
+    }
+    // 磁盘与内存并列：一张诊断报告里最常被追问的就是"是不是盘满了"，
+    // 而要回答它，光有"未知"不够 —— 读不到就明写未知，读到了连容量一起给。
+    match metrics.disk {
+        Some(d) if d.total_bytes > 0 => r.push_str(&format!(
+            "[磁盘] 根分区已用 {}%（剩 {} / {}）{}\n",
+            metrics.disk_used_pct().unwrap_or(0),
+            fmt_size(d.free_bytes),
+            fmt_size(d.total_bytes),
+            if metrics.root_ro == Some(true) { " · 只读挂载" } else { "" }
+        )),
+        _ => r.push_str("[磁盘] 未知\n"),
     }
     r.push_str("[服务] ");
     if services.is_empty() {
@@ -121,7 +133,7 @@ mod tests {
     #[test]
     fn crash_report_contains_context() {
         let services = vec![svc("aetherd", "Running"), svc("compositor", "Exited { code: -1 }")];
-        let m = Metrics { mem_total_mb: Some(512), mem_avail_mb: Some(40), uptime_secs: Some(300) };
+        let m = Metrics { mem_total_mb: Some(512), mem_avail_mb: Some(40), uptime_secs: Some(300), ..Default::default() };
         let r = build_report(
             &Incident::Crash { unit: "compositor".into(), exit_code: -1 },
             &services,
@@ -158,10 +170,27 @@ mod tests {
         assert_eq!(t, "4\n5\n6");
         assert_eq!(tail_lines("", 3), "");
     }
+    /// 诊断报告要能回答排障第一问："是不是盘满了"。
+    ///
+    /// 读不到容量时明写未知 —— 报告里编一个 0% 会让人以为盘是空的。
+    #[test]
+    fn report_states_disk_usage() {
+        let g = 1024 * 1024 * 1024;
+        let m = Metrics {
+            disk: Some(crate::monitor::DiskStat { total_bytes: 4 * g, free_bytes: g }),
+            root_ro: Some(true),
+            ..Default::default()
+        };
+        let r = build_report(&Incident::Manual, &[], &m, "", "");
+        assert!(r.contains("[磁盘] 根分区已用 75%"), "{r}");
+        assert!(r.contains("· 只读挂载"), "只读必须写出来：{r}");
+        let r2 = build_report(&Incident::Manual, &[], &Metrics::default(), "", "");
+        assert!(r2.contains("[磁盘] 未知"), "{r2}");
+    }
+
     /// §5.7：手动导出的报告必须**说清不是故障** —— 诊断报告的信用全靠"它说的是真的"。
     #[test]
-    fn manual_report_says_it_is_not_an_incident() {
-        let r = build_report(&Incident::Manual, &[], &crate::monitor::Metrics::default(), "手动导出", "");
+    fn manual_report_says_it_is_not_an_incident() {        let r = build_report(&Incident::Manual, &[], &crate::monitor::Metrics::default(), "手动导出", "");
         assert!(r.contains("手动导出"), "报告应标明是手动导出：{r}");
         assert!(r.contains("非故障触发"), "必须说清不是故障：{r}");
         // 不能出现"崩溃/告警"这类会把读者带偏的字样

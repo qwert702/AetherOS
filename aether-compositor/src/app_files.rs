@@ -376,14 +376,16 @@ pub(crate) fn begin_rename(desktop: &mut Desktop) -> Option<ToastMsg> {
 }
 
 /// Ctrl+Shift+N：进入"新建文件夹"的编辑态（默认名与主流文件管理器一致）。
+///
+/// 与 `begin_rename` 不同，它没有前置条件（不需要选中项），所以不返回 `Option` ——
+/// 一个"永远成功"的函数如果也返回 `Option`，调用方就得写一句永远走不到的 if。
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn begin_new_folder(desktop: &mut Desktop) -> Option<ToastMsg> {
+pub(crate) fn begin_new_folder(desktop: &mut Desktop) {
     desktop.files_edit = Some(draw::FileEdit {
         mode: draw::FileEditMode::NewFolder,
         text: "新建文件夹".to_string(),
         original: String::new(),
     });
-    None
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]

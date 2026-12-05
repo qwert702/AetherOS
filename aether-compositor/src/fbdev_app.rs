@@ -724,7 +724,7 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                     // 正在改名时按 Esc，用户要取消的是改名，不是顺手把确认卡片拒了。
                     tidy_file_edit(&mut desktop);
                     if files_edit_active(&desktop) {
-                        desktop.files_edit = None;
+                        cancel_file_edit(&mut desktop);
                         continue;
                     }
                     // §5.2：搜索框编辑时，Esc **先清搜索词**；已经是空的才退出编辑态
@@ -777,11 +777,7 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                     // A5 收尾：`Ctrl+Shift+N` 新建文件夹。放在最前面，且只在
                     // 文件管理器的活动窗口上生效（终端里的 Ctrl+N 是"下一个历史"）。
                     if c == 'n' && shift && files_active(&desktop) {
-                        desktop.files_edit = Some(draw::FileEdit {
-                            mode: draw::FileEditMode::NewFolder,
-                            text: "新建文件夹".to_string(),
-                            original: String::new(),
-                        });
+                        begin_new_folder(&mut desktop);
                         continue;
                     }
                     // A5：文件管理器的复制/剪切/粘贴。**必须在其它 Ctrl 处理之前**，

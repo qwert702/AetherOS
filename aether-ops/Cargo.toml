@@ -9,3 +9,8 @@ description = "AetherOS AI 运维：日志监控、故障诊断、自修复执�
 [dependencies]
 aether-ipc = { path = "../aether-ipc" }
 anyhow = { workspace = true }
+
+# 根分区容量只有 statvfs(2) 能拿到（procfs 没有这个接口）。
+# 不在 Windows 上编译：开发自检只跑 monitor 的纯函数。
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

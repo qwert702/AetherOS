@@ -18,7 +18,27 @@ pub struct Metrics {
     pub mem_total_mb: Option<u64>,
     pub mem_avail_mb: Option<u64>,
     pub uptime_secs: Option<u64>,
+    /// 根分区容量（`statvfs`）。取不到时为 `None` —— 不猜。
+    pub disk: Option<DiskStat>,
+    /// 根分区是否只读挂载（`/proc/mounts` 里根条目的选项含 `ro`）。
+    pub root_ro: Option<bool>,
 }
+
+/// 根分区容量。
+///
+/// `free_bytes` 取的是**非特权可用块**（`f_bavail`）而不是空闲块（`f_bfree`）：
+/// ext4 默认给 root 预留 5%，普通写入者拿不到那部分。按 `f_bfree` 算会让人
+/// 看到"还有 2 GiB"然后写到 ENOSPC —— 而这套系统上的服务大多不是 root。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DiskStat {
+    pub total_bytes: u64,
+    pub free_bytes: u64,
+}
+
+/// 剩余比例低于这个值算紧张。
+pub const DISK_FREE_PCT_FLOOR: u64 = 5;
+/// 剩余绝对量低于这个值也算紧张（小盘 / 某些文件系统在个位数 GiB 时就开始分配困难）。
+pub const DISK_FREE_MB_FLOOR: u64 = 256;
 
 impl Metrics {
     /// 内存压力：可用 < 总量的 10% 视为紧张。
@@ -28,6 +48,68 @@ impl Metrics {
             _ => false,
         }
     }
+
+    /// 磁盘压力：剩余 < 5% **或** < 256 MiB。
+    ///
+    /// 两个条件都要：只看比例会放过小盘（4 GiB 的盘剩 300 MiB 是 7%，
+    /// 但对日志和更新包来说已经很危险）；只看绝对值会放过"大盘剩得多、
+    /// 但比例已经很低"的情况（1 TiB 剩 60 GiB 是 6%，其实一晚上日志就能吃掉）。
+    pub fn disk_pressure(&self) -> bool {
+        let Some(d) = self.disk else { return false };
+        if d.total_bytes == 0 {
+            return false;
+        }
+        let free_pct = d.free_bytes.saturating_mul(100) / d.total_bytes;
+        free_pct < DISK_FREE_PCT_FLOOR
+            || d.free_bytes < DISK_FREE_MB_FLOOR.saturating_mul(1024 * 1024)
+    }
+
+    /// 根分区已用百分比（取不到容量时 `None`，而不是编一个 0%）。
+    pub fn disk_used_pct(&self) -> Option<u64> {
+        let d = self.disk?;
+        if d.total_bytes == 0 {
+            return None;
+        }
+        let free = d.free_bytes.min(d.total_bytes);
+        Some((d.total_bytes - free).saturating_mul(100) / d.total_bytes)
+    }
+}
+
+/// 人类可读的字节数（告警行与诊断报告用，一位小数足够）。
+pub fn fmt_size(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * KIB;
+    const GIB: u64 = 1024 * MIB;
+    const TIB: u64 = 1024 * GIB;
+    if bytes >= TIB {
+        format!("{:.1} TiB", bytes as f64 / TIB as f64)
+    } else if bytes >= GIB {
+        format!("{:.1} GiB", bytes as f64 / GIB as f64)
+    } else if bytes >= MIB {
+        format!("{} MiB", bytes / MIB)
+    } else if bytes >= KIB {
+        format!("{} KiB", bytes / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// 从 `/proc/mounts` 文本判断根分区是否只读。
+///
+/// 只认挂载点正好是 `/` 的那一条，且取**最后一条**：启动早期 `/` 常常先是
+/// initramfs 的 ramfs，之后才切到真正的根 —— 内核按实际挂载顺序追加，
+/// 所以"最后写的"才是当前生效的那个。没找到就返回 `None`（不猜）。
+pub fn parse_root_mount(mounts: &str) -> Option<bool> {
+    let mut last = None;
+    for line in mounts.lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        // 格式：device mountpoint fstype options dump pass
+        if f.len() < 4 || f[1] != "/" {
+            continue;
+        }
+        last = Some(f[3].split(',').any(|o| o == "ro"));
+    }
+    last
 }
 
 /// 自修复动作（执行端只映射白名单 IPC）。
@@ -100,6 +182,25 @@ pub fn plan(
             metrics.mem_total_mb.unwrap_or(0)
         ));
     }
+    // 磁盘排在内存之后：内存紧张通常先自愈（重启服务就能回收），
+    // 磁盘满了重启多少次都没用 —— 需要人去删东西，所以措辞要说"会失败"。
+    if metrics.disk_pressure() {
+        let d = metrics.disk.unwrap_or_default();
+        r.lines.push(format!(
+            "⚠ 磁盘将满：根分区已用 {}%（剩 {} / {}）—— 更新包会解不开、日志会写不进去",
+            metrics.disk_used_pct().unwrap_or(0),
+            fmt_size(d.free_bytes),
+            fmt_size(d.total_bytes)
+        ));
+    }
+    if metrics.root_ro == Some(true) {
+        // 这一条与"磁盘满"是两件事：只读挂载通常是内核在 I/O 错误之后做的自保，
+        // 此时**还有空间**也照样写不进去。必须先说清成因，否则用户会去删文件。
+        r.lines.push(
+            "‼ 根分区已只读挂载 —— 内核通常在 I/O 错误后这样自保，此时所有写入都会失败"
+                .to_string(),
+        );
+    }
     r
 }
 
@@ -126,11 +227,40 @@ pub fn parse_metrics(meminfo: &str, uptime: &str) -> Metrics {
 }
 
 #[cfg(target_os = "linux")]
-/// 读取本机 /proc 指标。
+/// 读取本机 /proc 指标（外加根分区容量与挂载选项）。
 pub fn read_metrics() -> Metrics {
     let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
     let uptime = std::fs::read_to_string("/proc/uptime").unwrap_or_default();
-    parse_metrics(&meminfo, &uptime)
+    let mut m = parse_metrics(&meminfo, &uptime);
+    m.disk = root_disk_stat();
+    // /proc/mounts 是 /proc/self/mounts 的别名，内核生成的文本，不会有短读；
+    // 读不到就留 None —— 宁可"不知道"，也不要默认"没只读"
+    if let Ok(mounts) = std::fs::read_to_string("/proc/mounts") {
+        m.root_ro = parse_root_mount(&mounts);
+    }
+    m
+}
+
+#[cfg(target_os = "linux")]
+/// 根分区的 `statvfs`。
+///
+/// 为什么不用"读 `/proc` 某个文件"：容量没有 procfs 接口，`statvfs(2)` 是唯一
+/// 不 fork 外部命令就能拿到 `f_bavail` 的办法。`df` 也能算，但那要解析它的文本、
+/// 还要处理 `-P` 的换行与设备名里的空格 —— 一个驻留守护进程不该因此多一条 fork 通路。
+fn root_disk_stat() -> Option<DiskStat> {
+    let path = std::ffi::CString::new("/").ok()?;
+    // SAFETY: `buf` 是本栈上的 `statvfs`，路径是有效的 NUL 结尾字符串；
+    // 内核只写这块内存，不保留指针。
+    let mut buf: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(path.as_ptr(), &mut buf) };
+    if rc != 0 {
+        return None;
+    }
+    let bs = buf.f_frsize.max(1) as u64;
+    Some(DiskStat {
+        total_bytes: (buf.f_blocks as u64).saturating_mul(bs),
+        free_bytes: (buf.f_bavail as u64).saturating_mul(bs),
+    })
 }
 
 /// 向 aether-init 发一条请求并取回单个响应。
@@ -154,7 +284,9 @@ pub fn call_init(req: &Request) -> anyhow::Result<Response> {
     writer.write_all(aether_ipc::encode(req).as_bytes())?;
     let mut line = String::new();
     BufReader::new(writer).read_line(&mut line)?;
-    Ok(aether_ipc::decode::<Response>(&line)?)
+    // 直接返回即可：`decode` 已经是 `anyhow::Result<Response>`，
+    // 再包一层 `Ok(..?)` 是等价但多余的一层（clippy needless_question_mark）
+    aether_ipc::decode::<Response>(&line)
 }
 
 /// 查询全部服务状态（SysInfo → aether-init）。
@@ -201,14 +333,9 @@ pub fn scan_new_lines(new_text: &str) -> Vec<String> {
 }
 
 /// 日志监听器：按文件维护读取偏移，每轮只扫新增内容（文件变小视为轮转/截断，从头重扫）。
+#[derive(Default)]
 pub struct LogWatch {
     offsets: std::collections::HashMap<String, u64>,
-}
-
-impl Default for LogWatch {
-    fn default() -> Self {
-        Self { offsets: std::collections::HashMap::new() }
-    }
 }
 
 impl LogWatch {
@@ -403,8 +530,76 @@ mod tests {
         assert_eq!(m.mem_avail_mb, Some(40));
         assert_eq!(m.uptime_secs, Some(123));
         assert!(m.mem_pressure());
-        let ok = Metrics { mem_total_mb: Some(512), mem_avail_mb: Some(200), uptime_secs: None };
+        let ok = Metrics { mem_total_mb: Some(512), mem_avail_mb: Some(200), ..Default::default() };
         assert!(!ok.mem_pressure());
+    }
+
+    fn disk(total_mib: u64, free_mib: u64) -> Metrics {
+        Metrics {
+            disk: Some(DiskStat { total_bytes: total_mib * 1024 * 1024, free_bytes: free_mib * 1024 * 1024 }),
+            ..Default::default()
+        }
+    }
+
+    /// 比例与绝对下限**各自**都要能单独触发 —— 任一失效都意味着某类机器漏报。
+    #[test]
+    fn disk_pressure_uses_ratio_or_absolute_floor() {
+        // 比例触发：1 TiB 剩 40 GiB ≈ 3.9%
+        assert!(disk(1024 * 1024, 40 * 1024).disk_pressure(), "剩 40/1048576 MiB ≈ 3.9% 应触发");
+        // 绝对下限触发：4 GiB 剩 250 MiB = 6.1%（比例不报），但低于 256 MiB 也要报
+        assert!(disk(4096, 250).disk_pressure(), "4 GiB 剩 250 MiB 应触发（绝对下限）");
+        // 都不触发
+        assert!(!disk(4096, 300).disk_pressure(), "4 GiB 剩 300 MiB（7.3%）不该触发");
+        assert!(!disk(1024 * 1024, 80 * 1024).disk_pressure(), "1 TiB 剩 80 GiB 不该触发");
+        // 取不到容量：不猜、不报（误报会让人去查一个并不存在的问题）
+        assert!(!Metrics::default().disk_pressure());
+        // total=0 是"读到了但字段为 0"的异常值，除零防护
+        assert!(!Metrics { disk: Some(DiskStat::default()), ..Default::default() }.disk_pressure());
+        assert_eq!(Metrics { disk: Some(DiskStat::default()), ..Default::default() }.disk_used_pct(), None);
+        assert_eq!(disk(1000, 250).disk_used_pct(), Some(75));
+    }
+
+    /// 只认挂载点正好是 `/` 的条目，且取最后一条（早期 / 是 ramfs，之后才切真根）。
+    #[test]
+    fn root_mount_readonly_is_parsed_from_mounts() {
+        let rw = "proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\n/dev/sda1 / ext4 rw,relatime 0 0\n";
+        assert_eq!(parse_root_mount(rw), Some(false), "根是 rw");
+        let ro = "proc /proc proc rw 0 0\n/dev/sda1 / ext4 ro,relatime 0 0\n";
+        assert_eq!(parse_root_mount(ro), Some(true), "根是 ro");
+        // 早期 ramfs 的 / 在前，真正的根在后 → 以最后一条为准
+        let both = "rootfs / rootfs rw 0 0\n/dev/sda1 / ext4 rw,errors=remount-ro 0 0\n/dev/sda1 / ext4 ro 0 0\n";
+        assert_eq!(parse_root_mount(both), Some(true), "最后一条决定当前状态");
+        // `errors=remount-ro` 里含 "ro" 字样，但不是 ro 标志 → 不能被误判
+        let tricky = "/dev/sda1 / ext4 rw,errors=remount-ro 0 0\n";
+        assert_eq!(parse_root_mount(tricky), Some(false), "errors=remount-ro 不等于已只读");
+        // 只有 /proc、没有根条目 → None
+        assert_eq!(parse_root_mount("proc /proc proc rw 0 0\n"), None);
+        assert_eq!(parse_root_mount(""), None);
+    }
+
+    #[test]
+    fn disk_pressure_and_readonly_show_up_in_plan() {
+        let mut m = disk(4096, 100);
+        m.root_ro = Some(true);
+        let r = plan(&[], &m, &HashMap::new(), 1, 20);
+        assert!(r.lines.iter().any(|l| l.contains("磁盘将满")), "{:?}", r.lines);
+        assert!(r.lines.iter().any(|l| l.contains("已用 97%")), "{:?}", r.lines);
+        assert!(r.lines.iter().any(|l| l.contains("只读挂载")), "{:?}", r.lines);
+        // 只读挂载不等于"空间不够"：报告里两条都要能分开出现
+        let mut ro_only = disk(4096, 2000);
+        ro_only.root_ro = Some(true);
+        let r = plan(&[], &ro_only, &HashMap::new(), 1, 20);
+        assert_eq!(r.lines.len(), 1, "只应报只读：{:?}", r.lines);
+    }
+
+    #[test]
+    fn fmt_size_picks_a_readable_unit() {
+        assert_eq!(fmt_size(0), "0 B");
+        assert_eq!(fmt_size(512), "512 B");
+        assert_eq!(fmt_size(2048), "2 KiB");
+        assert_eq!(fmt_size(3 * 1024 * 1024), "3 MiB");
+        assert_eq!(fmt_size(1536 * 1024 * 1024), "1.5 GiB");
+        assert_eq!(fmt_size(2 * 1024 * 1024 * 1024 * 1024), "2.0 TiB");
     }
 
     #[test]

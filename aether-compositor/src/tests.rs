@@ -1145,6 +1145,24 @@ mod window_mgmt_tests {
         assert!(rx.try_recv().is_err(), "不该发任何 IPC");
     }
 
+    /// Ctrl+Shift+N：新建不需要选中项，默认名就是"新建文件夹"。
+    ///
+    /// `original` 必须是空串 —— 提交时靠它区分"改名"与"新建"两条路；
+    /// 若误填成默认名，回车会走改名分支，去把一个还不存在的目录改名。
+    #[test]
+    fn new_folder_edit_starts_with_the_default_name() {
+        let mut d = files_desk(2);
+        crate::app_files::begin_new_folder(&mut d);
+        let e = d.files_edit.as_ref().expect("应进入编辑态");
+        assert_eq!(e.mode, crate::draw::FileEditMode::NewFolder);
+        assert_eq!(e.text, "新建文件夹");
+        assert!(e.original.is_empty(), "新建没有原名");
+        assert!(crate::app_files::files_edit_active(&d));
+
+        crate::app_files::cancel_file_edit(&mut d);
+        assert!(d.files_edit.is_none(), "Esc 取消后应回到列表");
+    }
+
     /// 切到别的窗口后编辑态必须失效并被收走 ——
     /// 否则回到文件窗口时框里还留着上一次的半个名字。
     #[test]
