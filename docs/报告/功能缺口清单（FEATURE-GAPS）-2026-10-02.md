@@ -589,7 +589,7 @@ M3 才是"能不能长大"（更新、分发、国际化）。§4.2/§4.3 贯穿
 
 **本表共 62 行，按类别数**（由 `scripts/ledger-count-check.py` 按上表实际统计，进 `gates.py` 门禁 ——
 原来自称"由脚本统计"但**仓库里并没有那个脚本**，2026-10-11 把它补上并且真的挂了门禁）：
-✅ 已完成 **45** · 🟡 部分 **4** · ⛔ 阻塞 **1** · 🚫 有意不做 **8** · 📋 待办/已记录 **4**。合计 **62**。
+✅ 已完成 **46** · 🟡 部分 **4** · ⛔ 阻塞 **1** · 🚫 有意不做 **8** · 📋 待办/已记录 **3**。合计 **62**。
 （2026-10-14 纠偏：#43 通知正文多语言 已实现却仍写 📋 → ✅；#49 依赖 CVE 已核对并修掉漏洞 → ✅；
 #33 ISO 已重建**且装机验证四步全过** → ✅。2026-10-15：#46 等宽字体 代码 + 判据 + **ISO 重构建 + guest 实测** → ✅。）
 
@@ -644,7 +644,7 @@ M3 才是"能不能长大"（更新、分发、国际化）。§4.2/§4.3 贯穿
 | 47 | 判据 ⑧ 的已知边界 | 📋 已记录 | 两行**完全合并**时查不到；已用判据 ⑪ 兜住设置窗口这一侧 |
 | 48 | `scale-audit` 规则 ④ | 📋 已记录 | 是唯一噪声规则，**故意只报告不判红** |
 | 49 | 依赖的已知 CVE | ✅ 已完成 | **2026-10-14 核对完成并修掉漏洞**（此前的"离线环境无法核对"**只对构建机成立**：这台开发机可达 crates.io/RustSec）。用官方预编译 `cargo-audit 0.22.2` 扫 1310 条公告 / 154 个依赖 → **1 条真漏洞**：`rustls 0.23.43` · **RUSTSEC-2026-0285**（TLS 1.3 握手跨加密层级，medium 5.3）→ `cargo update -p rustls` 升到 **0.23.46** + `cargo fetch --locked` → 复验 **0 漏洞**、768 项测试全绿。另 2 条 unmaintained 警告（`instant`、`ttf-parser`）**已评估并接受**（换掉等于换字体栈/改依赖链，且"未维护≠有漏洞"；**故意不写进 ignore 名单**，让每次审计都能重新看到）。证据：`docs/证据/依赖CVE（CVE-AUDIT）-2026-10-14.md` + 原始 JSON |
-| 50 | Linux 专属死代码告警 | 📋 已记录 | Windows 上没有 `#[cfg(target_os="linux")]` 的调用点，会误报"未使用"；**这类告警必须人工判断平台**（本会话第 35 条教训） |
+| 50 | **Linux 专属代码没有静态检查**（死代码告警只是症状） | ✅ 已完成 | 2026-12-06 处置：Windows 上整块 `cfg(linux)` 模块不编译，Windows clippy 强制 0 也照不到它们 —— 症状是「函数写了但没接线」，本轮实例就是 `begin_new_folder` / `cancel_file_edit` 从未被调用。清掉 6 个 crate 在 Linux 目标下的 17 条历史 lint（needless_return / is_multiple_of / as_chunks / type_complexity / needless_range_loop / collapsible_match / iter().copied().collect / blocks_in_conditions），并把 `Linux clippy -D warnings` 加进 CI 的 ubuntu job。唯一一处 allow 是 `fbdev_app.rs` 的 blocks_in_conditions（控制中心判定块要同时改 8 个循环局部，提取会触发 too_many_arguments、塞进 else 要改 300 行缩进），原因写在文件头。**边界**：`aetherd` 未覆盖（Windows 上做 Linux 交叉检查需要 ring 的 C 编译器），留作下一步 |
 | 51 | 文档数字门禁的**覆盖缺口**（4 处过期数字逃过判据） | ✅ 已完成 | README:36/:53 的「750 项单测」、INDEX:4 的「45 个 .rs」、收尾报告:20/:139 的 50,528 与 750 —— 正则只认特定写法，第二种写法就静默漂移（附录 GP/GO 的同一类问题）。本批修数字 + 扩覆盖 + 给每条扩展补正向对照；顺带由 `i18n-check.py --selftest` 抓到 `*_EN` 正则只认两段名字的**静默漏检**。见 `更新日志/2026-10-11.md` |
 | 52 | `gates.py --fast` **必然判红** | ✅ 已完成 | `--fast` 只跑子集（14 步），而文档数字判据拿"本次运行步数"比对文档声明的全量步数 → 永不相等。本批：子集模式在 `docs/证据/gate-count.txt` 里带标记，判据据此 `[SKIP] 子集模式`；验收 `python scripts/gates.py --fast` 退出码 0。见 `更新日志/2026-10-11.md` |
 | 53 | **`aetherd` 根本无法为 Linux/musl 编译 → ISO 自 2026-10-03 起构建不出来** | ✅ 已完成 | 2026-10-11 **第一次真正重建镜像**时炸出来，同一根因的两个缺陷：①`aetherd/src/timesync.rs` 用 `libc::clock_gettime/clock_settime/adjtime`，而 `aetherd/Cargo.toml` **没声明 libc**；②同一文件的 `#[cfg(unix)]` 平台函数 `match how` 没覆盖 `Adjustment::Refused`（E0004），且用了 musl 下已废弃的 `libc::time_t`。为什么能藏 8 天：那段代码在 `#[cfg(unix)]` 里，**Windows 构建根本不编译它**；而 `musl-warn-check.py` **特意跳过 aetherd**（ring 需要 musl-gcc）；单测也全跑在 Windows 上 —— 三条判据同时漏掉。修复：补 `[target.'cfg(unix)'.dependencies] libc`、补齐 `Refused` 分支（语义 = 不动时钟）、`as _` 替代废弃别名；**并新增纯静态门禁 `scripts/crate-dep-check.py`（用到就必须声明 + 6 条自检含正向对照）**。见 `更新日志/2026-10-11.md` §十二 |
