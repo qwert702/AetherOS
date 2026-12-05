@@ -1,5 +1,13 @@
 //! framebuffer 主循环（从 main.rs 拆出，2026-10-24；行为不变）。
 
+// 整个文件只有**一处** `blocks_in_conditions`：鼠标按下链路里控制中心的判定块
+// （`} else if { let mut intent = ...; consumed }`）。它必须把"判定"和
+// "执行副作用"放在同一处 —— 副作用要改 `spaces`/`drag`/`resize`/`snap_zone`
+// 等 8 个循环局部，且增删桌面后同一条 if 链后面的分支不应再跑。
+// 提取成函数要传 8 个 `&mut`（触发 too_many_arguments 之后还是得 allow），
+// 把整条链塞进 `else {}` 会改动 300 多行缩进。权衡后只在这一处放行。
+#![allow(clippy::blocks_in_conditions)]
+
 use super::*;
 use crate::app_service::*;
 
@@ -608,16 +616,17 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                             }
                         }
                         // F5：以磁盘为准重读当前目录（外部程序改过文件之后用得上）
-                        5 => {
-                            if files_active(&desktop) {
-                                refresh_current_dir(&mut desktop);
-                                push_toast(
-                                    &mut toast,
-                                    &mut renderer.notifs,
-                                    toast_msg("已刷新", "Refreshed"),
-                                    notifications::Kind::Info,
-                                );
-                            }
+                        //
+                        // 守卫写在模式上而不是内层 `if`：非文件窗口的 F5 什么都不该做，
+                        // 而"什么都不做"不该和"刷新成功"共用一个分支头。
+                        5 if files_active(&desktop) => {
+                            refresh_current_dir(&mut desktop);
+                            push_toast(
+                                &mut toast,
+                                &mut renderer.notifs,
+                                toast_msg("已刷新", "Refreshed"),
+                                notifications::Kind::Info,
+                            );
                         }
                         _ => {}
                     }
@@ -2358,7 +2367,7 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
         if frames == 1 {
             println!("aether-compositor: 已渲染 1 帧");
             tty_log("首帧已写入 /dev/fb0");
-        } else if frames % 100 == 0 {
+        } else if frames.is_multiple_of(100) {
             println!("aether-compositor: 已渲染 {frames} 帧");
         }
         // 帧率：按目标周期**补足**剩余时间，而不是固定睡 100ms。

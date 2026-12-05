@@ -62,16 +62,17 @@ impl Terminal {
         let screen = Screen::new(cols, rows);
         #[cfg(target_os = "linux")]
         {
+            // 这个块在 Linux 目标下就是函数尾表达式（下面的 `not(linux)` 块
+            // 被 cfg 剔除），所以 match 直接给值，不写 `return`；
+            // 两个分支都不再各写一次 return
             match crate::pty::Pty::spawn(cols as u16, rows as u16, cwd) {
-                Ok(p) => {
-                    return Terminal {
-                        screen,
-                        read_buf: Vec::new(),
-                        status: TermStatus::Running,
-                        sel: None,
-                        pty: Some(p),
-                    }
-                }
+                Ok(p) => Terminal {
+                    screen,
+                    read_buf: Vec::new(),
+                    status: TermStatus::Running,
+                    sel: None,
+                    pty: Some(p),
+                },
                 Err(e) => {
                     // 显式降级：PTY 不可用时说清楚原因，而不是给一个永远空白的窗口
                     let mut term = Terminal {
@@ -82,7 +83,7 @@ impl Terminal {
                         pty: None,
                     };
                     term.feed_demo(cwd);
-                    return term;
+                    term
                 }
             }
         }

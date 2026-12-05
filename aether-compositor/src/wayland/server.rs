@@ -84,6 +84,13 @@ mod imp {
         Key { code: u16, pressed: bool },
     }
 
+    /// 输入通道表：连接号 → 该连接线程的收件箱。
+    ///
+    /// 起这个名字不只是为了压掉 clippy 的 type_complexity：同一个类型在
+    /// `WaylandServer`、`accept_loop`、`handle_conn` 三处出现，
+    /// 以后要换成有界通道或别的容器，只改这一行。
+    type Sinks = Arc<Mutex<Vec<(u32, std::sync::mpsc::Sender<Input>)>>>;
+
     /// 监听中的 Wayland 服务端。
     pub struct WaylandServer {
         /// 所有连接的会话快照（渲染主循环按 `revision` 增量读）；`None` = 已断开的空槽
@@ -93,7 +100,7 @@ mod imp {
         /// 连接号分配器（从 1 起，**不复用**：复用了就会把旧窗口认成新客户端的）
         next_conn: Arc<AtomicU32>,
         /// 输入通道：连接号 → 该连接线程的收件箱
-        sinks: Arc<Mutex<Vec<(u32, std::sync::mpsc::Sender<Input>)>>>,
+        sinks: Sinks,
         socket_path: PathBuf,
     }
 
@@ -286,7 +293,7 @@ mod imp {
         slots: Arc<Mutex<Vec<Option<Slot>>>>,
         rev: Arc<AtomicU64>,
         next_conn: Arc<AtomicU32>,
-        sinks: Arc<Mutex<Vec<(u32, std::sync::mpsc::Sender<Input>)>>>,
+        sinks: Sinks,
     ) {
         for stream in listener.incoming() {
             let Ok(stream) = stream else { continue };
@@ -337,7 +344,7 @@ mod imp {
         idx: usize,
         conn: u32,
         rx: std::sync::mpsc::Receiver<Input>,
-        sinks: Arc<Mutex<Vec<(u32, std::sync::mpsc::Sender<Input>)>>>,
+        sinks: Sinks,
     ) {
         use std::os::unix::io::AsRawFd;
         let mut session = Session::new();
@@ -656,7 +663,7 @@ mod imp {
             send_req(&mut s, 4, 0, vec![Arg::NewId(6)], "n");
             send_req(&mut s, DISPLAY_ID, 0, vec![Arg::NewId(7)], "n");
             let done = recv_heads(&mut s, 2);
-            assert!(done.iter().any(|h| *h == (7, 0)), "sync 应回 done：{done:?}");
+            assert!(done.contains(&(7, 0)), "sync 应回 done：{done:?}");
 
             // 5) 合成器推 enter —— 这是"指针能进窗口"的全部含义
             srv.pointer_enter(1, 5, 12.0, 34.0);

@@ -52,7 +52,9 @@ pub(crate) fn palette_pointer_passthrough(ev: &input::UiEvent) -> bool {
 /// 全盘递归搜索要索引与权限模型，是另一个量级；这里不做，也不假装做了。
 #[cfg(target_os = "linux")]
 pub(crate) fn palette_items(desktop: &Desktop) -> Vec<crate::palette::Item> {
-    let apps: Vec<&str> = APP_TITLES.iter().copied().collect();
+    // 直接借数组当切片：`iter().copied().collect()` 会多分配一个 Vec，
+    // 而这里只需要 `&[&str]`（APP_TITLES 是 `[&str; 5]`）
+    let apps: &[&str] = &APP_TITLES;
     let pages: Vec<(&str, &str)> = settings::PAGES
         .iter()
         .map(|p| (p.title, p.title_en))
@@ -62,7 +64,7 @@ pub(crate) fn palette_items(desktop: &Desktop) -> Vec<crate::palette::Item> {
         .iter()
         .map(|e| (e.name.clone(), e.is_dir))
         .collect();
-    crate::palette::build_items(&apps, &pages, &entries)
+    crate::palette::build_items(apps, &pages, &entries)
 }
 
 /// 执行面板选中项。

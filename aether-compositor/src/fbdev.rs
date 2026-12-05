@@ -452,8 +452,8 @@ impl Fbdev {
 
         // 逐脏行 seek + write
         use std::io::{Seek, SeekFrom, Write};
-        for row in 0..fh {
-            if !touched[row] {
+        for (row, dirty) in touched.iter().enumerate() {
+            if !*dirty {
                 continue;
             }
             let _ = self.file.seek(SeekFrom::Start((row * stride) as u64));

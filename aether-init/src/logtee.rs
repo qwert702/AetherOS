@@ -151,15 +151,17 @@ fn open_append_no_follow(path: &str) -> Option<std::fs::File> {
 /// 非 unix 平台不会调用它（`ensure_log_dir` 里是 `#[cfg(unix)]`），故允许 dead_code。
 #[cfg_attr(not(unix), allow(dead_code))]
 fn set_dir_mode_no_follow(path: &str, mode: u32) -> std::io::Result<()> {
+    // `return` 提在块外：块后面还有两个 `#[cfg]` 分支块，本块不是函数尾部，
+    // 所以 return 必需，但写在块里会让它看起来像可省的（clippy unneeded_return）
     #[cfg(target_os = "linux")]
-    {
+    return {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let dir = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
             .open(path)?;
-        return dir.set_permissions(std::fs::Permissions::from_mode(mode));
-    }
+        dir.set_permissions(std::fs::Permissions::from_mode(mode))
+    };
     #[cfg(all(unix, not(target_os = "linux")))]
     {
         use std::os::unix::fs::PermissionsExt;

@@ -184,3 +184,26 @@ jobs:
             done
             exit 1
           fi
+
+      # Linux 专用代码（整块 `#[cfg(target_os = "linux")]` 的模块）在 Windows 上
+      # 根本不编译，而 Windows clippy 是强制 0 的 —— 于是「函数写了但没接线」
+      # 这类问题只有 Linux clippy 看得见。2026-12-06 就是这样才发现
+      # `begin_new_folder` / `cancel_file_edit` 从来没人调用（fbdev_app 里另写了一遍）。
+      #
+      # 只覆盖 6 个「本地也能复现」的 crate：`aetherd` 在 Windows 上做 Linux 目标的
+      # 交叉检查需要 ring 的 C 编译器，本地跑不了，留作下一步（台账已记录）。
+      - name: Linux clippy（-D warnings）
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          RUSTUP_TOOLCHAIN: ${{ matrix.rust_toolchain }}
+        run: |
+          set -o pipefail
+          if ! cargo clippy --locked -p aether-compositor -p aether-ops \
+              -p aether-ipc -p aether-install -p aether-init -p aether-shell \
+              --all-targets -- -D warnings 2>&1 | tee clippy.log; then
+            grep -E "^error|^warning" clippy.log | tail -n 40 | while IFS= read -r line; do
+              echo "::error title=clippy::$line"
+            done
+            exit 1
+          fi

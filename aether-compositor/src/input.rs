@@ -303,7 +303,10 @@ pub fn spawn(tx: Sender<UiEvent>) {
                 match d.file.read(&mut buf) {
                     Ok(n) if n >= 24 => {
                         traffic = true;
-                        for chunk in buf[..n / 24 * 24].chunks_exact(24) {
+                        // `as_chunks::<24>()` 直接给出 `&[[u8; 24]]`：固定 24 字节的
+                        // 事件结构，长度判断在上面 `n >= 24` 已经做过，剩下的尾巴由
+                        // `.0` 之外的 `.1` 承担（这里不要它）
+                        for chunk in buf[..n / 24 * 24].as_chunks::<24>().0 {
                             let raw = RawEvent {
                                 type_: u16::from_le_bytes([chunk[16], chunk[17]]),
                                 code: u16::from_le_bytes([chunk[18], chunk[19]]),
@@ -314,7 +317,7 @@ pub fn spawn(tx: Sender<UiEvent>) {
                             // 遥测：串口能看出"事件到底有没有进来"（2026-10-17 鼠标不动排查）
                             if raw.type_ == EV_REL {
                                 rel_seen += 1;
-                                if rel_seen <= 3 || rel_seen % 200 == 0 {
+                                if rel_seen <= 3 || rel_seen.is_multiple_of(200) {
                                     eprintln!(
                                         "[input] REL code={} value={}（累计 {rel_seen} 次）",
                                         raw.code, raw.value
@@ -326,7 +329,7 @@ pub fn spawn(tx: Sender<UiEvent>) {
                                 if let Some(range) = d.abs {
                                     if let Some(ui) = abs_states[di].feed(raw.code, raw.value, range) {
                                         abs_seen += 1;
-                                        if abs_seen <= 3 || abs_seen % 200 == 0 {
+                                        if abs_seen <= 3 || abs_seen.is_multiple_of(200) {
                                             eprintln!(
                                                 "[input] ABS {}（量程 {}..{} × {}..{}，累计 {abs_seen} 次）",
                                                 match ui {

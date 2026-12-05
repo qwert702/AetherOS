@@ -178,20 +178,20 @@ impl IpcStream {
             if std::env::var(AETHER_IPC_TCP_ENV).map(|v| v == "1").unwrap_or(false) {
                 return Self::connect_tcp(connect_timeout);
             }
+            // Linux 目标下这个块就是函数尾表达式（下面的 `not(unix)` 块被 cfg
+            // 剔除），所以 match 直接给值；两个分支不再各写一次 return
             match std::os::unix::net::UnixStream::connect(AETHERD_SOCKET) {
-                Ok(s) => return Ok(IpcStream::Unix(s)),
+                Ok(s) => Ok(IpcStream::Unix(s)),
                 // **不回退到 TCP**：socket 不在 = aetherd 没在跑。此时回退 TCP 只会
                 // 把密钥交给"抢到他端口"的进程，正是 M-17 要堵的路。
-                Err(e) => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::NotConnected,
-                        if crate::i18n::is_en() {
-                            format!("Cannot reach aetherd ({AETHERD_SOCKET}: {e})")
-                        } else {
-                            format!("连接 aetherd 失败（{AETHERD_SOCKET}: {e}）")
-                        },
-                    ))
-                }
+                Err(e) => Err(std::io::Error::new(
+                    std::io::ErrorKind::NotConnected,
+                    if crate::i18n::is_en() {
+                        format!("Cannot reach aetherd ({AETHERD_SOCKET}: {e})")
+                    } else {
+                        format!("连接 aetherd 失败（{AETHERD_SOCKET}: {e}）")
+                    },
+                )),
             }
         }
         #[cfg(not(unix))]
