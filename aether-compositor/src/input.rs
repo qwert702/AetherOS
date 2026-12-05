@@ -98,6 +98,11 @@ pub enum UiEvent {
     /// 2026-09-29 P1 新增：此前**完全没有滚轮映射**，任何超出可视区的列表都只能靠
     /// 翻页键。设置中心那种长面板必须有滚轮，否则只能一页页翻。
     Wheel { dy: i32 },
+    /// 功能键（F1–F12 的编号）。
+    ///
+    /// 独立变体而不是塞进 `Nav`：功能键在语义上不是"在列表里移动"，
+    /// 归进导航会让 `dispatch_nav` 里堆满与导航无关的分支。
+    Func(u8),
     /// 原始按键（evdev keycode 的按下/松开）。
     ///
     /// **为什么要有它**：上面那些 `Char` / `Ctrl` / `Nav` 是"给合成器自己用的
@@ -162,6 +167,13 @@ const KEY_END: u16 = 107;
 const KEY_DOWN: u16 = 108;
 const KEY_PAGEDOWN: u16 = 109;
 const KEY_DELETE: u16 = 111;
+/// 功能键（linux/input.h：F1=59 … F12=88）。
+///
+/// 只映射**有消费方**的那两个：F2 重命名、F5 刷新目录。
+/// 其余功能键刻意不映射 —— 产生一个没人处理的事件，表现就是"按了没反应"，
+/// 比"这个键没有定义"更难排查。
+const KEY_F2: u16 = 60;
+const KEY_F5: u16 = 63;
 
 /// 启动输入采集线程：持续打开 /dev/input/event* 并把事件送上通道。
 /// `Super+键` 的意图。**纯数据**，由 [`super_intent`] 产出、由主循环执行。
@@ -523,6 +535,10 @@ fn translate_inner(raw: &RawEvent, mods: &mut Mods) -> Vec<UiEvent> {
             if raw.value == 0 {
                 return vec![];
             }
+            // 功能键：与字符无关，先判掉（只认有消费方的 F2 / F5）
+            if let Some(n) = func_key(raw.code) {
+                return vec![UiEvent::Func(n)];
+            }
             // 导航键：与字符无关，先判掉
             if let Some(nav) = nav_key(raw.code) {
                 return vec![UiEvent::Nav(nav)];
@@ -578,6 +594,14 @@ fn translate_inner(raw: &RawEvent, mods: &mut Mods) -> Vec<UiEvent> {
         },
         _ => vec![],
     }
+}
+
+fn func_key(code: u16) -> Option<u8> {
+    Some(match code {
+        KEY_F2 => 2,
+        KEY_F5 => 5,
+        _ => return None,
+    })
 }
 
 fn nav_key(code: u16) -> Option<NavKey> {

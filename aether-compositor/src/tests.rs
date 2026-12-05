@@ -399,7 +399,7 @@ mod window_mgmt_tests {
             clipboard: String::new(),
             sidebar: sidebar_targets(),
             dir_error: None,
-            file_clip: None,
+            file_clip: None, files_edit: None,
             screen: (1280, 760),
         }
     }
@@ -1097,6 +1097,68 @@ mod window_mgmt_tests {
             matches!(apply_ctrl(&mut d, 'q', false), CtrlOutcome::Nothing),
             "未绑定的组合键不应有副作用"
         );
+    }
+
+    /// A5 收尾：F2 的编辑态必须从"选中的那一项"起手。
+    ///
+    /// 没有选中时**什么都不发生** —— 开一个空框只会让用户猜自己在改谁，
+    /// 而回车之后发的 `file_rename` 会带着一个空名字去做白名单校验。
+    #[test]
+    fn rename_edit_starts_from_the_selected_entry() {
+        let mut d = files_desk(3);
+        assert!(crate::app_files::begin_rename(&mut d).is_none());
+        assert!(d.files_edit.is_none(), "没有选中项时不应进入编辑态");
+
+        d.selected = Some(1);
+        assert!(crate::app_files::begin_rename(&mut d).is_none());
+        let e = d.files_edit.as_ref().expect("应进入编辑态");
+        assert_eq!(e.text, "e1", "输入框的初始值就是原名（不改就等于没改）");
+        assert_eq!(e.original, "e1");
+        assert_eq!(e.mode, crate::draw::FileEditMode::Rename);
+    }
+
+    /// 非法名字**保留编辑态**：关掉框等于把刚打的字扔了。
+    #[test]
+    fn invalid_rename_keeps_the_edit_open() {
+        let (tx, _rx) = std::sync::mpsc::channel::<AiEvent>();
+        let mut d = files_desk(2);
+        d.selected = Some(0);
+        crate::app_files::begin_rename(&mut d);
+        if let Some(e) = d.files_edit.as_mut() {
+            e.text = "a/b".into();
+        }
+        let msg = crate::app_files::commit_file_edit(&mut d, &tx);
+        assert!(msg.is_some(), "非法名字必须给用户一个说法");
+        assert!(d.files_edit.is_some(), "非法名字必须保留编辑态");
+    }
+
+    /// 名字没改就回车：关掉编辑态，且**不发请求**（发出去只会得到"目标已存在"）。
+    #[test]
+    fn unchanged_rename_closes_without_a_request() {
+        let (tx, rx) = std::sync::mpsc::channel::<AiEvent>();
+        let mut d = files_desk(2);
+        d.selected = Some(0);
+        crate::app_files::begin_rename(&mut d);
+        let msg = crate::app_files::commit_file_edit(&mut d, &tx);
+        assert!(msg.is_some(), "应告诉用户名字没有变化");
+        assert!(d.files_edit.is_none(), "编辑态应关闭");
+        assert!(rx.try_recv().is_err(), "不该发任何 IPC");
+    }
+
+    /// 切到别的窗口后编辑态必须失效并被收走 ——
+    /// 否则回到文件窗口时框里还留着上一次的半个名字。
+    #[test]
+    fn switching_away_drops_the_file_edit() {
+        let mut d = files_desk(2);
+        d.selected = Some(0);
+        crate::app_files::begin_rename(&mut d);
+        assert!(crate::app_files::files_edit_active(&d));
+
+        d.wins.push(mkwin("终端", WinKind::Terminal));
+        d.active = d.wins.len() - 1;
+        assert!(!crate::app_files::files_edit_active(&d), "终端里不该吃文件编辑的键");
+        crate::app_files::tidy_file_edit(&mut d);
+        assert!(d.files_edit.is_none(), "切走后必须收走编辑态");
     }
 }
 

@@ -592,7 +592,51 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                         input::SuperIntent::Ignore => {}
                     }
                 }
+                input::UiEvent::Func(n) => {
+                    // 编辑态里功能键不做事：F2 再按一次会"把正在改的名字重置成原名"，
+                    // 那是丢用户输入的行为。先让它无效。
+                    if files_edit_active(&desktop) {
+                        continue;
+                    }
+                    match n {
+                        // F2：重命名选中项
+                        2 => {
+                            if files_active(&desktop) {
+                                if let Some(msg) = begin_rename(&mut desktop) {
+                                    push_toast(&mut toast, &mut renderer.notifs, msg, notifications::Kind::Info);
+                                }
+                            }
+                        }
+                        // F5：以磁盘为准重读当前目录（外部程序改过文件之后用得上）
+                        5 => {
+                            if files_active(&desktop) {
+                                refresh_current_dir(&mut desktop);
+                                push_toast(
+                                    &mut toast,
+                                    &mut renderer.notifs,
+                                    toast_msg("已刷新", "Refreshed"),
+                                    notifications::Kind::Info,
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 input::UiEvent::Char(c) => {
+                    // A5 收尾：文件窗口的编辑框**独占**字符。否则在这里打的字
+                    // 会进入 AI 指令条，回车就把它发给模型了 —— 用户以为在改名。
+                    tidy_file_edit(&mut desktop);
+                    if files_edit_active(&desktop) {
+                        if !c.is_control() {
+                            if let Some(edit) = desktop.files_edit.as_mut() {
+                                // 120 是屏幕上一行放得下的量级；再长也读不出来了
+                                if edit.text.chars().count() < 120 {
+                                    edit.text.push(c);
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     // Ctrl+Space 在 evdev 侧通常落成 NUL —— 用它当中英切换键。
                     // 换成显式的 UiEvent 变体更好，但那要改 input.rs 的采集层；
                     // 这里特判的代价小得多，且行为可预期。
@@ -643,6 +687,14 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                     }
                 }
                 input::UiEvent::Backspace => {
+                    // A5 收尾：编辑框优先吃掉退格（与口令框同一条规矩）
+                    tidy_file_edit(&mut desktop);
+                    if files_edit_active(&desktop) {
+                        if let Some(edit) = desktop.files_edit.as_mut() {
+                            edit.text.pop();
+                        }
+                        continue;
+                    }
                     // §2.3：口令框优先吃掉退格（`continue` 回到事件循环，不再落到下面的分支）
                     if renderer.pass_form.old.editing
                         || renderer.pass_form.new.editing
@@ -668,6 +720,13 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                     }
                 }
                 input::UiEvent::Escape => {
+                    // A5 收尾：编辑框的 Esc = 取消。**先于**别的浮层处理 ——
+                    // 正在改名时按 Esc，用户要取消的是改名，不是顺手把确认卡片拒了。
+                    tidy_file_edit(&mut desktop);
+                    if files_edit_active(&desktop) {
+                        desktop.files_edit = None;
+                        continue;
+                    }
                     // §5.2：搜索框编辑时，Esc **先清搜索词**；已经是空的才退出编辑态
                     //（与主流搜索框一致：一次 Esc 清词、再一次退出）
                     if renderer.audit_editing {
@@ -715,6 +774,16 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                     }
                 }
                 input::UiEvent::Ctrl(c, shift) => {
+                    // A5 收尾：`Ctrl+Shift+N` 新建文件夹。放在最前面，且只在
+                    // 文件管理器的活动窗口上生效（终端里的 Ctrl+N 是"下一个历史"）。
+                    if c == 'n' && shift && files_active(&desktop) {
+                        desktop.files_edit = Some(draw::FileEdit {
+                            mode: draw::FileEditMode::NewFolder,
+                            text: "新建文件夹".to_string(),
+                            original: String::new(),
+                        });
+                        continue;
+                    }
                     // A5：文件管理器的复制/剪切/粘贴。**必须在其它 Ctrl 处理之前**，
                     // 且只在活动窗口是文件管理器时接管（`file_clip_key` 自己判断）——
                     // 否则终端里的 Ctrl+C（中断）会被抢走。
@@ -795,6 +864,15 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                     }
                 }
                 input::UiEvent::Enter => {
+                    // A5 收尾：文件编辑框的回车 = 提交。必须在指令条之前 ——
+                    // 否则改名会变成"把新名字发给 AI"。
+                    tidy_file_edit(&mut desktop);
+                    if files_edit_active(&desktop) {
+                        if let Some(msg) = commit_file_edit(&mut desktop, &ai_tx) {
+                            push_toast(&mut toast, &mut renderer.notifs, msg, notifications::Kind::Info);
+                        }
+                        continue;
+                    }
                     // §2.3：口令框编辑中 —— 回车是"下一个框"，到最后一个框才提交。
                     // （`UiEvent` 里本来没有 Tab 变体，用回车走完三个框最省事。）
                     if renderer.pass_form.old.editing

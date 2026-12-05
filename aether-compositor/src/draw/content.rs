@@ -583,12 +583,29 @@ pub fn draw_files_content(
             .filter(|s| !s.is_empty())
             .unwrap_or(if crate::i18n::is_en() { "Files" } else { "文件" })
             .to_string();
-        let tw = tr.measure_bold(&folder, font::BODY);
+        // 编辑态（F2 / Ctrl+Shift+N）：标题位置换成"动作：正在输入的名字"。
+        // 选标题栏而不是浮层：它就在窗口最上面一行，不遮内容，也不需要
+        // 额外的命中区与光标绘制 —— 代价是看不见输入光标，如实记在这里。
+        let (title_text, title_color) = match fv.edit {
+            Some(e) => {
+                let verb = match e.mode {
+                    crate::draw::desk::FileEditMode::Rename => {
+                        crate::i18n::pick(lang, "重命名", "Rename")
+                    }
+                    crate::draw::desk::FileEditMode::NewFolder => {
+                        crate::i18n::pick(lang, "新建文件夹", "New folder")
+                    }
+                };
+                (format!("{verb}：{}", e.text), color::accent())
+            }
+            None => (folder, color::text()),
+        };
+        let tw = tr.measure_bold(&title_text, font::BODY);
         let title_x = (pane_x as f32 + ((r.w - sidebar_w) as f32 - tw) / 2.0).max((pane_x + 64) as f32);
         tr.draw_bold(
             buf, w, h, title_x,
             tr.vcenter(toolbar.y as f32, toolbar.h as f32, font::BODY),
-            &folder, font::BODY, color::text(), 0.92,
+            &title_text, font::BODY, title_color, 0.92,
         );
 
         // 搜索框：Finder 工具栏右端。没有输入逻辑时只做视觉锚点，不抢内容区。

@@ -305,6 +305,146 @@ pub(crate) fn refresh_current_dir(desktop: &mut Desktop) {
     sync_files_title(desktop);
 }
 
+/// 活动窗口是不是"正在用的文件管理器"（编辑态与 F2/F5 的前提）。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn files_active(desktop: &Desktop) -> bool {
+    desktop
+        .wins
+        .get(desktop.active)
+        .is_some_and(|w| w.kind == draw::WinKind::Files && !is_minimized(w))
+}
+
+/// 编辑态此刻是否真的该吃键盘。
+///
+/// 两个条件都要：有编辑态，且活动窗口仍是文件管理器。用户切到终端后
+/// 编辑框还挂着，字符就会进一个看不见的框 —— 那条路必须在入口就掐掉。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn files_edit_active(desktop: &Desktop) -> bool {
+    desktop.files_edit.is_some() && files_active(desktop)
+}
+
+/// 活动窗口已经换掉时把编辑态收走（每帧或每次按键调一次）。
+///
+/// 留着它的后果不是"看起来没清"，而是**下一次切回文件窗口时输入框里还有
+/// 上一次的半个名字** —— 用户会以为那是自己刚打的。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn tidy_file_edit(desktop: &mut Desktop) {
+    if desktop.files_edit.is_some() && !files_active(desktop) {
+        desktop.files_edit = None;
+    }
+}
+
+/// 文件名的合法性（纯函数，测试直接打它）。
+///
+/// 只挡**一定不对**的输入，不替用户做风格判断：
+/// 空名、`.`/`..`（会把条目指到目录自己或上级）、含路径分隔符（= 试图写到别的目录，
+/// 那条路必须走 `file_rename` 的 `to` 参数而不是"名字"）、含 NUL（无法进文件名）。
+///
+/// 长度上限 255 字节是 ext4/xfs 的通用限制；超了文件系统会报一个 errno，
+/// 用户看到的是 "File name too long" —— 这里先说清楚。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn valid_name(name: &str) -> Result<(), &'static str> {
+    if name.is_empty() {
+        return Err("名字不能为空");
+    }
+    if name == "." || name == ".." {
+        return Err("不能叫 . 或 ..（那是指向目录自己/上级）");
+    }
+    if name.contains('/') || name.contains('\\') {
+        return Err("名字里不能含路径分隔符");
+    }
+    if name.contains('\0') {
+        return Err("名字里不能含 NUL 字符");
+    }
+    if name.len() > 255 {
+        return Err("名字太长（上限 255 字节）");
+    }
+    Ok(())
+}
+
+/// F2：进入"重命名选中项"的编辑态。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn begin_rename(desktop: &mut Desktop) -> Option<ToastMsg> {
+    let i = desktop.selected?;
+    let e = desktop.entries.get(i)?.clone();
+    desktop.files_edit = Some(draw::FileEdit {
+        mode: draw::FileEditMode::Rename,
+        text: e.name.clone(),
+        original: e.name,
+    });
+    None
+}
+
+/// Ctrl+Shift+N：进入"新建文件夹"的编辑态（默认名与主流文件管理器一致）。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn begin_new_folder(desktop: &mut Desktop) -> Option<ToastMsg> {
+    desktop.files_edit = Some(draw::FileEdit {
+        mode: draw::FileEditMode::NewFolder,
+        text: "新建文件夹".to_string(),
+        original: String::new(),
+    });
+    None
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn cancel_file_edit(desktop: &mut Desktop) {
+    desktop.files_edit = None;
+}
+
+/// 提交编辑态。
+///
+/// 返回 `Some` = 已经给了用户一个说法（拒绝原因或"请求已发出"）；
+/// 名字不合法时**保留编辑态**，让用户改 —— 关掉输入框等于把刚打的字扔了。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn commit_file_edit(
+    desktop: &mut Desktop,
+    tx: &mpsc::Sender<AiEvent>,
+) -> Option<ToastMsg> {
+    let edit = desktop.files_edit.clone()?;
+    let name = edit.text.trim().to_string();
+    if let Err(why) = valid_name(&name) {
+        return Some(ToastMsg::new(why.to_string(), "Invalid name"));
+    }
+    match edit.mode {
+        draw::FileEditMode::Rename => {
+            if name == edit.original {
+                // 名字没改：不发请求（发出去只会得到"目标已存在"这种像出错的回执）
+                desktop.files_edit = None;
+                return Some(ToastMsg::new("名字没有变化", "Name unchanged"));
+            }
+            let from = draw::join_path(&desktop.cwd, &edit.original);
+            let to = draw::join_path(&desktop.cwd, &name);
+            let _ = send_tool_call(
+                "file_rename".to_string(),
+                serde_json::json!({ "from": from, "to": to }),
+                None,
+                ConfirmOrigin::Files,
+                tx,
+            );
+            desktop.files_edit = None;
+            Some(ToastMsg::new(
+                format!("请求重命名为「{name}」…"),
+                format!("Rename to \"{name}\"…"),
+            ))
+        }
+        draw::FileEditMode::NewFolder => {
+            let path = draw::join_path(&desktop.cwd, &name);
+            let _ = send_tool_call(
+                "dir_create".to_string(),
+                serde_json::json!({ "path": path }),
+                None,
+                ConfirmOrigin::Files,
+                tx,
+            );
+            desktop.files_edit = None;
+            Some(ToastMsg::new(
+                format!("请求新建文件夹「{name}」…"),
+                format!("Create folder \"{name}\"…"),
+            ))
+        }
+    }
+}
+
 /// 侧栏"位置"列表：只列**真实存在**的目录，不存在的不显示（而不是画一个点了没反应的项）。
 pub(crate) fn sidebar_targets() -> Vec<(String, String)> {
     let home = draw::default_cwd();
@@ -419,5 +559,39 @@ pub(crate) fn open_entry(desktop: &mut Desktop, idx: usize) -> Option<ToastMsg> 
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valid_name;
+
+    #[test]
+    fn valid_name_accepts_ordinary_names() {
+        for ok in ["foo.txt", "新建文件夹", ".bashrc", "a b", "报告-2026.pdf"] {
+            assert!(valid_name(ok).is_ok(), "{ok} 应被接受");
+        }
+    }
+
+    /// 这四类都必须拒绝：它们不是"风格问题"，是**语义错**。
+    ///
+    /// - 空名：无法创建；
+    /// - `.` / `..`：指向目录自己/上级 —— 拿它去 `join` 会得到意外的目标；
+    /// - 含 `/` `\`：用户以为是"改名"，实际是在表达"移到别的目录"，
+    ///   那条路必须走 `file_rename` 的 `to`，而不是一个假名字；
+    /// - 含 NUL：进不了文件名。
+    #[test]
+    fn valid_name_rejects_semantically_wrong_names() {
+        for bad in ["", ".", "..", "a/b", "a\\b", "a\0b"] {
+            assert!(valid_name(bad).is_err(), "{bad:?} 应被拒绝");
+        }
+    }
+
+    #[test]
+    fn valid_name_rejects_too_long() {
+        let long = "a".repeat(256);
+        assert!(valid_name(&long).is_err());
+        let ok = "a".repeat(255);
+        assert!(valid_name(&ok).is_ok(), "255 字节是上限内的合法值");
     }
 }

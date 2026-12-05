@@ -151,6 +151,22 @@ pub fn registry() -> Vec<Tool> {
             sensitive_output: false,
         },
         Tool {
+            name: "dir_create",
+            description: "新建一个文件夹（父目录必须已存在）。已存在时拒绝，不覆盖。",
+            level: Level::L2,
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "要创建的文件夹路径（必须带名字，不是父目录）"}
+                },
+                "required": ["path"]
+            }),
+            run: tool_dir_create,
+            consequence: "在目标位置创建一个空文件夹；目标已存在则拒绝；父目录不存在则拒绝（不会递归补建）",
+            echo_field: None,
+            sensitive_output: false,
+        },
+        Tool {
             name: "trash_list",
             description: "列出回收站内容（条目名、原路径、大小）。删除后想找回东西时先用它。",
             level: Level::L0,
@@ -1005,6 +1021,32 @@ fn tool_file_delete(args: &Value, _ctx: &mut ToolCtx) -> Result<String> {
 }
 
 /// 重命名 / 移动（L2）。源与目标都必须在可写白名单内。
+/// 新建文件夹（L2）。
+///
+/// 与 `file_write` 的区别：不写任何内容，只建一个条目，所以不存在"部分写入"
+/// 的问题；权限判定与 `file_rename` 的**目标侧**完全一样（`resolve_writable`
+/// 会规范父目录再拼名字，不存在时也能判定）。
+///
+/// 两条拒绝：
+/// ① 已存在 → 拒绝。`create_dir` 本来就会失败，但错误信息是"File exists"，
+///    用户看到的是系统级噪音；这里给一句能读懂的话。
+/// ② 父目录不可访问 → 由 `resolve_writable` 拦住（它对不存在的目标会先
+///    `canonicalize` 父目录），错误里写明是哪一层。**不用 `create_dir_all`**：
+///    后者会在路径拼错时悄悄补建一串目录，用户以为"建在了当前目录"，
+///    实际建到了别处 —— 这种"成功但不对"比失败更难发现。
+fn tool_dir_create(args: &Value, _ctx: &mut ToolCtx) -> Result<String> {
+    let Some(path) = args.get("path").and_then(|v| v.as_str()) else {
+        bail!("缺少 path 参数");
+    };
+    let dir = resolve_writable(path)?;
+    if dir.exists() {
+        bail!("目标已存在，拒绝创建: {}", dir.display());
+    }
+    std::fs::create_dir(&dir)
+        .with_context(|| format!("创建文件夹失败: {}", dir.display()))?;
+    Ok(format!("已创建文件夹: {}", dir.display()))
+}
+
 fn tool_file_rename(args: &Value, _ctx: &mut ToolCtx) -> Result<String> {
     let Some(from) = args.get("from").and_then(|v| v.as_str()) else {
         bail!("缺少 from 参数");
@@ -1398,7 +1440,7 @@ mod tests {
     #[test]
     fn every_tool_is_classified_for_trusted_channel() {
         const NOT_TRUSTED: &[&str] = &[
-            "file_write", "file_delete", "file_rename", "file_copy", "trash_list", "trash_restore",
+            "file_write", "file_delete", "file_rename", "file_copy", "dir_create", "trash_list", "trash_restore",
             "sys_info", "sys_probe", "desktop", "install_disk", "fetch_url",
             "app_list", "app_install", "app_remove",
         ];
@@ -1986,7 +2028,7 @@ mod tests {
     #[test]
     fn write_tools_are_l2_and_not_sensitive_output() {
         let reg = registry();
-        for name in ["file_write", "file_delete", "file_rename", "file_copy", "trash_restore"] {
+        for name in ["file_write", "file_delete", "file_rename", "file_copy", "dir_create", "trash_restore"] {
             let t = reg
                 .iter()
                 .find(|t| t.name == name)
@@ -2007,6 +2049,7 @@ mod tests {
             ("file_delete", serde_json::json!({"path": "C:/Temp/x.txt"})),
             ("file_rename", serde_json::json!({"from": "C:/Temp/a", "to": "C:/Temp/b"})),
             ("file_copy", serde_json::json!({"from": "C:/Temp/a", "to": "C:/Temp/b"})),
+            ("dir_create", serde_json::json!({"path": "C:/Temp/newdir"})),
         ];
         for (name, args) in cases {
             let out = execute(&gate(), &mut ctx, name, &args, false)
@@ -2037,6 +2080,7 @@ mod tests {
             ("file_delete", serde_json::json!({"path": outside})),
             ("file_rename", serde_json::json!({"from": outside, "to": inside})),
             ("file_copy", serde_json::json!({"from": outside, "to": inside})),
+            ("dir_create", serde_json::json!({"path": outside})),
         ] {
             let r = execute(&gate(), &mut ctx, tool, &args, true);
             let err = r
@@ -2268,6 +2312,88 @@ mod tests {
         let ExecOutcome::Done(msg) = out else { panic!("应返回 Done") };
         assert!(msg.contains("跳过 1 个"), "应报跳过 1 个链接，实得: {msg}");
         assert!(!dir.join("dst").join("escape").exists(), "链接不能被复制成实体文件");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 新建文件夹：真的建出目录，且返回的路径是规范化后的。
+    #[test]
+    fn dir_create_creates_folder() {
+        let dir = std::env::temp_dir().join("aether_dir_create_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        let target = dir.join("新建文件夹");
+
+        let mut ctx = ToolCtx::default();
+        let out = execute(
+            &gate(),
+            &mut ctx,
+            "dir_create",
+            &serde_json::json!({"path": target.to_string_lossy()}),
+            true,
+        )
+        .expect("新建文件夹应成功");
+        let ExecOutcome::Done(msg) = out else { panic!("应返回 Done") };
+        assert!(msg.contains("已创建文件夹"), "实得: {msg}");
+        assert!(target.is_dir(), "目录必须真的存在");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 已存在 → 拒绝，且**不把已有目录的内容当自己的**（这条只是确认没被删）。
+    #[test]
+    fn dir_create_refuses_existing() {
+        let dir = std::env::temp_dir().join("aether_dir_create_exist_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let target = dir.join("已有目录");
+        std::fs::create_dir_all(&target).expect("建已存在目录");
+        std::fs::write(target.join("keep.txt"), b"keep").unwrap();
+
+        let mut ctx = ToolCtx::default();
+        let err = execute(
+            &gate(),
+            &mut ctx,
+            "dir_create",
+            &serde_json::json!({"path": target.to_string_lossy()}),
+            true,
+        )
+        .expect_err("已存在应被拒绝")
+        .to_string();
+        assert!(err.contains("已存在"), "错误应说清原因，实得: {err}");
+        assert_eq!(
+            std::fs::read(target.join("keep.txt")).unwrap(),
+            b"keep",
+            "拒绝时不得动已有目录里的东西"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 父目录不可访问 → 拒绝（**不递归补建**）。
+    ///
+    /// 这是"成功但不对"的典型：`create_dir_all` 会把拼错的路径补成一串目录，
+    /// 用户以为建在当前目录，实际建到了别处，而且从界面上看不出来。
+    /// 拒绝发生在 `resolve_writable`（它要先 canonicalize 父目录），
+    /// 所以断言的是"错误里点明父目录"，而不是某一句固定文案。
+    #[test]
+    fn dir_create_refuses_missing_parent() {
+        let dir = std::env::temp_dir().join("aether_dir_create_parent_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        let target = dir.join("no-such-parent").join("child");
+
+        let mut ctx = ToolCtx::default();
+        let err = execute(
+            &gate(),
+            &mut ctx,
+            "dir_create",
+            &serde_json::json!({"path": target.to_string_lossy()}),
+            true,
+        )
+        .expect_err("父目录不存在应被拒绝")
+        .to_string();
+        assert!(err.contains("父目录"), "实得: {err}");
+        assert!(!dir.join("no-such-parent").exists(), "不得递归补建父目录");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

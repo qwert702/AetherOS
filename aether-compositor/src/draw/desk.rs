@@ -15,6 +15,8 @@ pub struct FileView<'a> {
     pub scroll: usize,
     /// 侧栏"位置"列表（(显示名, 路径)）
     pub sidebar: &'a [(String, String)],
+    /// 正在编辑的名字（F2 改名 / Ctrl+Shift+N 新建）。有值时工具栏显示它。
+    pub edit: Option<&'a FileEdit>,
 }
 
 /// 文件管理器的"复制/剪切登记"（A5）。
@@ -26,6 +28,29 @@ pub struct FileClip {
     pub name: String,
     /// true = 剪切（粘贴 = 移动，源消失）；false = 复制（源保留）
     pub cut: bool,
+}
+
+/// 文件管理器的编辑态（A5 收尾，2026-12-05）：F2 改名 / Ctrl+Shift+N 新建。
+///
+/// **为什么不复用 AI 指令条的输入**：那条输入按回车是发给 AI 的。如果在文件
+/// 窗口里让用户往同一条里打字，回车会把"foo.txt"发给模型 —— 用户以为在改名。
+/// 所以编辑态是独立的一份文本，回车走"提交文件操作"。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileEdit {
+    pub mode: FileEditMode,
+    /// 正在编辑的名字（不含目录）
+    pub text: String,
+    /// 改名时被改的原名（用于算目标路径、以及"没改就不发请求"）
+    pub original: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub enum FileEditMode {
+    /// F2：重命名选中的条目
+    Rename,
+    /// Ctrl+Shift+N：在当前目录新建文件夹
+    NewFolder,
 }
 
 /// 桌面状态：窗口列表（含 z 序）与当前布局。
@@ -56,6 +81,10 @@ pub struct Desktop {
     /// 粘到别处是"粘贴文本"。文件操作需要知道**是复制还是剪切** ——
     /// 剪切的粘贴成功后源要被移走，复制不。混成一个字符串就只能靠猜。
     pub file_clip: Option<FileClip>,
+    /// 文件管理器的编辑态（F2 改名 / Ctrl+Shift+N 新建）。
+    ///
+    /// 有值时**键盘归它**：字符进 `text`，回车提交、Esc 取消。
+    pub files_edit: Option<FileEdit>,
     /// 当前绘制目标的像素尺寸。窗口按它做**可用区域夹取**：
     /// 设置中心在 100% 下是 720×552，但 150% 下会变成 1080×828，
     /// 不夹就会伸出屏幕右下角（侧栏最后一页与正文都被切掉）。

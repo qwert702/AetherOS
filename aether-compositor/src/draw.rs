@@ -496,6 +496,7 @@ impl Renderer {
             error: desktop.dir_error.as_deref(),
             scroll: desktop.scroll,
             sidebar: &desktop.sidebar,
+            edit: desktop.files_edit.as_ref(),
         };
         self.file_cells.clear();
         self.window_lights.clear();
