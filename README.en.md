@@ -21,23 +21,25 @@ The kernel is deliberately the one piece that is *not* rewritten — Android and
 
 | | |
 |---|---|
-| **Scale** | 61,232 lines of Rust / 112 source files / 7 crates (measured 2026-12-04) |
-| **Verification** | 900 unit tests green (incl. 1 live-network probe, which only runs with `AETHER_LIVE_TESTS=1`) · 0 compiler warnings on Windows and on 6/7 crates for musl (`aetherd` cannot be cross-checked because of ring) · 12 h 43 m of continuous uptime without a crash · permission chain proven end to end |
+| **Scale** | 61,764 lines of Rust / 112 source files / 7 crates (measured 2026-12-04) |
+| **Verification** | 909 unit tests green (incl. 1 live-network probe, which only runs with `AETHER_LIVE_TESTS=1`) · 0 compiler warnings on Windows and on 6/7 crates for musl (`aetherd` cannot be cross-checked because of ring) · 12 h 43 m of continuous uptime without a crash · permission chain proven end to end |
 | **Artifact** | bootable ISO ≈ 26.0 MB, tested booting in QEMU, VirtualBox and VMware |
 
 ## What makes it unusual
 
 - **The whole user space is home-grown.** The compositor rasterizes in software over `fbdev` and needs no GPU; the VT/ANSI parser, the PTY glue layer, the Chinese input method, PID 1, the IPC protocol and the disk installer are all first-party code. None of the seven crates is glued together from an existing desktop stack.
 - **The AI is a first-class part of the system, not a chat window.** `aetherd` runs as a daemon and exposes 17 tools that actually operate the machine — including `fetch_url`, which reads a web page as plain text (http/https only, private and loopback addresses refused, at most 3 redirects, 512 KB / 8,000 chars truncated, output prefixed as untrusted input). Simple commands are answered by an offline rule-based intent channel (**no model call at all**); only complex requests reach an LLM, which is routed locally or to the cloud according to privacy and complexity.
-- **Real Wayland clients connect — and can be clicked (2026-12-04).** The self-written
+- **Real Wayland clients connect — they can be clicked and typed into (2026-12-05).** The self-written
   `wl_display` subset listens on `<XDG_RUNTIME_DIR>/wayland-0`; a `wl_shm` client's mapped surface
   appears as a desktop window, synced per frame by revision (no pixel copies while idle).
-  `wl_seat` advertises **pointer** capability: enter/leave, motion, buttons and wheel are forwarded
-  to the window (its title bar stays ours, otherwise windows could not be dragged).
-  **Keyboard is not implemented** — `keymap` needs a memfd carrying an xkb keymap and the socket
-  layer only writes bytes today, so the boundary is "clickable, not typable".
+  `wl_seat` advertises **pointer and keyboard**: enter/leave, motion, buttons and wheel are forwarded
+  to the window (its title bar stays ours, otherwise windows could not be dragged); clicking a
+  window's content area hands it keyboard focus, and `wl_keyboard` delivers key (evdev+8), modifiers
+  and focus changes. **The keymap is `format=0` (no_keymap)** — the client compiles keys from its own
+  xkb data; shipping an xkb keymap from the server needs memfd + `SCM_RIGHTS`, which the socket layer
+  does not do yet.
 - **The permission model is the most carefully designed part of the system.** Four authorization levels (L0–L3), one-time confirmation tokens bound to both the tool and its arguments (5-minute expiry, single use), six distinct audit verdicts, and a rejection cooldown. The key invariant is **sensitive output is pinned local**: once `read_file` or `clipboard_read` results enter the context, every later round of that conversation stays on-device and never goes to the cloud. This was not inferred — the exfiltration path was demonstrated end to end with **two fake LLM endpoints and a canary file** (a 13-character input and two file reads, with the canary indeed arriving at the cloud endpoint), and the fixed behavior is pinned by two `router` unit tests.
-- **Verifiable, not "looks fine to me".** Beyond the 900 unit tests there is a **per-pixel regression gate over 19 archived walkthrough images** (fails on more than 0.02% difference), a 12 h 43 m stability soak (3,053 patrol rounds: 0 service exits, 0 restarts, 0 panics, no memory leak trend), and four full code-review rounds with **zero unresolved findings**.
+- **Verifiable, not "looks fine to me".** Beyond the 909 unit tests there is a **per-pixel regression gate over 19 archived walkthrough images** (fails on more than 0.02% difference), a 12 h 43 m stability soak (3,053 patrol rounds: 0 service exits, 0 restarts, 0 panics, no memory leak trend), and four full code-review rounds with **zero unresolved findings**.
 - **It really installs applications.** On a system with no package manager at all, it ships its own application package format (manifest + dependency preflight). Installed programs are immediately callable from `/usr/local/bin`, **an icon appears in the Dock**, and clicking it opens a terminal and runs the program.
 
 ## Quick start
@@ -53,7 +55,7 @@ cd AetherOS
 cargo run -p aether-compositor                     # interactive preview (light theme by default)
 cargo run -p aether-compositor -- --theme dark     # deep-space theme
 cargo run -p aether-compositor -- --shot 2         # single-frame screenshot self-check
-cargo test --workspace                             # unit tests (900 on Windows, see "Testing and verification")
+cargo test --workspace                             # unit tests (909 on Windows, see "Testing and verification")
 ```
 
 Building the bootable ISO requires a Linux build host running Buildroot — see `platform/README.md`.
@@ -89,9 +91,12 @@ Written down so nobody misuses it — not self-deprecation. The full list lives 
   `--shot` produces static frames, so key presses and drags cannot be covered by it.
 - **No GPU acceleration**: everything is software-rasterised. A deliberate trade-off; the cost
   is limited headroom for large repaints.
-- **No Wayland client support**: the desktop goes `DRM → fbdev`. A home-grown `wl_display`
-  subset spike exists (wire protocol, object table, `wl_shm` pixel reads, surfaces wired into
-  the render pipeline) but is not on the production path.
+- **Wayland is a wire-protocol subset, not a stack**: the desktop goes `DRM → fbdev`, and the
+  home-grown `wl_display` subset is on the production path (wired into `run_fbdev` since
+  2026-12-04): `wl_compositor`/`wl_shm`/`xdg_shell`, plus pointer and keyboard through `wl_seat`.
+  Missing: `wl_output` (multi-monitor), xdg-decoration, popups, `text_input`/IME — and the
+  keyboard keymap is `no_keymap`, so keys come from the client's own xkb data. Running GTK/Qt
+  would additionally need glib/cairo/pango/freetype/harfbuzz, which is a separate size decision.
 - **AI is not wired to a real model**: the protocol layer is verified against two fake
   endpoints (21 assertions); a real model is still to come.
 - **Disk installation does not work at the moment**: the whole-disk installer requires an
@@ -243,7 +248,7 @@ A few invariants hold this together:
 
 | Method | Status |
 |---|---|
-| Unit tests | 900 green on Windows (incl. 1 live-network probe gated by `AETHER_LIVE_TESTS=1`; measured 2026-12-04, `cargo test --workspace`); the Linux side is **not measured here** (a Windows host cannot run Linux binaries — needs a build-host run) |
+| Unit tests | 909 green on Windows (incl. 1 live-network probe gated by `AETHER_LIVE_TESTS=1`; measured 2026-12-05, `cargo test --workspace`); the Linux side is **not measured here** (a Windows host cannot run Linux binaries — needs a build-host run) |
 | Compiler warnings | 0 on Windows; 0 on the 6 crates that can be musl-checked (`aetherd` cannot: ring needs x86_64-linux-musl-gcc) |
 | Visual regression | **57 `--shot` modes compared byte by byte** (baseline `docs/证据/shot-baseline.json`), currently 57/57 identical |
 | Code review | Four full and incremental review rounds, every finding fixed (zero unresolved); the consolidated report is [`docs/归档/代码审查总集（CODE-REVIEW）-2026-09-29.md`](docs/归档/代码审查总集（CODE-REVIEW）-2026-09-29.md) |
@@ -347,4 +352,4 @@ GPL-2.0 and GPL-3.0 are mutually incompatible. The current architecture is unaff
 
 Repository: **https://github.com/qwert702/AetherOS**
 
-A note on scope for developers: AetherOS is not trying to replace your daily desktop yet, and some things are deliberately out of scope rather than pending — for example, no X11/Wayland *client* stack in the image and no interpreter runtime, to keep it small (the Wayland protocol side is self-written and wired into the compositor since 2026-12-04; its `libwayland` client library now ships in the image, while keyboard input and the rest of a GTK/Qt stack remain out of scope). The Linux kernel is used as-is; everything above it is the project.
+A note on scope for developers: AetherOS is not trying to replace your daily desktop yet, and some things are deliberately out of scope rather than pending — for example, no X11/Wayland *client* stack in the image and no interpreter runtime, to keep it small (the Wayland protocol side is self-written and wired into the compositor since 2026-12-04; its `libwayland` client library now ships in the image, and pointer/keyboard input has been forwarded to clients since 2026-12-05, while the rest of a GTK/Qt stack remains out of scope). The Linux kernel is used as-is; everything above it is the project.

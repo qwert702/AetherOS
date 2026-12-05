@@ -14,8 +14,8 @@
 
 | | |
 |---|---|
-| **规模** | 合计 61,232 行 Rust / 112 个源文件 / 7 个 crate（2026-11-13 实测） |
-| **验证** | 900 项单元测试全绿（含 1 项真实网络探针，需 `AETHER_LIVE_TESTS=1` 才真跑）· Windows 侧 0 编译警告、musl 侧 6/7 crate 0 警告（`aetherd` 受 ring 交叉编译限制查不了）· 连续 **12 小时 43 分**不崩 · 权限链路端到端实证 |
+| **规模** | 合计 61,764 行 Rust / 112 个源文件 / 7 个 crate（2026-11-13 实测） |
+| **验证** | 909 项单元测试全绿（含 1 项真实网络探针，需 `AETHER_LIVE_TESTS=1` 才真跑）· Windows 侧 0 编译警告、musl 侧 6/7 crate 0 警告（`aetherd` 受 ring 交叉编译限制查不了）· 连续 **12 小时 43 分**不崩 · 权限链路端到端实证 |
 | **产物** | 可引导 ISO 约 26.0 MB，QEMU / VirtualBox / VMware 三个平台都实测开机过 |
 
 ![桌面（明亮主题）](assets/ui-archive/host-ui-light-desktop.png)
@@ -34,18 +34,20 @@
   读写文件、装卸应用、改设置、**抓网页**（`fetch_url`：只走 http/https，内网与本机地址一律拒绝、
   最多 3 次跳转、512 KB / 8000 字截断，返回内容首行就标成不可信输入）；
   简单指令走离线规则通道（**不调模型**），复杂请求才进 LLM，并按隐私与复杂度在本地/云端混合路由。
-- **能连真正的 Wayland 客户端，而且能点（2026-12-04）。** 自研 `wl_display` 子集在
+- **能连真正的 Wayland 客户端，能点，也能打字（2026-12-05）。** 自研 `wl_display` 子集在
   `<XDG_RUNTIME_DIR>/wayland-0` 上监听，`wl_shm` 客户端 map 出来的窗口会作为桌面窗口出现，
-  每帧按版本号增量同步（空闲时不重拷贝像素）。`wl_seat` 提供**指针**能力：进入/离开、移动、
-  左右键、滚轮都转给窗口（标题栏仍归合成器，否则窗口拖不动）。**键盘还没做** ——
-  要把 xkb 键位表用 memfd 送进客户端，而 socket 层只写字节，所以界是「能点不能打字」。
+  每帧按版本号增量同步（空闲时不重拷贝像素）。`wl_seat` 同时提供**指针**与**键盘**：
+  进入/离开、移动、左右键、滚轮都转给窗口（标题栏仍归合成器，否则窗口拖不动）；
+  点击窗口内容区把键盘焦点交给它，`wl_keyboard` 送 key（evdev+8）、modifiers（Shift/Ctrl/Alt/Super 位）与
+  焦点切换。**keymap 走 `format=0`（no_keymap）** —— 键位表由客户端自己的 xkb 数据编译，
+  不是服务端下发的；标准做法（memfd + `SCM_RIGHTS` 送 xkb 文本）需要 socket 层能传 fd，这一步还没做。
 - **权限模型是设计得最细的一块。** L0–L3 分级 + 确认令牌（绑定工具与参数、5 分钟过期、用后即废）
   + 6 种审计裁决值 + 拒绝冷却。其中 **「敏感输出强制本地」** 尤其关键：`read_file` /
   `clipboard_read` 的结果一旦进入上下文，后续轮次就被钉在本地、不再上云。这条链不是推断 ——
   外泄路径是用**两个假 LLM 端点 + canary 文件**端到端证明的（13 字输入、两次读文件，
   云端端点确实收到了 canary），修复后的行为由 `router` 的两条单测钉住。
 - **连字体都自己带。** 桌面用 **Noto Sans CJK SC 子集**（GB2312 + 拉丁 + 标点，约 5.7 MB，**含真粗体**）—— 不是「粗体=正文字体」的伪粗。
-- **可验证，而不是"我觉得没问题"。** 除 900 项单测外，还有 **57 档 `--shot` 的逐字节回归门禁**
+- **可验证，而不是"我觉得没问题"。** 除 909 项单测外，还有 **57 档 `--shot` 的逐字节回归门禁**
   （差异 > 0.02% 即失败）、12 小时 43 分的稳定性长跑（3053 轮巡检：服务退出 0 / 自动重启 0 /
   panic 0，内存无泄漏趋势）、四轮代码审查且**未修项归零**。
 - **真能装应用。** 在没有任何包管理器的系统上做了自己的应用包格式（清单 + 依赖预检），
@@ -62,7 +64,7 @@ cd AetherOS
 cargo run -p aether-compositor                     # 交互预览（默认明亮主题）
 cargo run -p aether-compositor -- --theme dark     # 深空主题
 cargo run -p aether-compositor -- --shot 2         # 单帧截图自检
-cargo test --workspace                             # 单元测试（Windows 900 项，见「测试与验证」）
+cargo test --workspace                             # 单元测试（Windows 909 项，见「测试与验证」）
 ```
 
 构建可引导 ISO 需要一台 Linux 构建机（Buildroot），见 `platform/README.md`。
@@ -101,11 +103,15 @@ Windows 开发机请显式用 GNU 工具链：本仓库的 `.cargo/config.toml` 
 - **实机交互待补验**：文件管理器 `Delete`、终端拖选复制、终端内中文输入目前到编译与源码确认为止
   （`Delete` 的 L2 确认链路代码完整）；`--shot` 只能出静态帧，测不了按键与拖拽
 - **没有 GPU 加速**：全部软件光栅化。这是刻意取舍，代价是大面积重绘余量有限
-- **Wayland：能点，但不能打字**：2026-12-04 起合成器在 `<XDG_RUNTIME_DIR>/wayland-0`
-  监听（`/init` 里 export 了 `XDG_RUNTIME_DIR` 与 `WAYLAND_DISPLAY`，子进程继承），
-  客户端能连上、`wl_shm` 窗口进桌面，`wl_seat` 只声明 **POINTER** 能力（指针事件已通）。
-  **键盘没实现**：`keymap` 事件要把 xkb 键位表用 memfd 送进客户端，而 socket 层还不发
-  `SCM_RIGHTS`；`wl_output`（多显示器）、decoration、popup 也没有 —— 所以界是「能点不能打字」
+- **Wayland：能点也能打字，但 keymap 是"客户端自带"**：2026-12-04 起合成器在
+  `<XDG_RUNTIME_DIR>/wayland-0` 监听（`/init` 里 export 了 `XDG_RUNTIME_DIR` 与
+  `WAYLAND_DISPLAY`，子进程继承），客户端能连上、`wl_shm` 窗口进桌面。
+  `wl_seat` 声明 **POINTER + KEYBOARD**：指针（enter/leave/motion/button/axis）与
+  键盘（keymap/enter/leave/key/modifiers）都已通。**keymap 发的是 `format=0`
+  （no_keymap）**，键位表由客户端自己的 xkb 数据编译 —— 协议内合法，但依赖客户端
+  带 xkb 数据；服务端下发 xkb 文本要 memfd + socket 传 fd，还没做。
+  `wl_output`（多显示器）、decoration、popup、输入法（`text_input`）也没有，
+  所以中文输入要走客户端自己的组合键逻辑，**真机未验证**
 - **「AI 能看到屏幕」需要视觉模型**：图文消息按 OpenAI 的 `image_url` 格式发，
   纯文本模型会回 400 —— 错误正文会原样带出来，换模型或关掉开关即可
 - **装机**：v0.1.0 发布的那个 ISO 未经 `isohybrid` 处理（实测首 512 字节无 MBR 签名），
@@ -158,7 +164,7 @@ aetherd app remove hello          # 卸载（进回收站，不是直接删）
 | 静态链接（Go / Rust **musl** / `gcc -static`） | ✅ 直接能跑 |
 | 动态链接、依赖的库镜像里已有 | ✅ 能跑（镜像已补 ncurses+terminfo / zlib / openssl / libffi / expat） |
 | 动态链接、依赖别的东西（libnl / libstdc++…） | ✅ **带上就行** —— `scripts/mkapp.py` 自动把缺的库收进包里 |
-| GUI 程序（Wayland / `wl_shm` 系） | ⚠️ **能连、能点，不能打字** —— 合成器在 `wayland-0` 监听、`wl_seat` 提供指针（2026-12-04），镜像 defconfig 已编入 `libwayland` 的客户端库；键盘无 keymap 通道、X11 完全没有；跑 GTK/Qt 还差 gem 级的一整套 GUI 依赖 |
+| GUI 程序（Wayland / `wl_shm` 系） | ⚠️ **能连、能点、能打字** —— 合成器在 `wayland-0` 监听，`wl_seat` 提供指针与键盘（2026-12-05），镜像 defconfig 已编入 `libwayland` 的客户端库。**keymap 走 no_keymap**：键位由客户端自己的 xkb 数据编译（客户端不带 xkb 数据时只有修饰位可用）。X11 完全没有；跑 GTK/Qt 还差 gem 级的一整套 GUI 依赖 |
 | 解释型（`.py` / `.pl` / npm 包） | ❌ 镜像里没有解释器，也**不打算**塞（会让 ISO 涨到 100 MB+） |
 
 拿到一个市面上的程序，打包 + 装进系统三步：
@@ -227,7 +233,7 @@ aether-ops 巡检 ─▶ init 服务状态 + /var/log/aether ─▶ 自愈重启
 
 | 目录 | 行数 | 说明 | 里程碑 |
 |---|---|---|---|
-| `aether-compositor/` | 39,558 | 合成器 + 桌面 Shell 职责（渲染 / 布局 / 终端 / IME / Wayland spike） | M1–M2 |
+| `aether-compositor/` | 40,090 | 合成器 + 桌面 Shell 职责（渲染 / 布局 / 终端 / IME / Wayland spike） | M1–M2 |
 | `aetherd/` | 14,626 | AI 中枢守护进程（agent / 工具 / 权限 / 路由 / 模型配置 / 回收站 / 应用安装） | M4 |
 | `aether-init/` | 3,491 | PID 1 与服务管理 | M3 |
 | `aether-ops/` | 1,026 | AI 运维与自修复 | M5 |
@@ -280,7 +286,7 @@ AI 能操作真实的机器，所以权限这块是系统里设计得最细的�
 
 | 手段 | 现状 |
 |---|---|
-| 单元测试 | Windows 900 项全绿（含 1 项真实网络探针，设 `AETHER_LIVE_TESTS=1` 才真跑；2026-12-04 实测，`cargo test --workspace`）；Linux 侧**未实测**（本机跑不了 Linux 二进制，需在构建机复核） |
+| 单元测试 | Windows 909 项全绿（含 1 项真实网络探针，设 `AETHER_LIVE_TESTS=1` 才真跑；2026-12-04 实测，`cargo test --workspace`）；Linux 侧**未实测**（本机跑不了 Linux 二进制，需在构建机复核） |
 | 编译警告 | Windows 侧 0 条；musl 侧 0 条但**只覆盖 6/7 crate**（`aetherd` 受 ring 交叉编译限制查不了，见上） |
 | 视觉回归 | **57 档 `--shot` 逐字节比对**（基线 `docs/证据/shot-baseline.json`），当前 57/57 零差异 |
 | 代码审查 | 四轮全量 / 增量审查，问题全部修复（未修项归零）；结论总集见 [`docs/归档/代码审查总集（CODE-REVIEW）-2026-09-29.md`](docs/归档/代码审查总集（CODE-REVIEW）-2026-09-29.md) |
