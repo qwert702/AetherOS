@@ -715,6 +715,13 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                     }
                 }
                 input::UiEvent::Ctrl(c, shift) => {
+                    // A5：文件管理器的复制/剪切/粘贴。**必须在其它 Ctrl 处理之前**，
+                    // 且只在活动窗口是文件管理器时接管（`file_clip_key` 自己判断）——
+                    // 否则终端里的 Ctrl+C（中断）会被抢走。
+                    if let Some(msg) = crate::app_clip::file_clip_key(&mut desktop, c, shift, &ai_tx) {
+                        push_toast(&mut toast, &mut renderer.notifs, msg, notifications::Kind::Info);
+                        continue;
+                    }
                     // §5.1 撤销：`Ctrl+Z` 在这里直接处理（不进 `apply_ctrl` ——
                     // 撤销要访问撤销栈，而 `apply_ctrl` 的签名里没有它）
                     if c == 'z' && !shift {
@@ -1174,6 +1181,27 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                                 ToastMsg::from_external(format!("{mark} {last}")),
                                 notifications::Kind::Info,
                             );
+                        }
+                        ConfirmOrigin::Files => {
+                            let mark = if ok { "✓" } else { "✗" };
+                            push_toast(
+                                &mut toast,
+                                &mut renderer.notifs,
+                                // 回执文本来自 aetherd（已按其连接语言渲染）
+                                ToastMsg::from_external(format!("{mark} {last}")),
+                                if ok { notifications::Kind::Ok } else { notifications::Kind::Err },
+                            );
+                            if ok {
+                                // 剪切成功后源已经没了：登记必须清掉，否则再按
+                                // 一次 Ctrl+V 会拿一个不存在的源去发请求
+                                if let Some(c) = desktop.file_clip.as_ref() {
+                                    if c.cut {
+                                        desktop.file_clip = None;
+                                    }
+                                }
+                                // **以磁盘为准重读**：不在本地"假装加了一行"
+                                refresh_current_dir(&mut desktop);
+                            }
                         }
                         ConfirmOrigin::Store => {
                             let mark = if ok { "✓" } else { "✗" };

@@ -282,6 +282,29 @@ pub(crate) fn navigate_to(desktop: &mut Desktop, path: &str, label_zh: &str, lab
     None
 }
 
+/// 重新读当前目录（粘贴/删除完成后用）。
+///
+/// 与 `navigate_to` 的区别：**不动选中与滚动**。用户是在这个目录里操作完了
+/// 想继续，不是"刚进来"——把选中清掉会让人找不到刚才那一项。
+// 调用点在 `fbdev_app` 的 `ToolDone`（仅 Linux）与 `run_fbdev` 里，见 app_clip.rs 顶部注释。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn refresh_current_dir(desktop: &mut Desktop) {
+    let (entries, err) = draw::read_dir_entries(&desktop.cwd);
+    if let Some(e) = err {
+        desktop.dir_error = Some(format!("无法读取当前目录：{e}"));
+        return;
+    }
+    desktop.entries = entries;
+    desktop.dir_error = None;
+    // 条目数可能变少（剪切走一项）：越界的选中必须清掉，否则下一次
+    // Delete 会指向一个不存在的项 —— 而 `entries.get()` 返回 None 之后，
+    // 用户看到的是"按了删除什么都没发生"
+    if desktop.selected.is_some_and(|i| i >= desktop.entries.len()) {
+        desktop.selected = None;
+    }
+    sync_files_title(desktop);
+}
+
 /// 侧栏"位置"列表：只列**真实存在**的目录，不存在的不显示（而不是画一个点了没反应的项）。
 pub(crate) fn sidebar_targets() -> Vec<(String, String)> {
     let home = draw::default_cwd();

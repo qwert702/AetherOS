@@ -134,6 +134,23 @@ pub fn registry() -> Vec<Tool> {
             sensitive_output: false,
         },
         Tool {
+            name: "file_copy",
+            description: "复制文件或目录到新位置（源保留）。目标已存在时拒绝，不覆盖。",
+            level: Level::L2,
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "from": {"type": "string", "description": "源路径"},
+                    "to": {"type": "string", "description": "目标路径（含目标文件名，不是目录）"}
+                },
+                "required": ["from", "to"]
+            }),
+            run: tool_file_copy,
+            consequence: "在目标位置创建一份副本，源文件不动；目标已存在则拒绝（不覆盖）；超过 4096 个条目或 256 MiB 时整体中止并清理半成品",
+            echo_field: None,
+            sensitive_output: false,
+        },
+        Tool {
             name: "trash_list",
             description: "列出回收站内容（条目名、原路径、大小）。删除后想找回东西时先用它。",
             level: Level::L0,
@@ -1009,6 +1026,167 @@ fn tool_file_rename(args: &Value, _ctx: &mut ToolCtx) -> Result<String> {
     Ok(format!("已重命名: {} → {}", src.display(), dst.display()))
 }
 
+/// 单次复制的条目上限（文件 + 目录合计）。
+///
+/// 没有上限的话，"复制家目录"会把 aetherd 线程与磁盘同时拖死，而且用户
+/// 看到的是一个转圈但不报错的窗口 —— 拒绝并说明原因比静默卡死好。
+const MAX_COPY_ENTRIES: usize = 4096;
+/// 单次复制的总字节上限（256 MiB）。与 `MAX_WRITE_BYTES` 同源思路：
+/// 超限**整体中止并清理半成品**，不留一份"看起来复制完了"的残缺副本。
+const MAX_COPY_BYTES: u64 = 256 * 1024 * 1024;
+/// 递归深度上限（兜底，不是常规限制）。
+///
+/// 包含判断已经挡掉"复制进自己内部"，但那是一条**路径字符串**判断；
+/// 万一将来有人改坏了它（本文件历史上就真的漏过 `\\?\` 前缀），
+/// 这里还留着一道：宁可报"太深了"，也不要栈溢出被系统杀掉 ——
+/// 后者把整个 aetherd 带走，连审计都来不及写。
+const MAX_COPY_DEPTH: usize = 64;
+
+#[derive(Default)]
+struct CopyStat {
+    files: usize,
+    dirs: usize,
+    bytes: u64,
+    /// 跳过的符号链接与特殊文件（FIFO/socket/设备）
+    skipped: usize,
+}
+
+/// 复制文件/目录（L2）。
+///
+/// 与 `file_rename` 的区别只有一个：**源保留**。所以它不能靠 `rename` 实现 ——
+/// 跨文件系统时 `rename` 会直接失败，而"复制"本来就该跨盘工作。
+///
+/// 三条拒绝规则都不是可选的：
+/// ① 目标已存在 → 拒绝（静默覆盖比操作失败糟得多，`file_rename` 同理）；
+/// ② 目录复制进它自己内部 → 拒绝（`cp -r a a/b` 会无限递归，直到磁盘满）；
+/// ③ 符号链接不跟随 → 只跳过并计数（跟随会把白名单外的内容搬进用户区）。
+fn tool_file_copy(args: &Value, _ctx: &mut ToolCtx) -> Result<String> {
+    let Some(from) = args.get("from").and_then(|v| v.as_str()) else {
+        bail!("缺少 from 参数");
+    };
+    let Some(to) = args.get("to").and_then(|v| v.as_str()) else {
+        bail!("缺少 to 参数");
+    };
+    let src = resolve_writable(from)?;
+    let dst = resolve_writable(to)?;
+    if !src.exists() {
+        bail!("源不存在: {}", src.display());
+    }
+    if dst.exists() {
+        bail!("目标已存在，拒绝覆盖: {}", dst.display());
+    }
+    if src.is_dir() {
+        // `dst` 还不存在，canonicalize 会失败；用它的父目录来判断包含关系。
+        // **必须 strip_verbatim_prefix**：`src` 走过 `resolve_writable`（已经去过
+        // `\\?\` 前缀），而这里 canonicalize 出来的父目录带着它 —— 两边前缀不同，
+        // `starts_with` 恒为 false，包含判断形同虚设，于是 `cp -r a a/b` 真的
+        // 递归下去了（实测：栈溢出，进程被系统杀掉）。
+        let parent = dst
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| anyhow::anyhow!("目标缺少父目录: {}", dst.display()))?;
+        let cparent = strip_verbatim_prefix(
+            std::fs::canonicalize(parent)
+                .map_err(|e| anyhow::anyhow!("目标父目录不可访问（{}）: {e}", parent.display()))?,
+        );
+        if cparent.starts_with(&src) {
+            bail!(
+                "不能把目录复制到它自己内部: {} → {}",
+                src.display(),
+                dst.display()
+            );
+        }
+    }
+
+    let mut st = CopyStat::default();
+    if let Err(e) = copy_tree(&src, &dst, &mut st, 0) {
+        // 失败必须清理：留着半棵树的话，用户下次再试会撞上"目标已存在"
+        let _ = crate::tools::remove_path_any(&dst);
+        return Err(e);
+    }
+    let mut msg = format!(
+        "已复制 {} 个文件 / {} 个目录（{} 字节）：{} → {}",
+        st.files,
+        st.dirs,
+        st.bytes,
+        src.display(),
+        dst.display()
+    );
+    if st.skipped > 0 {
+        msg.push_str(&format!("；跳过 {} 个符号链接/特殊文件", st.skipped));
+    }
+    Ok(msg)
+}
+
+/// 递归复制。**不跟随符号链接**（见 `tool_file_copy` 的第 ③ 条）。
+fn copy_tree(
+    src: &std::path::Path,
+    dst: &std::path::Path,
+    st: &mut CopyStat,
+    depth: usize,
+) -> Result<()> {
+    if depth > MAX_COPY_DEPTH {
+        bail!("目录深度超过上限 {MAX_COPY_DEPTH}，已中止并清理");
+    }
+    let md = std::fs::symlink_metadata(src)
+        .with_context(|| format!("无法读取 {}", src.display()))?;
+    let ft = md.file_type();
+    if ft.is_symlink() {
+        st.skipped += 1;
+        return Ok(());
+    }
+    if md.is_dir() {
+        st.dirs += 1;
+        if st.dirs + st.files > MAX_COPY_ENTRIES {
+            bail!("条目数超过上限 {MAX_COPY_ENTRIES}，已中止并清理");
+        }
+        std::fs::create_dir(dst)
+            .with_context(|| format!("创建目录失败: {}", dst.display()))?;
+        let mut children: Vec<std::fs::DirEntry> = std::fs::read_dir(src)
+            .with_context(|| format!("读取目录失败: {}", src.display()))?
+            .collect::<std::io::Result<Vec<_>>>()?;
+        // 排序只为让错误信息与测试可复现（read_dir 的顺序由文件系统决定）
+        children.sort_by_key(|e| e.file_name());
+        for e in children {
+            copy_tree(&e.path(), &dst.join(e.file_name()), st, depth + 1)?;
+        }
+        return Ok(());
+    }
+    if md.is_file() {
+        st.files += 1;
+        if st.files + st.dirs > MAX_COPY_ENTRIES {
+            bail!("条目数超过上限 {MAX_COPY_ENTRIES}，已中止并清理");
+        }
+        // 先累加再复制：超限时不必先把 300 MB 写进磁盘再删
+        let next = st
+            .bytes
+            .checked_add(md.len())
+            .filter(|v| *v <= MAX_COPY_BYTES)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "总字节数超过上限 {} MiB，已中止并清理",
+                    MAX_COPY_BYTES / 1024 / 1024
+                )
+            })?;
+        std::fs::copy(src, dst)
+            .with_context(|| format!("复制失败: {} → {}", src.display(), dst.display()))?;
+        st.bytes = next;
+        return Ok(());
+    }
+    // FIFO / socket / 设备文件：复制它们没有意义，还会把进程卡在读上
+    st.skipped += 1;
+    Ok(())
+}
+
+/// 删除任意类型的目标（失败清理用）：目录递归删，文件直接删。
+pub(crate) fn remove_path_any(p: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(p) {
+        Ok(md) if md.is_dir() => std::fs::remove_dir_all(p),
+        Ok(_) => std::fs::remove_file(p),
+        Err(_) => Ok(()),
+    }
+}
+
 /// 列出回收站内容（L0，只读）。
 ///
 /// 没有它，`file_delete` 就是"只能进不能出" —— 回收站里的东西看得见恢复不了。
@@ -1220,7 +1398,7 @@ mod tests {
     #[test]
     fn every_tool_is_classified_for_trusted_channel() {
         const NOT_TRUSTED: &[&str] = &[
-            "file_write", "file_delete", "file_rename", "trash_list", "trash_restore",
+            "file_write", "file_delete", "file_rename", "file_copy", "trash_list", "trash_restore",
             "sys_info", "sys_probe", "desktop", "install_disk", "fetch_url",
             "app_list", "app_install", "app_remove",
         ];
@@ -1808,7 +1986,7 @@ mod tests {
     #[test]
     fn write_tools_are_l2_and_not_sensitive_output() {
         let reg = registry();
-        for name in ["file_write", "file_delete", "file_rename", "trash_restore"] {
+        for name in ["file_write", "file_delete", "file_rename", "file_copy", "trash_restore"] {
             let t = reg
                 .iter()
                 .find(|t| t.name == name)
@@ -1828,6 +2006,7 @@ mod tests {
             ("file_write", serde_json::json!({"path": "C:/Temp/x.txt", "content": "hi"})),
             ("file_delete", serde_json::json!({"path": "C:/Temp/x.txt"})),
             ("file_rename", serde_json::json!({"from": "C:/Temp/a", "to": "C:/Temp/b"})),
+            ("file_copy", serde_json::json!({"from": "C:/Temp/a", "to": "C:/Temp/b"})),
         ];
         for (name, args) in cases {
             let out = execute(&gate(), &mut ctx, name, &args, false)
@@ -1857,6 +2036,7 @@ mod tests {
             ("file_write", serde_json::json!({"path": outside, "content": "x"})),
             ("file_delete", serde_json::json!({"path": outside})),
             ("file_rename", serde_json::json!({"from": outside, "to": inside})),
+            ("file_copy", serde_json::json!({"from": outside, "to": inside})),
         ] {
             let r = execute(&gate(), &mut ctx, tool, &args, true);
             let err = r
@@ -1943,6 +2123,151 @@ mod tests {
         let err = r.expect_err("目标已存在应被拒绝").to_string();
         assert!(err.contains("拒绝覆盖"), "实得: {err}");
         assert_eq!(std::fs::read(&b).unwrap(), b"b", "目标内容不应被动过");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 复制：源保留、目标出现、内容逐字节一致。
+    ///
+    /// 与 `rename` 的区别就在这里 —— `rename` 移动后源会消失。若实现里误用
+    /// `fs::rename`，这条会在"源还在吗"上失败。
+    #[test]
+    fn copy_keeps_source_and_writes_target() {
+        let dir = std::env::temp_dir().join("aether_copy_file_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        std::fs::write(&a, b"hello copy").unwrap();
+
+        let mut ctx = ToolCtx::default();
+        let out = execute(
+            &gate(),
+            &mut ctx,
+            "file_copy",
+            &serde_json::json!({"from": a.to_string_lossy(), "to": b.to_string_lossy()}),
+            true,
+        )
+        .expect("复制应成功");
+        let ExecOutcome::Done(msg) = out else { panic!("应返回 Done") };
+        assert!(msg.contains("已复制 1 个文件"), "实得: {msg}");
+        assert_eq!(std::fs::read(&a).unwrap(), b"hello copy", "源必须原样保留");
+        assert_eq!(std::fs::read(&b).unwrap(), b"hello copy", "目标内容必须一致");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 目录递归复制：子目录、深层文件都要到，且总字节数要如实统计。
+    #[test]
+    fn copy_directory_recurses() {
+        let dir = std::env::temp_dir().join("aether_copy_dir_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let src = dir.join("src");
+        std::fs::create_dir_all(src.join("sub")).expect("建源目录");
+        std::fs::write(src.join("one.txt"), b"111").unwrap();
+        std::fs::write(src.join("sub").join("two.txt"), b"22222").unwrap();
+        let dst = dir.join("dst");
+
+        let mut ctx = ToolCtx::default();
+        let out = execute(
+            &gate(),
+            &mut ctx,
+            "file_copy",
+            &serde_json::json!({"from": src.to_string_lossy(), "to": dst.to_string_lossy()}),
+            true,
+        )
+        .expect("目录复制应成功");
+        let ExecOutcome::Done(msg) = out else { panic!("应返回 Done") };
+        assert!(msg.contains("2 个文件"), "应有 2 个文件，实得: {msg}");
+        assert!(msg.contains("2 个目录"), "应有 2 个目录（src + sub），实得: {msg}");
+        assert!(msg.contains("8 字节"), "3 + 5 = 8 字节，实得: {msg}");
+        assert_eq!(std::fs::read(dst.join("one.txt")).unwrap(), b"111");
+        assert_eq!(std::fs::read(dst.join("sub").join("two.txt")).unwrap(), b"22222");
+        assert!(src.exists(), "源目录必须保留");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 目标已存在 → 拒绝，且**目标内容不被改动**。
+    #[test]
+    fn copy_refuses_to_overwrite_existing() {
+        let dir = std::env::temp_dir().join("aether_copy_overwrite_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        std::fs::write(&a, b"new").unwrap();
+        std::fs::write(&b, b"old").unwrap();
+
+        let mut ctx = ToolCtx::default();
+        let err = execute(
+            &gate(),
+            &mut ctx,
+            "file_copy",
+            &serde_json::json!({"from": a.to_string_lossy(), "to": b.to_string_lossy()}),
+            true,
+        )
+        .expect_err("目标已存在应被拒绝")
+        .to_string();
+        assert!(err.contains("拒绝覆盖"), "实得: {err}");
+        assert_eq!(std::fs::read(&b).unwrap(), b"old", "目标内容不应被动过");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 目录复制进它自己内部必须被拒绝 —— 否则会无限递归直到磁盘满。
+    #[test]
+    fn copy_refuses_directory_into_itself() {
+        let dir = std::env::temp_dir().join("aether_copy_self_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let src = dir.join("a");
+        std::fs::create_dir_all(&src).expect("建目录");
+
+        let mut ctx = ToolCtx::default();
+        let err = execute(
+            &gate(),
+            &mut ctx,
+            "file_copy",
+            &serde_json::json!({
+                "from": src.to_string_lossy(),
+                "to": src.join("inner").to_string_lossy()
+            }),
+            true,
+        )
+        .expect_err("复制到自身内部应被拒绝")
+        .to_string();
+        assert!(err.contains("自己内部"), "实得: {err}");
+        assert!(!src.join("inner").exists(), "不能留下任何目标");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 符号链接**不跟随**：它被跳过并计数，链接目标的内容不会被搬进来。
+    ///
+    /// 跟随的话，用户区里的一条 `~/link -> /etc/shadow` 就能被"复制"成
+    /// 用户区里的普通文件 —— 那等于绕过读白名单。
+    #[cfg(unix)]
+    #[test]
+    fn copy_skips_symlinks_instead_of_following_them() {
+        let dir = std::env::temp_dir().join("aether_copy_symlink_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).expect("建源目录");
+        std::fs::write(src.join("real.txt"), b"real").unwrap();
+        std::os::unix::fs::symlink("/etc/hostname", src.join("escape")).expect("建符号链接");
+
+        let mut ctx = ToolCtx::default();
+        let out = execute(
+            &gate(),
+            &mut ctx,
+            "file_copy",
+            &serde_json::json!({"from": src.to_string_lossy(), "to": dir.join("dst").to_string_lossy()}),
+            true,
+        )
+        .expect("复制应成功");
+        let ExecOutcome::Done(msg) = out else { panic!("应返回 Done") };
+        assert!(msg.contains("跳过 1 个"), "应报跳过 1 个链接，实得: {msg}");
+        assert!(!dir.join("dst").join("escape").exists(), "链接不能被复制成实体文件");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

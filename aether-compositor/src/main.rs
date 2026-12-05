@@ -28,6 +28,7 @@ mod app_main;
 mod app_support;
 use app_support::*;
 mod app_clipboard;
+mod app_clip;
 use app_clipboard::*;
 mod app_service;
 // 下面八个模块是 `app_main.rs` 的工具函数按职责拆出的，2026-12-02 一次性搬完：

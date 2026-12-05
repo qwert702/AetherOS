@@ -17,6 +17,17 @@ pub struct FileView<'a> {
     pub sidebar: &'a [(String, String)],
 }
 
+/// 文件管理器的"复制/剪切登记"（A5）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileClip {
+    /// 完整源路径（粘贴时按它算目标、按它发请求）
+    pub path: String,
+    /// 源文件名（用于算目标名与 toast 文案，避免每次重新切路径）
+    pub name: String,
+    /// true = 剪切（粘贴 = 移动，源消失）；false = 复制（源保留）
+    pub cut: bool,
+}
+
 /// 桌面状态：窗口列表（含 z 序）与当前布局。
 pub struct Desktop {
     pub wins: Vec<Win>,
@@ -39,6 +50,12 @@ pub struct Desktop {
     pub clipboard: String,
     /// 读取 cwd 时的错误；有值时状态栏显示它而不是条目数
     pub dir_error: Option<String>,
+    /// 文件管理器里"复制/剪切"的那一项（A5，2026-12-05）。
+    ///
+    /// **为什么不复用 `clipboard`**：那是一个字符串剪贴板，装的是路径文本，
+    /// 粘到别处是"粘贴文本"。文件操作需要知道**是复制还是剪切** ——
+    /// 剪切的粘贴成功后源要被移走，复制不。混成一个字符串就只能靠猜。
+    pub file_clip: Option<FileClip>,
     /// 当前绘制目标的像素尺寸。窗口按它做**可用区域夹取**：
     /// 设置中心在 100% 下是 720×552，但 150% 下会变成 1080×828，
     /// 不夹就会伸出屏幕右下角（侧栏最后一页与正文都被切掉）。

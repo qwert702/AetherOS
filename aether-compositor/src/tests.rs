@@ -399,6 +399,7 @@ mod window_mgmt_tests {
             clipboard: String::new(),
             sidebar: sidebar_targets(),
             dir_error: None,
+            file_clip: None,
             screen: (1280, 760),
         }
     }
