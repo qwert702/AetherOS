@@ -1,10 +1,10 @@
 {
   "version": "v0.1.1",
-  "rust_lines": "61,764",
-  "rust_files": "112",
-  "rust_lines_num": 61764,
+  "rust_lines": "62,386",
+  "rust_files": "113",
+  "rust_lines_num": 62386,
   "crates": 7,
-  "tests": "909",
+  "tests": "918",
   "iso_bytes": 27262976,
   "iso_size": "26.0 MB",
   "iso_sha256": "53580ae53bb8dd83baa46115a6c3600d013c722cd40bce046119becbb71711ed",
@@ -14,5 +14,5 @@
   "shots": "19",
   "repo": "github.com/qwert702/AetherOS",
   "site": "aether.cbnac.com",
-  "generated": "2026-12-04"
+  "generated": "2026-12-05"
 }
