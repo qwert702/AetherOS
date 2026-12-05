@@ -98,6 +98,16 @@ pub enum UiEvent {
     /// 2026-09-29 P1 新增：此前**完全没有滚轮映射**，任何超出可视区的列表都只能靠
     /// 翻页键。设置中心那种长面板必须有滚轮，否则只能一页页翻。
     Wheel { dy: i32 },
+    /// 原始按键（evdev keycode 的按下/松开）。
+    ///
+    /// **为什么要有它**：上面那些 `Char` / `Ctrl` / `Nav` 是"给合成器自己用的
+    /// 语义事件"，已经丢掉了物理键号。而 `wl_keyboard.key` 要求原样的 evdev
+    /// keycode + 8 —— 客户端拿自己的 keymap 去翻译。没有这一路，Wayland 客户端
+    /// 永远收不到按键。
+    ///
+    /// 它**总是**排在同一批事件的第一位（见 `translate` 的包装），所以调用方
+    /// 看到 `Key` 就知道"这个物理键是谁"，后面跟的语义事件可以按需要吞掉。
+    Key { code: u16, pressed: bool },
 }
 
 /// linux/input.h 的 input_event（x86_64 布局：timeval 16B + type/code/value 8B = 24B）
@@ -455,7 +465,29 @@ impl AbsState {
     }
 }
 
+/// 翻译 evdev 事件，并在前面补一条原样的 `Key`（物理键）。
+///
+/// 包装而不是在 `translate_inner` 的每个 `return` 里手动加：那里有十几条
+/// 提前返回路径（修饰键、导航、Ctrl 组合…），漏一条就有一个键转发不到
+/// Wayland 客户端 —— 而"某个键突然没反应"是最难定位的那种 bug。
 fn translate(raw: &RawEvent, mods: &mut Mods) -> Vec<UiEvent> {
+    let mut out = translate_inner(raw, mods);
+    // value==2 是内核自动重复，它不该产生新的"按下"（客户端自己会重复）。
+    // `< 0x100` 把鼠标按钮（BTN_LEFT=0x110 起）挡在外面：它们已经由
+    // `pointer_button` 发过了，再当键盘键发一遍就是一次点击两条事件。
+    if raw.type_ == EV_KEY && raw.value != 2 && raw.code < 0x100 {
+        out.insert(
+            0,
+            UiEvent::Key {
+                code: raw.code,
+                pressed: raw.value == 1,
+            },
+        );
+    }
+    out
+}
+
+fn translate_inner(raw: &RawEvent, mods: &mut Mods) -> Vec<UiEvent> {
     match raw.type_ {
         EV_KEY => {
             // 鼠标按键的按下/松开都要上报；键盘按键只取按下/重复
@@ -680,8 +712,46 @@ mod tests {
     /// translate 对 EV_ABS 返回空（合流由 AbsState 负责，避免重复产生事件）
     #[test]
     fn translate_leaves_abs_to_abs_state() {
-        assert!(translate(&ev(EV_ABS, ABS_X, 100), &mut Mods::default()).is_empty());
-        assert!(translate(&ev(EV_ABS, ABS_Y, 100), &mut Mods::default()).is_empty());
+        assert!(translate_inner(&ev(EV_ABS, ABS_X, 100), &mut Mods::default()).is_empty());
+        assert!(translate_inner(&ev(EV_ABS, ABS_Y, 100), &mut Mods::default()).is_empty());
+    }
+
+    /// `translate` 必须把**物理键**排在最前面，语义事件跟在后面。
+    /// Wayland 客户端收的就是这条原始 keycode（+8 在 session 里做）。
+    #[test]
+    fn raw_key_is_prepended_before_semantic_events() {
+        let mut m = Mods::default();
+        assert_eq!(
+            translate(&ev(EV_KEY, 30, 1), &mut m),
+            vec![
+                UiEvent::Key { code: 30, pressed: true },
+                UiEvent::Char('a')
+            ]
+        );
+        // 修饰键本身没有语义事件，但仍然要能被转发（客户端要靠它算 Shift 状态）
+        assert_eq!(
+            translate(&ev(EV_KEY, KEY_LEFTSHIFT, 1), &mut m),
+            vec![UiEvent::Key { code: KEY_LEFTSHIFT, pressed: true }]
+        );
+        // 松开也是事件；value==2 是内核自动重复 —— 它**不能**再产出一条
+        // "按下"（Wayland 客户端按 repeat_info 自己重复），但合成器这边
+        // 还是要那个字符（终端里按住 a 要连续出 a）
+        assert_eq!(
+            translate(&ev(EV_KEY, 30, 0), &mut m),
+            vec![UiEvent::Key { code: 30, pressed: false }]
+        );
+        // 先把上面按下的 Shift 松开，否则重复出来的是 'A'
+        translate(&ev(EV_KEY, KEY_LEFTSHIFT, 0), &mut m);
+        let rep = translate(&ev(EV_KEY, 30, 2), &mut m);
+        assert!(
+            !rep.iter().any(|e| matches!(e, UiEvent::Key { .. })),
+            "自动重复不再产出一条 Key"
+        );
+        assert!(rep.contains(&UiEvent::Char('a')), "但字符本身要留下");
+        // 鼠标不像键盘那样转发原始键号（按钮走 pointer_button）
+        assert!(translate(&ev(EV_KEY, BTN_LEFT, 1), &mut m)
+            .iter()
+            .all(|e| !matches!(e, UiEvent::Key { .. })));
     }
 
     fn ev(type_: u16, code: u16, value: i32) -> RawEvent {
@@ -689,15 +759,19 @@ mod tests {
     }
 
     /// 用默认（无修饰键）状态翻译单个事件
+    ///
+    /// 注意用的是 `translate_inner`：这里要断言的是**语义事件**（Char/Ctrl…）。
+    /// `translate` 会在前面补一条 `UiEvent::Key`（原样物理键），那是给 Wayland
+    /// 转发用的，见下面 `raw_key_is_prepended`。
     fn t(code: u16, value: i32) -> Vec<UiEvent> {
         let mut m = Mods::default();
-        translate(&ev(EV_KEY, code, value), &mut m)
+        translate_inner(&ev(EV_KEY, code, value), &mut m)
     }
 
     /// 指定修饰键状态翻译单个事件
     fn tm(code: u16, value: i32, mods: Mods) -> Vec<UiEvent> {
         let mut m = mods;
-        translate(&ev(EV_KEY, code, value), &mut m)
+        translate_inner(&ev(EV_KEY, code, value), &mut m)
     }
 
     #[test]
@@ -749,11 +823,11 @@ mod tests {
     #[test]
     fn mouse_rel_and_button() {
         assert_eq!(
-            translate(&ev(EV_REL, REL_X, 7), &mut Mods::default()),
+            translate_inner(&ev(EV_REL, REL_X, 7), &mut Mods::default()),
             vec![UiEvent::MouseMove { dx: 7, dy: 0 }]
         );
         assert_eq!(
-            translate(&ev(EV_REL, REL_Y, -3), &mut Mods::default()),
+            translate_inner(&ev(EV_REL, REL_Y, -3), &mut Mods::default()),
             vec![UiEvent::MouseMove { dx: 0, dy: -3 }]
         );
         assert!(matches!(t(BTN_LEFT, 1)[0], UiEvent::MouseDown));
@@ -764,15 +838,15 @@ mod tests {
     fn wheel_is_translated_with_sign() {
         // P1：滚轮此前**完全没有映射**，长列表/设置面板只能翻页
         assert_eq!(
-            translate(&ev(EV_REL, REL_WHEEL, 1), &mut Mods::default()),
+            translate_inner(&ev(EV_REL, REL_WHEEL, 1), &mut Mods::default()),
             vec![UiEvent::Wheel { dy: 1 }]
         );
         assert_eq!(
-            translate(&ev(EV_REL, REL_WHEEL, -1), &mut Mods::default()),
+            translate_inner(&ev(EV_REL, REL_WHEEL, -1), &mut Mods::default()),
             vec![UiEvent::Wheel { dy: -1 }]
         );
         assert_eq!(
-            translate(&ev(EV_REL, REL_WHEEL, 3), &mut Mods::default()),
+            translate_inner(&ev(EV_REL, REL_WHEEL, 3), &mut Mods::default()),
             vec![UiEvent::Wheel { dy: 3 }]
         );
     }
@@ -781,17 +855,17 @@ mod tests {
     fn ctrl_produces_combo_not_char() {
         let mut m = Mods::default();
         // 修饰键本身不产生事件，只改状态
-        assert!(translate(&ev(EV_KEY, KEY_LEFTCTRL, 1), &mut m).is_empty());
+        assert!(translate_inner(&ev(EV_KEY, KEY_LEFTCTRL, 1), &mut m).is_empty());
         assert!(m.ctrl);
         // 按住 Ctrl 时字母变成组合键，而不是普通字符
         assert_eq!(
-            translate(&ev(EV_KEY, 46, 1), &mut m),
+            translate_inner(&ev(EV_KEY, 46, 1), &mut m),
             vec![UiEvent::Ctrl('c', false)] // KEY_C
         );
         // 松开后恢复为普通字符
-        assert!(translate(&ev(EV_KEY, KEY_LEFTCTRL, 0), &mut m).is_empty());
+        assert!(translate_inner(&ev(EV_KEY, KEY_LEFTCTRL, 0), &mut m).is_empty());
         assert!(!m.ctrl);
-        assert_eq!(translate(&ev(EV_KEY, 46, 1), &mut m), vec![UiEvent::Char('c')]);
+        assert_eq!(translate_inner(&ev(EV_KEY, 46, 1), &mut m), vec![UiEvent::Char('c')]);
     }
 
     #[test]
@@ -799,7 +873,7 @@ mod tests {
         // Ctrl+Shift+C 与 Ctrl+C 必须是**不同的**事件：前者是"复制"，后者是"中断"
         let mut m = Mods { ctrl: true, shift: true, ..Default::default() };
         assert_eq!(
-            translate(&ev(EV_KEY, 46, 1), &mut m),
+            translate_inner(&ev(EV_KEY, 46, 1), &mut m),
             vec![UiEvent::Ctrl('c', true)]
         );
     }
@@ -808,17 +882,17 @@ mod tests {
     fn ctrl_with_symbol_is_swallowed() {
         // Ctrl+; 不应漏出 ';'（否则按住 Ctrl 打字会出现散字）
         let mut m = Mods { ctrl: true, ..Default::default() };
-        assert!(translate(&ev(EV_KEY, 39, 1), &mut m).is_empty());
+        assert!(translate_inner(&ev(EV_KEY, 39, 1), &mut m).is_empty());
     }
 
     #[test]
     fn shift_uppercases_and_shifts_digits() {
         let mut m = Mods::default();
-        translate(&ev(EV_KEY, KEY_LEFTSHIFT, 1), &mut m);
-        assert_eq!(translate(&ev(EV_KEY, 30, 1), &mut m), vec![UiEvent::Char('A')]);
+        translate_inner(&ev(EV_KEY, KEY_LEFTSHIFT, 1), &mut m);
+        assert_eq!(translate_inner(&ev(EV_KEY, 30, 1), &mut m), vec![UiEvent::Char('A')]);
         // 按住 Shift 时数字 1–4 让位给上档符号，而不是触发布局切换
-        assert_eq!(translate(&ev(EV_KEY, 2, 1), &mut m), vec![UiEvent::Char('!')]);
-        assert_eq!(translate(&ev(EV_KEY, 3, 1), &mut m), vec![UiEvent::Char('@')]);
+        assert_eq!(translate_inner(&ev(EV_KEY, 2, 1), &mut m), vec![UiEvent::Char('!')]);
+        assert_eq!(translate_inner(&ev(EV_KEY, 3, 1), &mut m), vec![UiEvent::Char('@')]);
     }
 
     #[test]
@@ -854,8 +928,8 @@ mod tests {
     #[test]
     fn alt_combo_does_not_leak_char() {
         let mut m = Mods::default();
-        translate(&ev(EV_KEY, KEY_LEFTALT, 1), &mut m);
-        assert!(translate(&ev(EV_KEY, 30, 1), &mut m).is_empty());
+        translate_inner(&ev(EV_KEY, KEY_LEFTALT, 1), &mut m);
+        assert!(translate_inner(&ev(EV_KEY, 30, 1), &mut m).is_empty());
     }
     /// evdev 的 L 键码。模块顶层只定义用得到的几个键 —— 这里自带一个，
     /// 避免为了测试在生产代码里加一个恒不被使用的常量（那会触发死代码警告）。
@@ -868,14 +942,14 @@ mod tests {
     #[test]
     fn super_key_is_tracked_and_produces_events() {
         let mut m = Mods::default();
-        assert!(translate(&ev(EV_KEY, KEY_LEFTMETA, 1), &mut m).is_empty());
+        assert!(translate_inner(&ev(EV_KEY, KEY_LEFTMETA, 1), &mut m).is_empty());
         assert!(m.meta, "Meta 状态应被记住");
         // Super+L → Super('l')，且**不能**退化成一个 'l' 字符
-        assert_eq!(translate(&ev(EV_KEY, KEY_L, 1), &mut m), vec![UiEvent::Super('l', false)]);
+        assert_eq!(translate_inner(&ev(EV_KEY, KEY_L, 1), &mut m), vec![UiEvent::Super('l', false)]);
         // 松开 Meta 后恢复普通字符
-        assert!(translate(&ev(EV_KEY, KEY_LEFTMETA, 0), &mut m).is_empty());
+        assert!(translate_inner(&ev(EV_KEY, KEY_LEFTMETA, 0), &mut m).is_empty());
         assert!(!m.meta);
-        assert_eq!(translate(&ev(EV_KEY, KEY_L, 1), &mut m), vec![UiEvent::Char('l')]);
+        assert_eq!(translate_inner(&ev(EV_KEY, KEY_L, 1), &mut m), vec![UiEvent::Char('l')]);
     }
 
     /// Super 组合键**不能退化成普通字符**（与 Alt 一致）；右 Meta 同理。
@@ -886,29 +960,29 @@ mod tests {
     #[test]
     fn super_with_non_alnum_does_not_leak_a_char() {
         let mut m = Mods::default();
-        translate(&ev(EV_KEY, KEY_LEFTMETA, 1), &mut m);
+        translate_inner(&ev(EV_KEY, KEY_LEFTMETA, 1), &mut m);
         // 数字键位：收成组合键（虚拟桌面需要），**不是**普通字符
-        let got = translate(&ev(EV_KEY, KEY_1, 1), &mut m);
+        let got = translate_inner(&ev(EV_KEY, KEY_1, 1), &mut m);
         assert_eq!(got, vec![UiEvent::Super('1', false)]);
         assert!(
             !got.iter().any(|e| matches!(e, UiEvent::Char(_))),
             "Super 组合键绝不能漏成普通字符"
         );
         // 带 Shift 时要区分开（Super+Shift+1 = 把窗口搬过去）
-        translate(&ev(EV_KEY, KEY_LEFTSHIFT, 1), &mut m);
-        let got2 = translate(&ev(EV_KEY, KEY_1, 1), &mut m);
+        translate_inner(&ev(EV_KEY, KEY_LEFTSHIFT, 1), &mut m);
+        let got2 = translate_inner(&ev(EV_KEY, KEY_1, 1), &mut m);
         assert_eq!(got2, vec![UiEvent::Super('1', true)], "Shift 必须被带上");
-        translate(&ev(EV_KEY, KEY_LEFTSHIFT, 0), &mut m);
+        translate_inner(&ev(EV_KEY, KEY_LEFTSHIFT, 0), &mut m);
         // 标点键位仍然什么都不产生（避免漏出 `,` 这种散字）。
         // 51 是 `key_char` 里映射成逗号的那个键位（见该函数）。
         assert!(
-            translate(&ev(EV_KEY, 51, 1), &mut m).is_empty(),
+            translate_inner(&ev(EV_KEY, 51, 1), &mut m).is_empty(),
             "Super+标点不该产生任何事件"
         );
         let mut m2 = Mods::default();
-        translate(&ev(EV_KEY, KEY_RIGHTMETA, 1), &mut m2);
+        translate_inner(&ev(EV_KEY, KEY_RIGHTMETA, 1), &mut m2);
         assert!(m2.meta, "右 Meta 也应算 Meta");
-        assert_eq!(translate(&ev(EV_KEY, KEY_L, 1), &mut m2), vec![UiEvent::Super('l', false)]);
+        assert_eq!(translate_inner(&ev(EV_KEY, KEY_L, 1), &mut m2), vec![UiEvent::Super('l', false)]);
     }
 
     /// **回归：三个历史 bug 的状态组合都被钉住**（批次 AQ-1）。

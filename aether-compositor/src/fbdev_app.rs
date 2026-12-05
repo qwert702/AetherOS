@@ -89,6 +89,9 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
     let mut wayland_ptr: Option<(u32, u32)> = None;
     // 上一帧的按键状态：用来把 `mouse_down` 这个电平变成按下/松开两个边沿
     let mut wayland_down_prev = false;
+    // 键盘焦点在哪（连接号, surface id）。与指针焦点**分开**：鼠标移出窗口
+    // 不清键盘焦点 —— 真桌面就是这样，移开鼠标还能继续打字。
+    let mut wayland_kbd: Option<(u32, u32)> = None;
 
     // 输入/UI 状态
     let mut mouse = (w as f32 / 2.0, h as f32 / 2.0);
@@ -180,7 +183,24 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                 &mut wayland_ptr,
                 mouse_down,
                 &mut wayland_down_prev,
+                &mut wayland_kbd,
             );
+            // 焦点窗口关掉了就必须收回键盘焦点。**这条漏了是灾难**：
+            // `wayland_kbd` 还指着一个已经不存在的连接，上面那段分流会把
+            // 所有按键发给它 —— 表现为"客户端一关，整个系统打字全失效"，
+            // 而且没有任何报错。
+            if let Some((kc, ks)) = wayland_kbd {
+                let alive = desktop.wins.iter().any(|w| {
+                    matches!(w.kind, draw::WinKind::Wayland)
+                        && w.wayland
+                            .as_ref()
+                            .is_some_and(|ws| ws.conn == kc && ws.surface_id == ks)
+                });
+                if !alive {
+                    srv.keyboard_leave(kc);
+                    wayland_kbd = None;
+                }
+            }
         }
 
         // ---- 1. evdev 输入（drain 本帧积累的全部事件）----
@@ -214,6 +234,34 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                 apply_pointer(&ev, &mut mouse, renderer.settings.mouse_speed_pct as f32 / 100.0, w, h);
                 handle_lock_key(&mut renderer.lock, &ev);
                 continue;
+            }
+            // Wayland 键盘（A2 后续）：焦点在客户端窗口里时，按键交给客户端。
+            //
+            // 顺序必须在锁屏之后：锁着的时候 Wayland 窗口在锁屏"下面"，
+            // 谁也不能从锁屏底下收到按键（那是锁屏旁路）。也在向导之前：
+            // 向导一开着就该独占键盘。
+            //
+            // 为什么连语义事件一起吞：一次物理按键会产出 `[Key, Char]` 两条，
+            // `Key` 已经转发给客户端了；若 `Char` 继续往下走，在客户端里打
+            // "l" 会同时打到后面终端的输入行里 —— 用户看到的是"字打进了两个地方"。
+            if let (Some(srv), Some((conn, _))) = (wayland_srv.as_ref(), wayland_kbd) {
+                match &ev {
+                    input::UiEvent::Key { code, pressed } => {
+                        srv.keyboard_key(conn, *code, *pressed);
+                        continue;
+                    }
+                    // Super / 布局键是**合成器自己的全局快捷键**，不吞：虚拟桌面
+                    // 切换、分屏在客户端窗口里也必须能用。（副作用：客户端也会
+                    // 收到这一下 Super+数字，多为一套工具包不产生字符的修饰组合。）
+                    input::UiEvent::Super(_, _) | input::UiEvent::LayoutKey(_) => {}
+                    input::UiEvent::Char(_)
+                    | input::UiEvent::Enter
+                    | input::UiEvent::Backspace
+                    | input::UiEvent::Escape
+                    | input::UiEvent::Ctrl(_, _)
+                    | input::UiEvent::Nav(_) => continue,
+                    _ => {}
+                }
             }
             // §5.8 首次启动向导：**优先级高于命令面板与 DNS 编辑** ——
             // 开机第一次进来时它是当前唯一该做的事，别的浮层不该抢键。
@@ -812,6 +860,12 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                         input::EnterIntent::Nothing => {}
                     }
                 }
+                // 原始按键：只在 Wayland 有键盘焦点时被转发（那段分流在前面，
+                // 已经 `continue`）。走到这里说明焦点在合成器这边 —— 这个键
+                // 已经由它上面的语义事件（Char/Ctrl/Nav…）表达过了，不需要
+                // 第二遍处理。**显式列出而不是 `_`**：将来加一个事件变体时，
+                // 编译器会逼着人在这里想一次"它该归谁"。
+                input::UiEvent::Key { .. } => {}
             }
         }
 

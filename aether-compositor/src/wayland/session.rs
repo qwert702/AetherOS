@@ -85,6 +85,17 @@ pub struct Session {
     /// **没有它就没法收敛事件**：`wl_pointer.motion` 的语义是"相对 enter 时的
     /// 那个 surface"，服务端必须记住是谁，否则客户端收到一个它不认识坐标系的运动。
     pub pointer_focus: Option<u32>,
+    /// `get_keyboard` 创建的 `wl_keyboard` 对象 id
+    pub keyboard: Option<u32>,
+    /// 键盘焦点所在的 surface（点击窗口内容区时设，点别处清）
+    pub keyboard_focus: Option<u32>,
+    /// `wl_keyboard.modifiers` 的 depressed 位（xkb 的 modifier index 位图）
+    mods_depressed: u32,
+    /// 锁定位（CapsLock，xkb index 1）
+    mods_locked: u32,
+    /// 当前按下的键（evdev keycode）—— `enter` 要把它们一起发给客户端，
+    /// 否则客户端不知道"进来的时候 Shift 是按住还是松开"
+    pressed_keys: Vec<u32>,
 }
 
 impl Default for Session {
@@ -116,6 +127,11 @@ impl Session {
             seat: None,
             pointer: None,
             pointer_focus: None,
+            keyboard: None,
+            keyboard_focus: None,
+            mods_depressed: 0,
+            mods_locked: 0,
+            pressed_keys: Vec::new(),
         }
     }
 
@@ -342,10 +358,18 @@ impl Session {
         }
         if iface.name == "wl_seat" {
             // bind 之后必须立刻告诉客户端"这张椅子有什么"：不发 capabilities
-            // 客户端会一直等（它不知道要不要 get_pointer）。只报 POINTER ——
-            // 键盘没实现，报了就是骗。
+            // 客户端会一直等（它不知道要不要 get_pointer）。
+            //
+            // 2026-12-05 起 KEYBOARD 也报了：键盘事件已经能发；keymap 走
+            // format=0（no_keymap）—— 客户端用自己的 xkb 数据编译键位表。
+            // 这不是"标准做法"（标准是服务端用 memfd 发 xkb 文本），
+            // 但它是协议内的合法值，且不需要 fd 通道。代价写在 README 里。
             self.seat = Some(new_id);
-            out.push(event(new_id, 0, vec![Arg::Uint(seat_cap::POINTER)]));
+            out.push(event(
+                new_id,
+                0,
+                vec![Arg::Uint(seat_cap::POINTER | seat_cap::KEYBOARD)],
+            ));
             // name 是 v2 起才有的字段；客户端按 v1 bind 时发它会被当成未知事件
             if ver >= 2 {
                 out.push(event(new_id, 1, vec![Arg::Str("seat0".into())]));
@@ -594,7 +618,16 @@ impl Session {
             1 => {
                 let id = arg_newid(msg, 0)?;
                 self.insert_object(id, "wl_keyboard", 4)?;
-                Ok(vec![])
+                self.keyboard = Some(id);
+                // **必须先发 keymap**，客户端收到它之前不会接受任何 key 事件。
+                // format=0 = `no_keymap`：客户端用自己的 xkb 数据编译键位表。
+                // 标准做法是 format=1 + memfd（xkb 文本），那要先有 SCM_RIGHTS
+                // 发送能力（见 server 头注释）。三个参数与签名 "uhu" 一一对应。
+                Ok(vec![event(
+                    id,
+                    0,
+                    vec![Arg::Uint(0), Arg::Fd(-1), Arg::Uint(0)],
+                )])
             }
             2 => Err(ProtocolError {
                 object_id: msg.object_id,
@@ -705,6 +738,100 @@ impl Session {
             4,
             vec![Arg::Uint(time_ms), Arg::Uint(axis), Arg::Fixed(value)],
         )]
+    }
+
+    // ---- 键盘事件生成（2026-12-05）----
+    //
+    // 与指针一样：没有 `wl_keyboard` 对象就静默返回空。多一条约束 ——
+    // **客户端在收到 `keymap` 之前不会接受任何 key 事件**，所以 keymap 是在
+    // `get_keyboard` 那一刻就发出去的（见 `handle_seat`）。
+
+    /// 把键盘焦点移交给 `surface`（桌面点击窗口内容区时调用）。
+    pub fn keyboard_enter(&mut self, surface: u32) -> Vec<Message> {
+        let Some(kb) = self.keyboard else { return Vec::new() };
+        if !self.surfaces.contains_key(&surface) || self.keyboard_focus == Some(surface) {
+            return Vec::new();
+        }
+        let mut out = self.keyboard_leave();
+        self.keyboard_focus = Some(surface);
+        let serial = self.next_serial();
+        // `keys` 是"进入时还按着的键"：不带它，客户端不知道 Shift 现在是按住的
+        let mut keys = Vec::with_capacity(self.pressed_keys.len() * 4);
+        for k in &self.pressed_keys {
+            keys.extend_from_slice(&(*k + 8).to_le_bytes());
+        }
+        out.push(event(
+            kb,
+            1,
+            vec![Arg::Uint(serial), Arg::Object(surface), Arg::Array(keys)],
+        ));
+        out
+    }
+
+    /// 收回键盘焦点（点到非 Wayland 区域、或窗口销毁时）。
+    pub fn keyboard_leave(&mut self) -> Vec<Message> {
+        let Some(kb) = self.keyboard else { return Vec::new() };
+        let Some(target) = self.keyboard_focus else { return Vec::new() };
+        self.keyboard_focus = None;
+        let serial = self.next_serial();
+        vec![event(kb, 2, vec![Arg::Uint(serial), Arg::Object(target)])]
+    }
+
+    /// 一个按键。`code` 是 evdev 原值，发出去时 **+8**（Wayland 的 keycode
+    /// 就是这个偏移，xkb 的 keycode 也一致）。
+    ///
+    /// 修饰键状态变化时先发 `modifiers` 再发 `key`：顺序反了客户端会用旧的
+    /// 修饰状态去解释这一次按键（Ctrl+C 变成一个裸 'c'）。
+    pub fn keyboard_key(&mut self, code: u16, pressed: bool, time_ms: u32) -> Vec<Message> {
+        let Some(kb) = self.keyboard else { return Vec::new() };
+        if self.keyboard_focus.is_none() {
+            return Vec::new();
+        }
+        let code32 = code as u32;
+        let bit = mods_bit(code);
+        let before = self.mods_depressed;
+        let locked_before = self.mods_locked;
+        // CapsLock 是**锁存**，不是按住：按一次翻转一位
+        if code == KEY_CAPSLOCK && pressed {
+            self.mods_locked ^= 1 << 1;
+        }
+        if pressed {
+            if !self.pressed_keys.contains(&code32) {
+                self.pressed_keys.push(code32);
+            }
+            self.mods_depressed |= bit;
+        } else {
+            self.pressed_keys.retain(|k| *k != code32);
+            self.mods_depressed &= !bit;
+        }
+
+        let mut out = Vec::new();
+        if self.mods_depressed != before || self.mods_locked != locked_before {
+            let serial = self.next_serial();
+            out.push(event(
+                kb,
+                4,
+                vec![
+                    Arg::Uint(serial),
+                    Arg::Uint(self.mods_depressed),
+                    Arg::Uint(0), // latched
+                    Arg::Uint(self.mods_locked),
+                    Arg::Uint(0), // group
+                ],
+            ));
+        }
+        let serial = self.next_serial();
+        out.push(event(
+            kb,
+            3,
+            vec![
+                Arg::Uint(serial),
+                Arg::Uint(time_ms),
+                Arg::Uint(code32 + 8),
+                Arg::Uint(if pressed { 1 } else { 0 }),
+            ],
+        ));
+        out
     }
 
     fn handle_xdg_wm_base(&mut self, msg: &Message) -> Result<Vec<Message>, ProtocolError> {
@@ -843,6 +970,11 @@ impl Session {
         // 一个已销毁的对象发事件，客户端收到就是协议错误
         if self.pointer_focus == Some(surface) {
             self.pointer_focus = None;
+        }
+        // 键盘焦点同理：焦点 surface 没了还继续发 key，客户端会拿着一个
+        // 已销毁的 surface 去解释事件
+        if self.keyboard_focus == Some(surface) {
+            self.keyboard_focus = None;
         }
     }
 
@@ -989,6 +1121,9 @@ mod tests {
     /// 输入相关的对象 id（避开上面那组，免得撞车）
     const SEAT: u32 = 20;
     const POINTER: u32 = 21;
+    const KEYBOARD: u32 = 22;
+    /// 第二块 surface（测"焦点换窗口"用；别拿 `SURFACE + 1`，那是 BUFFER）
+    const SURFACE2: u32 = 23;
 
     fn setup_registry() -> Session {
         let mut s = Session::new();
@@ -1152,7 +1287,10 @@ mod tests {
         assert_eq!(out.len(), 2, "capabilities + name");
         assert_eq!(out[0].object_id, SEAT);
         assert_eq!(out[0].opcode, 0, "第一个是 capabilities");
-        assert_eq!(out[0].args[0], Arg::Uint(seat_cap::POINTER));
+        assert_eq!(
+            out[0].args[0],
+            Arg::Uint(seat_cap::POINTER | seat_cap::KEYBOARD)
+        );
         assert_eq!(out[1].opcode, 1, "第二个是 name");
         assert_eq!(out[1].args[0], Arg::Str("seat0".into()));
         assert_eq!(s.seat, Some(SEAT), "会话要记住 seat 对象");
@@ -1183,10 +1321,10 @@ mod tests {
         assert_eq!(out[0].opcode, 0);
     }
 
-    /// **诚实性**：不能声明 KEYBOARD（没有 keymap 通道），也不能声明 TOUCH。
-    /// 声明了却发不出事件，客户端会等一个永远不来的事件。
+    /// **诚实性**：不声明 TOUCH（没有触摸设备）。
+    /// KEYBOARD 从 2026-12-05 起如实声明 —— 键盘事件已经能发。
     #[test]
-    fn seat_claims_pointer_only() {
+    fn seat_claims_pointer_and_keyboard_but_not_touch() {
         let mut s = setup_registry();
         let name = s.global_name_of("wl_seat");
         let out = s
@@ -1205,7 +1343,7 @@ mod tests {
             )
             .unwrap();
         let Arg::Uint(caps) = out[0].args[0] else { panic!("capabilities 应是 uint") };
-        assert_eq!(caps & seat_cap::KEYBOARD, 0, "键盘没实现，不能报");
+        assert_eq!(caps & seat_cap::KEYBOARD, seat_cap::KEYBOARD, "键盘已实现，要报");
         assert_eq!(caps & seat_cap::TOUCH, 0, "没有触摸设备");
     }
 
@@ -1836,5 +1974,131 @@ mod tests {
             !s.surfaces.contains_key(&3000),
             "对象没插进去时，surface 辅助表也不许插入（修复前会留下悬空状态）"
         );
+    }
+    // ---- 键盘（2026-12-05）----
+
+    fn setup_keyboard() -> Session {
+        let mut s = setup_input();
+        s.handle(
+            &Message { object_id: SEAT, opcode: 1, args: vec![Arg::NewId(KEYBOARD)] }
+                .encode("n"),
+        )
+        .unwrap();
+        s
+    }
+
+    /// `get_keyboard` 的**第一件事**是发 keymap。客户端拿到它之前会把 key
+    /// 事件全部丢掉（协议要求），所以这条"必须先发"的性质要测。
+    #[test]
+    fn get_keyboard_sends_no_keymap_first() {
+        let mut s = setup_input();
+        let out = s
+            .handle(
+                &Message { object_id: SEAT, opcode: 1, args: vec![Arg::NewId(KEYBOARD)] }
+                    .encode("n"),
+            )
+            .unwrap();
+        assert_eq!(out.len(), 1, "就一条 keymap");
+        assert_eq!(out[0].object_id, KEYBOARD);
+        assert_eq!(out[0].opcode, 0, "keymap");
+        assert_eq!(out[0].args[0], Arg::Uint(0), "format=0 即 no_keymap");
+        assert_eq!(out[0].args[1], Arg::Fd(-1), "没有 fd：-1");
+        assert_eq!(out[0].args[2], Arg::Uint(0), "size=0");
+    }
+
+    /// 有 `wl_keyboard` 但没有焦点：一个 key 都不能发（协议要求先 enter）。
+    #[test]
+    fn key_events_need_keyboard_focus() {
+        let mut s = setup_keyboard();
+        assert!(s.keyboard_key(30, true, 1).is_empty());
+        assert_eq!(s.keyboard_focus, None);
+    }
+
+    /// keycode 发出去要 +8：evdev 的 30(A) 在 Wayland 上是 38。
+    /// 少了这个偏移，客户端会把所有键当成别的键（A 变 Ctrl 之类）。
+    #[test]
+    fn key_events_add_the_eight_offset() {
+        let mut s = setup_keyboard();
+        s.keyboard_enter(SURFACE);
+        let out = s.keyboard_key(30, true, 777);
+        assert_eq!(out.len(), 1, "不带修饰位时只有 key");
+        assert_eq!(out[0].opcode, 3, "key");
+        assert_eq!(out[0].args[1], Arg::Uint(777), "时间戳");
+        assert_eq!(out[0].args[2], Arg::Uint(38), "30 + 8");
+        assert_eq!(out[0].args[3], Arg::Uint(1), "1 = 按下");
+        assert_eq!(s.keyboard_key(30, false, 778)[0].args[3], Arg::Uint(0));
+    }
+
+    /// 修饰键状态变化必须**先**发 modifiers：顺序反了客户端会用旧状态解释
+    /// 这一次按键（Ctrl+C 变成一个裸 'c'）。
+    #[test]
+    fn modifier_change_is_announced_before_the_key() {
+        let mut s = setup_keyboard();
+        s.keyboard_enter(SURFACE);
+        let out = s.keyboard_key(29, true, 100); // LEFTCTRL
+        assert_eq!(out.len(), 2, "modifiers + key");
+        assert_eq!(out[0].opcode, 4, "modifiers");
+        assert_eq!(out[0].args[1], Arg::Uint(mod_index::CONTROL), "depressed 只有 Ctrl 位");
+        assert_eq!(out[1].opcode, 3, "key");
+        // 松开 Ctrl：又一条 modifiers，位清零
+        let out = s.keyboard_key(29, false, 101);
+        assert_eq!(out[0].opcode, 4);
+        assert_eq!(out[0].args[1], Arg::Uint(0));
+    }
+
+    /// CapsLock 是**锁存**：按住不放只翻转一次，松开不还原。
+    #[test]
+    fn capslock_latches_instead_of_holding() {
+        let mut s = setup_keyboard();
+        s.keyboard_enter(SURFACE);
+        s.keyboard_key(KEY_CAPSLOCK, true, 1);
+        let out = s.keyboard_key(KEY_CAPSLOCK, false, 2);
+        let Arg::Uint(locked) = out[0].args[3] else { panic!("locked 应是 uint") };
+        assert_eq!(locked, mod_index::LOCK, "按下后锁定位是 1");
+        s.keyboard_key(KEY_CAPSLOCK, true, 3);
+        s.keyboard_key(KEY_CAPSLOCK, false, 4);
+        assert_eq!(s.mods_locked, 0, "再按一次解开");
+    }
+
+    /// 进入时要把"还按着的键"一起报上去：否则客户端不知道 Shift 是按住状态
+    /// （它会把接下来的字母当小写）。
+    #[test]
+    fn keyboard_enter_reports_held_keys() {
+        let mut s = setup_keyboard();
+        s.keyboard_enter(SURFACE);
+        s.keyboard_key(42, true, 1); // LEFTSHIFT 按住
+        // 建第二块 surface 并进入
+        s.handle(
+            &Message { object_id: COMPOSITOR, opcode: 0, args: vec![Arg::NewId(SURFACE2)] }
+                .encode("n"),
+        )
+        .unwrap();
+        let out = s.keyboard_enter(SURFACE2);
+        let enter = out.last().unwrap();
+        assert_eq!(enter.opcode, 1, "最后一条是 enter 新的");
+        let Arg::Array(keys) = &enter.args[2] else { panic!("第三个参数是 array") };
+        assert_eq!(keys, &(42u32 + 8).to_le_bytes().to_vec(), "带上按住的 Shift(+8)");
+        assert_eq!(s.keyboard_focus, Some(SURFACE2), "焦点已切换");
+    }
+
+    /// 焦点 surface 被销毁：焦点必须清掉，否则下一个按键会对着
+    /// 一个已销毁的对象发（客户端会直接断开）。
+    #[test]
+    fn destroying_focused_surface_clears_keyboard_focus() {
+        let mut s = setup_keyboard();
+        s.keyboard_enter(SURFACE);
+        s.handle(&Message { object_id: SURFACE, opcode: 0, args: vec![] }.encode(""))
+            .unwrap();
+        assert_eq!(s.keyboard_focus, None);
+        assert!(s.keyboard_key(30, true, 1).is_empty());
+    }
+
+    /// 同一个 surface 重复 enter 不发第二条（否则客户端会重置输入上下文，
+    /// 表现为正在输入的内容被清空）。
+    #[test]
+    fn entering_the_same_surface_twice_is_a_noop() {
+        let mut s = setup_keyboard();
+        assert_eq!(s.keyboard_enter(SURFACE).len(), 1);
+        assert!(s.keyboard_enter(SURFACE).is_empty());
     }
 }

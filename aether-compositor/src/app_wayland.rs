@@ -36,6 +36,7 @@ pub fn sync_wayland_pointer(
     prev: &mut Option<(u32, u32)>,
     down: bool,
     down_prev: &mut bool,
+    kbd: &mut Option<(u32, u32)>,
 ) {
     // 最上层的 Wayland 窗口（从后往前找：后画的在上面）
     let hit = desktop.wins.iter().rev().find_map(|w| {
@@ -79,6 +80,26 @@ pub fn sync_wayland_pointer(
     // 按键：只在边沿发一次。按住不发重复，符合 `wl_pointer.button` 的语义
     // （重复是键盘的 auto-repeat 概念，指针没有）。
     if down != *down_prev {
+        if down {
+            // 键盘焦点只在"按下"那一刻决定归属。鼠标移动不改变它 ——
+            // 真桌面就是这样：光标移出窗口，键盘还在那个窗口里。
+            match hit {
+                Some((conn, sid, _, _)) => {
+                    if *kbd != Some((conn, sid)) {
+                        srv.keyboard_enter(conn, sid);
+                        *kbd = Some((conn, sid));
+                    }
+                }
+                // 点到了不是 Wayland 内容区的地方（终端、Dock、壁纸）：
+                // 键盘必须交还合成器，否则打字进了那个"看不见的"窗口
+                None => {
+                    if let Some((kc, _)) = *kbd {
+                        srv.keyboard_leave(kc);
+                        *kbd = None;
+                    }
+                }
+            }
+        }
         if let Some((conn, _)) = *prev {
             srv.pointer_button(conn, wayland::protocol::btn::LEFT, down);
         }

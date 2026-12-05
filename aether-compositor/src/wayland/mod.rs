@@ -10,15 +10,18 @@
 //!
 //! | 做 | 不做 |
 //! |---|---|
-//! | `wl_display` / `wl_registry` / `wl_callback` | `wl_keyboard`（键盘 —— 只定义接口占位，没有 keymap 通道） |
+//! | `wl_display` / `wl_registry` / `wl_callback` | `wl_output`（多显示器）、`wl_touch` |
 //! | `wl_compositor` / `wl_surface` / `wl_region` | `wl_output`（多显示器） |
 //! | `wl_shm` / `wl_shm_pool` / `wl_buffer` | `wl_subsurface`、多缓冲协议扩展 |
 //! | `xdg_wm_base` / `xdg_surface` / `xdg_toplevel` | 装饰、popup、layer-shell |
-//! | `wl_seat` / `wl_pointer`（2026-12-04：指针能进/离开/移动/按键/滚轮） | `wl_touch` |
+//! | `wl_seat` / `wl_pointer`（2026-12-04：进/离开/移动/按键/滚轮） | 输入法（`text_input`） |
+//! | `wl_keyboard`（2026-12-05：keymap/enter/leave/key/modifiers） | 服务端下发 xkb 键位表（要 fd 通道） |
 //!
 //! spike 的验收只有一条：**一个 `wl_shm` 客户端能画出一块矩形并 map 成顶层窗口。**
-//! 输入是 2026-12-04 之后补的：`wl_seat` 只声明 `POINTER` 能力，客户端能收到
-//! enter/leave/motion/button/axis —— 「能看到」变成「能点」。
+//! 输入分两步补：2026-12-04 指针（`wl_seat` 声明 `POINTER`，客户端收到
+//! enter/leave/motion/button/axis，「能看到」变成「能点」）；2026-12-05 键盘
+//! （声明 `POINTER | KEYBOARD`，`keymap` 走 `format=0` = 客户端自带 xkb 数据，
+//! 之后 enter/leave/key/modifiers —— 「能点」变成「能打字」）。
 //!
 //! 分层：
 //!

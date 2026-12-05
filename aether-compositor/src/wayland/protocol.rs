@@ -252,6 +252,34 @@ pub mod btn {
     pub const MIDDLE: u32 = 0x112;
 }
 
+/// xkb 的修饰键索引（`wl_keyboard.modifiers` 的位就是这些索引）。
+///
+/// **这些数字不是随便定的**：它们来自 xkb 的"标准键位表"（evdev 默认规则），
+/// 客户端拿到 `depressed` 位图后按同样的索引去查自己的修饰表。改成别的值，
+/// Shift 就会被客户端理解成 CapsLock。
+pub mod mod_index {
+    pub const SHIFT: u32 = 1 << 0;
+    pub const LOCK: u32 = 1 << 1;
+    pub const CONTROL: u32 = 1 << 2;
+    pub const MOD1: u32 = 1 << 3; // Alt
+    pub const MOD4: u32 = 1 << 6; // Super
+}
+
+/// 把 evdev keycode 映射成它对应的修饰位（不是修饰键就是 0）。
+pub fn mods_bit(code: u16) -> u32 {
+    match code {
+        42 | 54 => mod_index::SHIFT,     // LEFTSHIFT / RIGHTSHIFT
+        58 => mod_index::LOCK,           // CAPSLOCK（另按"锁存"处理）
+        29 | 97 => mod_index::CONTROL,   // LEFTCTRL / RIGHTCTRL
+        56 | 100 => mod_index::MOD1,     // LEFTALT / RIGHTALT
+        125 | 126 => mod_index::MOD4,    // LEFTMETA / RIGHTMETA
+        _ => 0,
+    }
+}
+
+/// evdev 的 `KEY_CAPSLOCK` —— `mods_bit` 之外唯一需要额外动作的键。
+pub const KEY_CAPSLOCK: u16 = 58;
+
 #[cfg(test)]
 mod tests {
     use super::*;

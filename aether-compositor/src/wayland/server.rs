@@ -76,6 +76,12 @@ mod imp {
         Motion { x: f32, y: f32 },
         Button { button: u32, pressed: bool },
         Axis { axis: u32, value: f32 },
+        /// 键盘焦点交给某块 surface
+        KbdEnter { surface: u32 },
+        /// 收回键盘焦点
+        KbdLeave,
+        /// 一个按键（evdev 原值；+8 由 `Session` 做）
+        Key { code: u16, pressed: bool },
     }
 
     /// 监听中的 Wayland 服务端。
@@ -233,6 +239,21 @@ mod imp {
         pub fn pointer_axis(&self, conn: u32, axis: u32, value: f32) {
             self.push(conn, Input::Axis { axis, value });
         }
+
+        /// 把键盘焦点交给某块 surface（桌面点击它的内容区时）。
+        pub fn keyboard_enter(&self, conn: u32, surface: u32) {
+            self.push(conn, Input::KbdEnter { surface });
+        }
+
+        /// 收回键盘焦点（点到别处、或窗口关掉）。
+        pub fn keyboard_leave(&self, conn: u32) {
+            self.push(conn, Input::KbdLeave);
+        }
+
+        /// 一个按键。`code` 是 evdev 原值，`pressed=false` 表示松开。
+        pub fn keyboard_key(&self, conn: u32, code: u16, pressed: bool) {
+            self.push(conn, Input::Key { code, pressed });
+        }
     }
 
 
@@ -346,6 +367,9 @@ mod imp {
                         session.pointer_button(button, pressed, ms)
                     }
                     Input::Axis { axis, value } => session.pointer_axis(axis, value, ms),
+                    Input::KbdEnter { surface } => session.keyboard_enter(surface),
+                    Input::KbdLeave => session.keyboard_leave(),
+                    Input::Key { code, pressed } => session.keyboard_key(code, pressed, ms),
                 };
                 for ev in &events {
                     if stream.write_all(&encode_event(&session, ev)).is_err() {
@@ -643,6 +667,70 @@ mod imp {
             srv.pointer_leave(1);
             let ev = recv_heads(&mut s, 1);
             assert_eq!(ev.first(), Some(&(6, 1)), "应收到 wl_pointer.leave：{ev:?}");
+
+            drop(srv);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// 键盘端到端：get_keyboard → keymap → enter → key(evdev+8) 真的走过 socket。
+        ///
+        /// 这条测的是"接线"而不是协议细节：服务端是另一个线程，任何一步少一个
+        /// `sync`，事件就会被（正确地）丢在一个还不存在的对象上 —— 客户端"连上了
+        /// 却一个键都收不到"的典型原因就在这里。
+        #[test]
+        fn keyboard_events_reach_a_real_client() {
+            let (dir, path) = path_for("kbd");
+            let srv = WaylandServer::bind(&path).expect("bind 应成功");
+            let mut s = UnixStream::connect(&path).expect("客户端应能连上");
+            s.set_read_timeout(Some(std::time::Duration::from_secs(3))).expect("读超时");
+
+            // 1) registry → 4 个 global
+            send_req(&mut s, DISPLAY_ID, 1, vec![Arg::NewId(2)], "n");
+            let globals = recv_heads(&mut s, 4);
+            assert!(globals.len() >= 4, "应有 4 个 global：{globals:?}");
+
+            // 2) compositor + surface（都在同一次批处理里，无回包）
+            send_req(
+                &mut s,
+                2,
+                0,
+                vec![Arg::Uint(1), Arg::Str("wl_compositor".into()), Arg::Uint(4), Arg::NewId(3)],
+                "usun",
+            );
+            send_req(&mut s, 3, 0, vec![Arg::NewId(5)], "n");
+
+            // 3) bind wl_seat → capabilities（必须含 KEYBOARD，否则客户端不会 get_keyboard）
+            send_req(
+                &mut s,
+                2,
+                0,
+                vec![Arg::Uint(4), Arg::Str("wl_seat".into()), Arg::Uint(4), Arg::NewId(4)],
+                "usun",
+            );
+            let seat = recv_heads(&mut s, 2);
+            assert_eq!(seat.first(), Some(&(4, 0)), "第一条应是 capabilities：{seat:?}");
+
+            // 4) get_keyboard + sync：keymap 是 get_keyboard 的直接回包，
+            //    客户端在这条到达前不接受任何 key 事件
+            send_req(&mut s, 4, 1, vec![Arg::NewId(6)], "n");
+            send_req(&mut s, DISPLAY_ID, 0, vec![Arg::NewId(7)], "n");
+            let out = recv_heads(&mut s, 3);
+            assert!(out.contains(&(6, 0)), "应收到 wl_keyboard.keymap：{out:?}");
+
+            // 5) enter：桌面点击窗口内容区时推的
+            srv.keyboard_enter(1, 5);
+            let ev = recv_heads(&mut s, 1);
+            assert_eq!(ev.first(), Some(&(6, 1)), "应收到 wl_keyboard.enter：{ev:?}");
+
+            // 6) 一个按键：evdev 30(A) 到客户端应是 38（这条真走 encode_event）
+            srv.keyboard_key(1, 30, true);
+            let ev = recv_heads(&mut s, 1);
+            assert_eq!(ev.first(), Some(&(6, 3)), "应收到 wl_keyboard.key：{ev:?}");
+
+            // 7) 收回焦点：leave 也必须到
+            srv.keyboard_leave(1);
+            let ev = recv_heads(&mut s, 1);
+            assert_eq!(ev.first(), Some(&(6, 2)), "应收到 wl_keyboard.leave：{ev:?}");
 
             drop(srv);
             let _ = std::fs::remove_dir_all(&dir);
