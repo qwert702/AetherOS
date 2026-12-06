@@ -639,6 +639,69 @@ fn handle_request(
                 outputs,
             }]
         }
+        Request::FetchPage { url, max_chars } => {
+            // 浏览器窗口的网络出口。**仍然要求 UI 通道**：抓取本身只读，但它会把
+            // "这个地址存不存在、内容是什么"带回来 —— 没有界面的进程不该借这条
+            // 通路做地址探测（地址闸挡的是"连到内网"，挡不住挨个试公网端口）。
+            if !*is_ui {
+                audit_or_warn(gate, "fetch_page", Level::L0, verdict::REJECTED_NO_UI);
+                return vec![Response::Error {
+                    code: 403,
+                    message: "fetching a page requires a registered UI channel".into(),
+                }];
+            }
+            let target = crate::net_fetch::normalize_input_url(&url);
+            if target.is_empty() {
+                return vec![Response::PageFetched {
+                    ok: false,
+                    final_url: String::new(),
+                    title: String::new(),
+                    text: String::new(),
+                    message: "地址是空的".into(),
+                }];
+            }
+            let limit = crate::net_fetch::reader_max_chars(max_chars);
+            let args = serde_json::json!({ "url": &target });
+            match crate::net_fetch::fetch_with(&target, limit) {
+                Ok(p) => {
+                    if let Err(e) = gate.audit_call("fetch_page", Level::L0, &args, verdict::ALLOWED)
+                    {
+                        eprintln!("[aetherd] 审计写入失败（fetch_page）：{e}");
+                    }
+                    let mut notes: Vec<String> = Vec::new();
+                    if p.body_truncated {
+                        notes.push(format!(
+                            "正文超过 {} KiB，已截断",
+                            crate::net_fetch::MAX_BODY_BYTES / 1024
+                        ));
+                    }
+                    if p.text_truncated {
+                        notes.push(format!("正文较长，仅显示前 {} 字", p.text_limit));
+                    }
+                    vec![Response::PageFetched {
+                        ok: true,
+                        final_url: p.final_url,
+                        title: p.title.unwrap_or_default(),
+                        text: p.text,
+                        message: notes.join("；"),
+                    }]
+                }
+                Err(e) => {
+                    // 失败也要留痕：连不上/被闸门拒，都是"这个地址曾被访问过"这个事实的一部分
+                    if let Err(e2) = gate.audit_call("fetch_page", Level::L0, &args, verdict::FAILED)
+                    {
+                        eprintln!("[aetherd] 审计写入失败（fetch_page 失败分支）：{e2}");
+                    }
+                    vec![Response::PageFetched {
+                        ok: false,
+                        final_url: target,
+                        title: String::new(),
+                        text: String::new(),
+                        message: format!("{e}"),
+                    }]
+                }
+            }
+        }
         Request::ListRemovable => {
             // 可移动设备列表会暴露"这台机器上插了什么" —— 与快照/更新同一门槛。
             if !*is_ui {

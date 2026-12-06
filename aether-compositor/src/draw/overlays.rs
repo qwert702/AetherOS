@@ -121,7 +121,12 @@ pub fn draw_palette(
     let panel_w = 520.0f32.min(w as f32 - 80.0);
     let row_h = 34.0f32;
     let rows = p.visible().len();
-    let panel_h = 56.0 + row_h * rows as f32;
+    // 输入是网址时多一行「打开网址 …」：回车的行为由它决定（`palette::handle_key`
+    // 里也是网址优先），提示与行为必须同一套判定 —— 否则用户看到的是"打开这个网址"，
+    // 实际开的却是列表里那个标题恰好含这串字的文件。
+    let url_hint = p.url_hint();
+    let hint_h = if url_hint.is_some() { row_h } else { 0.0 };
+    let panel_h = 56.0 + row_h * rows as f32 + hint_h;
     let px = (w as f32 - panel_w) / 2.0;
     let py = (h as f32 * 0.18).max(24.0);
     fill_rect(
@@ -145,9 +150,30 @@ pub fn draw_palette(
         if p.query.is_empty() { 0.6 } else { 0.95 },
     );
 
-    // 结果行
+    // 结果行（有网址提示时整体下移一行）
+    let mut row_y0 = py + 56.0;
+    if let Some(u) = url_hint.as_deref() {
+        // 地址可能很长：保留头尾（尾巴是路径，比开头更有辨识度），中间省略
+        let mut shown = u.to_string();
+        let cs: Vec<char> = shown.chars().collect();
+        if cs.len() > 56 {
+            let head: String = cs[..20].iter().collect();
+            let tail: String = cs[cs.len() - 32..].iter().collect();
+            shown = format!("{head}…{tail}");
+        }
+        let label = format!(
+            "{}  {}",
+            crate::i18n::tr("打开网址", "Open URL"),
+            shown
+        );
+        tr.draw_bold(
+            buf, w, h, px + 20.0, row_y0 + 8.0, &label, font::BODY,
+            color::text(), 0.98,
+        );
+        row_y0 += row_h;
+    }
     for (i, hit) in p.visible().iter().enumerate() {
-        let y = py + 56.0 + row_h * i as f32;
+        let y = row_y0 + row_h * i as f32;
         let it = &p.items[hit.item];
         let sel = i == p.selected;
         // 命中区：整行可点（含右侧的类别标签）—— 点了就执行这一条
@@ -192,7 +218,7 @@ pub fn draw_palette(
 
     if rows == 0 {
         tr.draw(
-            buf, w, h, px + 20.0, py + 64.0,
+            buf, w, h, px + 20.0, py + 64.0 + hint_h,
             crate::i18n::tr("没有匹配项", "No matches"), font::BODY, color::text_dim(), 0.7,
         );
     }

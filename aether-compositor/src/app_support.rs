@@ -385,6 +385,18 @@ pub(crate) enum AiEvent {
         ok: bool,
         message: String,
     },
+    /// 网页抓回来了（浏览器通道，`Request::FetchPage` 的应答）。
+    ///
+    /// 五个字段原样带着：**标题与最终地址要显示**（用户必须知道自己在看哪一页，
+    /// 尤其是跳转之后），失败原因也是界面文案的一部分。
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    PageFetched {
+        ok: bool,
+        final_url: String,
+        title: String,
+        text: String,
+        message: String,
+    },
 }
 
 /// 应用来自 aetherd 的桌面行为（AI 操作桌面的落地端）。

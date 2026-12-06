@@ -81,6 +81,54 @@ pub(crate) fn fetch_removables(tx: mpsc::Sender<AiEvent>) {
     });
 }
 
+/// 抓一个网页（浏览器通道）。**后台线程**：网络等待最长 15 秒，
+/// 不能占住合成器的事件循环（否则这 15 秒里连鼠标都是冻的）。
+///
+/// 合成器自己不做 HTTP：它没有 TLS 栈。网络出口只有 aetherd 一处 ——
+/// 地址闸/跳转闸/体积闸也只在那一处，才不会各算一套。
+#[cfg(target_os = "linux")]
+pub(crate) fn fetch_page(tx: mpsc::Sender<AiEvent>, url: String) {
+    std::thread::spawn(move || {
+        let ev = match admin_request(&Request::FetchPage { url, max_chars: None }) {
+            Ok(Response::PageFetched {
+                ok,
+                final_url,
+                title,
+                text,
+                message,
+            }) => AiEvent::PageFetched {
+                ok,
+                final_url,
+                title,
+                text,
+                message,
+            },
+            Ok(Response::Error { code, message }) => AiEvent::PageFetched {
+                ok: false,
+                final_url: String::new(),
+                title: String::new(),
+                text: String::new(),
+                message: format!("被拒绝（{code}）：{message}"),
+            },
+            Ok(_) => AiEvent::PageFetched {
+                ok: false,
+                final_url: String::new(),
+                title: String::new(),
+                text: String::new(),
+                message: "打开网页：收到意外响应".into(),
+            },
+            Err(e) => AiEvent::PageFetched {
+                ok: false,
+                final_url: String::new(),
+                title: String::new(),
+                text: String::new(),
+                message: format!("连接 aetherd 失败：{e}"),
+            },
+        };
+        let _ = tx.send(ev);
+    });
+}
+
 /// 挂载或卸载一个可移动设备（§3.7）。**只传设备名**，能挂不能挂由 aetherd 判。
 #[cfg(target_os = "linux")]
 pub(crate) fn toggle_removable(tx: mpsc::Sender<AiEvent>, dev: String, mount: bool) {

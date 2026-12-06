@@ -31,6 +31,7 @@ mod app_clipboard;
 mod app_clip;
 use app_clipboard::*;
 mod app_service;
+mod app_browser;
 // 下面八个模块是 `app_main.rs` 的工具函数按职责拆出的，2026-12-02 一次性搬完：
 // 主循环只剩 `main` / `preview_main` 两个入口，辅助逻辑各归其位。
 mod app_input;

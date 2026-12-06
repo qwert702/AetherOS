@@ -315,6 +315,16 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                             run_palette_target(&mut desktop, &mut renderer, target, &mut toast);
                         }
                         crate::palette::PaletteAction::Close => renderer.palette.close(),
+                        crate::palette::PaletteAction::FetchUrl(url) => {
+                            // 先关面板：抓取要等网络（最长 15 秒），面板留着会像个卡死的框
+                            renderer.palette.close();
+                            // 后台线程去抓：网络等待不能占住这一帧的事件循环
+                            crate::app_service::fetch_page(ai_tx.clone(), url);
+                            toast = Some((
+                                toast_msg("正在打开网页…", "Loading page…"),
+                                std::time::Instant::now(),
+                            ));
+                        }
                         // Handled / Ignored 都是"吞掉"
                         _ => {}
                     }
@@ -1008,10 +1018,30 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                 renderer.peripherals_loaded = true;
             }
             AiEvent::RemovablesLoaded { devices } => {
-                    renderer.removables = devices;
-                    renderer.removables_loaded = true;
-                    renderer.removable_pending = None;
+                renderer.removables = devices;
+                renderer.removables_loaded = true;
+                renderer.removable_pending = None;
+            }
+            // 浏览器通道：抓回来的一页交给 `app_browser`（折行 + 建/复用窗口）。
+            // 失败不建空窗口 —— 只在通知里说原因，用户不必亲手关一个什么都没写的窗。
+            AiEvent::PageFetched {
+                ok,
+                final_url,
+                title,
+                text,
+                message,
+            } => {
+                if let Some(t) = crate::app_browser::show_page(
+                    &mut desktop,
+                    ok,
+                    final_url,
+                    title,
+                    text,
+                    message,
+                ) {
+                    push_toast(&mut toast, &mut renderer.notifs, t, notifications::Kind::Err);
                 }
+            }
                 AiEvent::RemovableAck { ok, message } => {
                     renderer.removable_pending = None;
                     renderer.removable_message = Some(message.clone());

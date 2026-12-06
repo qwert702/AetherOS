@@ -194,6 +194,21 @@ pub enum Request {
         tool: String,
         policy: ToolPolicyWire,
     },
+    /// 抓取一个网页（浏览器窗口用）。
+    ///
+    /// **与 AI 的 `fetch_url` 工具走同一套三道闸**（`aetherd::net_fetch`）：
+    /// 地址闸、跳转闸、体积闸一条不少。发起者是不是模型与该用哪道闸无关 ——
+    /// 公网 302 跳到 `192.168.1.1` 时，用户点进去和模型拼出来一样危险。
+    ///
+    /// 合成器自己不做 HTTP：它没有 TLS 栈（也不该为此多链一套），
+    /// 网络出口只有 aetherd 这一处，审计与闸门才不会各算一套。
+    FetchPage {
+        /// 用户输入的原始地址。**允许省略协议**（`example.com` 按 https 处理）。
+        url: String,
+        /// 正文保留多少字符。`None` 用服务端默认（阅读器上限，比 AI 上下文宽）。
+        #[serde(default)]
+        max_chars: Option<usize>,
+    },
 }
 
 /// 策略的**线上表示**（四态，与 aetherd 的 `ToolPolicy` 一一对应）。
@@ -611,6 +626,22 @@ pub enum Response {
         ok: bool,
         message: String,
     },
+    /// 网页抓取结果（`Request::FetchPage` 的应答）。
+    ///
+    /// `ok = false` 时 `message` 是**为什么**（DNS 失败 / 内网地址被拒 /
+    /// HTTP 非 200 / 内容类型不支持 / 跳转过多），界面原样显示 ——
+    /// 浏览器窗口报一句"加载失败"而不说原因，用户连换个地址试都不知道该改什么。
+    PageFetched {
+        ok: bool,
+        /// 跟完跳转之后的最终地址；失败时是清洗后的输入（可能被补了 `https://`）
+        final_url: String,
+        /// `<title>`；没有就是空串
+        title: String,
+        /// 正文（去标签、空白规范化、按 `max_chars` 截断）
+        text: String,
+        /// 截断/跳过说明；没有就是空串
+        message: String,
+    },
     ServiceAck {
         unit: String,
         ok: bool,
@@ -969,6 +1000,38 @@ mod tests {
     fn response_decodes() {
         let r: Response = decode(r#"{"type":"pong","payload":null}"#).unwrap();
         assert!(matches!(r, Response::Pong));
+    }
+
+    /// 浏览器通道：请求能省 `max_chars`，应答的五个字段原样往返。
+    ///
+    /// 「省字段」这条要测：合成器写的是 `max_chars: None`，序列化成 `null`；
+    /// 但**手写**协议包 / 更老的客户端可能直接不写这个键 —— 两种都要能解。
+    #[test]
+    fn fetch_page_messages_round_trip() {
+        let req = Request::FetchPage {
+            url: "example.com".into(),
+            max_chars: Some(40_000),
+        };
+        let back: Request = decode(&encode(&req)).unwrap();
+        assert!(matches!(back, Request::FetchPage { max_chars: Some(40_000), .. }));
+        let bare: Request =
+            decode("{\"type\":\"fetch_page\",\"payload\":{\"url\":\"example.com\"}}\n").unwrap();
+        assert!(matches!(bare, Request::FetchPage { max_chars: None, .. }));
+
+        let resp = Response::PageFetched {
+            ok: false,
+            final_url: "https://example.com/".into(),
+            title: String::new(),
+            text: String::new(),
+            message: "服务器返回 HTTP 404".into(),
+        };
+        let back: Response = decode(&encode(&resp)).unwrap();
+        match back {
+            Response::PageFetched { ok: false, message, .. } => {
+                assert!(message.contains("404"), "原因要原样带回来：{message}")
+            }
+            other => panic!("解出来的不是 PageFetched：{other:?}"),
+        }
     }
 
     #[test]

@@ -42,6 +42,9 @@ pub struct Page {
     pub body_truncated: bool,
     /// 文本被字符上限截断
     pub text_truncated: bool,
+    /// 这次用到的字符上限（`render` 要如实说出"仅保留前 N 字"，
+    /// 写死 `MAX_TEXT_CHARS` 会让阅读器窗口报出一个自己没用过的数字）
+    pub text_limit: usize,
     /// 实际读到的字节数
     pub bytes: usize,
 }
@@ -66,7 +69,7 @@ impl Page {
             notes.push(format!("正文超过 {} KiB 已截断", MAX_BODY_BYTES / 1024));
         }
         if self.text_truncated {
-            notes.push(format!("仅保留前 {MAX_TEXT_CHARS} 字"));
+            notes.push(format!("仅保留前 {} 字", self.text_limit));
         }
         s.push_str(&format!("（{}）\n\n", notes.join("；")));
         s.push_str(&self.text);
@@ -76,6 +79,32 @@ impl Page {
 
 /// 抓取。`raw` 是模型给的原始 URL。
 pub fn fetch(raw: &str) -> Result<Page> {
+    fetch_with(raw, MAX_TEXT_CHARS)
+}
+
+/// 浏览器窗口（`Request::FetchPage`）默认留多少字。
+///
+/// 比给模型的 8,000 宽得多：阅读器是**人在读**，一篇文章动辄两三万字，
+/// 8,000 字连一篇公众号都读不完。上限压在 40,000 字是因为 IPC 单行上限
+/// 1 MiB —— 40,000 个中文（UTF-8 三字节）约 120 KB，留足余量。
+pub const READER_MAX_CHARS: usize = 40_000;
+/// 调用方可以调小/调大，但不许把 IPC 撑爆，也不许要求"0 个字"。
+pub const READER_MAX_CHARS_CAP: usize = 120_000;
+
+/// 把调用方给的字符上限夹到可接受区间（纯函数，**可单测**）。
+///
+/// `None` → 阅读器默认；`Some(0)` → 也不能返回 0 —— `truncate_chars` 截到 0
+/// 会让"页面没有任何可读文本"这条错误在**明明抓到了**的页面上误报。
+pub fn reader_max_chars(want: Option<usize>) -> usize {
+    match want {
+        None => READER_MAX_CHARS,
+        Some(n) => n.clamp(1, READER_MAX_CHARS_CAP),
+    }
+}
+
+/// 抓取并指定正文上限（浏览器窗口用；AI 工具走 `fetch`）。
+pub fn fetch_with(raw: &str, max_chars: usize) -> Result<Page> {
+    let max_chars = max_chars.clamp(1, READER_MAX_CHARS_CAP);
     let mut t = parse_url(raw)?;
     check_resolves_public(&t)?;
     let agent = agent();
@@ -141,7 +170,7 @@ pub fn fetch(raw: &str) -> Result<Page> {
         } else {
             (None, normalize_ws(&raw_text))
         };
-        let (text, text_truncated) = truncate_chars(&text, MAX_TEXT_CHARS);
+        let (text, text_truncated) = truncate_chars(&text, max_chars);
         if text.is_empty() {
             bail!("页面没有任何可读文本（可能整页都是脚本或图片）");
         }
@@ -151,6 +180,7 @@ pub fn fetch(raw: &str) -> Result<Page> {
             text,
             body_truncated,
             text_truncated,
+            text_limit: max_chars,
             bytes,
         });
     }
@@ -192,6 +222,25 @@ impl Target {
             80
         }
     }
+}
+
+/// 地址栏输入补全：`example.com` → `https://example.com`。
+///
+/// 只补、不猜：输入里已经有 `://` 就原样交给 `parse_url` 去判（把用户写的
+/// `http://` 改成 `https://` 只会让原本能开的站连不上）。`//host/path`
+/// （协议相对写法，从网页里复制出来的）补 `https:`。
+pub fn normalize_input_url(raw: &str) -> String {
+    let s = raw.trim();
+    if s.is_empty() {
+        return String::new();
+    }
+    if s.contains("://") {
+        return s.to_string();
+    }
+    if let Some(rest) = s.strip_prefix("//") {
+        return format!("https://{rest}");
+    }
+    format!("https://{s}")
 }
 
 /// 语法层校验：scheme、userinfo、端口、主机名形态、IP 字面量。
@@ -622,6 +671,27 @@ fn entity_char(e: &str) -> Option<char> {
 mod tests {
     use super::*;
 
+    /// 地址栏补全：只补不猜。改协议（http → https）会被我们补成连不上的地址，
+    /// 所以有 `://` 就原样交给 `parse_url` 判，判不过再报错。
+    #[test]
+    fn input_url_completion_is_minimal() {
+        assert_eq!(normalize_input_url("example.com"), "https://example.com");
+        assert_eq!(normalize_input_url("  example.com/a?b=1 "), "https://example.com/a?b=1");
+        assert_eq!(normalize_input_url("http://example.com/"), "http://example.com/");
+        assert_eq!(normalize_input_url("//example.com/x"), "https://example.com/x");
+        assert_eq!(normalize_input_url("   "), "");
+    }
+
+    /// 阅读器的字符上限：`None` 用默认，`Some(0)` 不能被截成 0 字
+    /// （否则"页面没有任何可读文本"会在**明明抓到了**的页面上误报）。
+    #[test]
+    fn reader_limit_is_clamped_not_zero() {
+        assert_eq!(reader_max_chars(None), READER_MAX_CHARS);
+        assert_eq!(reader_max_chars(Some(0)), 1);
+        assert_eq!(reader_max_chars(Some(500)), 500);
+        assert_eq!(reader_max_chars(Some(usize::MAX)), READER_MAX_CHARS_CAP);
+    }
+
     #[test]
     fn scheme_is_limited() {
         assert!(parse_url("https://example.com/a").is_ok());
@@ -751,6 +821,7 @@ mod tests {
             text: "正文".into(),
             body_truncated: true,
             text_truncated: true,
+            text_limit: MAX_TEXT_CHARS,
             bytes: 600 * 1024,
         };
         let r = p.render();

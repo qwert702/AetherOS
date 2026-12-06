@@ -825,6 +825,11 @@ pub(crate) fn preview_main() -> anyhow::Result<()> {
                     renderer.removables_loaded = true;
                     renderer.removable_pending = None;
                 }
+            // 网页通道只在 Linux 的 fbdev 循环里被生产代码构造（`app_service::fetch_page`
+            // 依赖 `admin_request`）；这个预览后端不为它开窗口，收到就忽略 —— 但**必须**
+            // 显式列出：漏一个变体会让 match 不穷尽，而这类"新事件没人处理"正是
+            // 上一轮 Linux clippy 抓出来的那类问题。
+            AiEvent::PageFetched { .. } => {}
                 AiEvent::RemovableAck { ok, message } => {
                     renderer.removable_pending = None;
                     renderer.removable_message = Some(message.clone());

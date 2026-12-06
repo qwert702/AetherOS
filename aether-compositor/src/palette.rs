@@ -312,6 +312,12 @@ impl Palette {
         self.items.get(r.item)
     }
 
+    /// 当前查询看起来是网址时返回它。绘制侧据此在列表顶部加一行「打开网址 …」——
+    /// 回车行为与可见提示必须是同一套判定，否则用户看到的和做到的会不一致。
+    pub fn url_hint(&self) -> Option<String> {
+        as_url(&self.query)
+    }
+
     /// 展示用的结果切片（最多 [`Palette::MAX_ROWS`] 条）。
     pub fn visible(&self) -> &[Indexed] {
         let n = self.results.len().min(Self::MAX_ROWS);
@@ -325,7 +331,7 @@ impl Palette {
 /// **只描述"要做什么"，不回传也没法回传"怎么做"**：执行要碰 `desktop`（开窗口、
 /// 开文件），而本模块不认识那些类型。这样处理后，键盘行为能在这里单独测，
 /// 执行则集中在事件循环里一处 —— 两件事分开，各自都不会偷偷变。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaletteAction {
     /// 已消费，无需额外动作（例如输入了一个字符）。
     Handled,
@@ -335,6 +341,51 @@ pub enum PaletteAction {
     Close,
     /// 执行选中项。
     Run(Target),
+    /// 输入的东西是个网址：抓这一页（浏览器通道，`Request::FetchPage`）。
+    ///
+    /// **不是 `Target` 的变体**：`Target` 是"打开已有东西"（应用/设置页/文件），
+    /// 是 `Copy` 的枚举；网址是字符串，而且它连「条目」都没有 ——
+    /// 用户打 `example.com` 时列表里可能一条都没命中，回车照样该有意义。
+    FetchUrl(String),
+}
+
+/// 判定"这段输入是不是一个网址"，是就原样返回（归一化交给 aetherd 的
+/// `normalize_input_url`：合成器不猜协议，免得把 `http://` 站改成 `https://` 连不上）。
+///
+/// 判定刻意保守 —— **误判比不认更糟**：用户打 `aether.md` 想开文件，
+/// 被当成网址去抓 `https://aether.md` 就是"回车之后什么都没打开，还弹了个错误窗口"。
+/// 所以只有三类算网址：带 `http(s)://`、以 `www.` 开头、最后一段是**不像扩展名**的
+/// 2–24 位纯字母 TLD。
+pub fn as_url(q: &str) -> Option<String> {
+    let s = q.trim();
+    if s.is_empty() || s.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    if s.starts_with("http://") || s.starts_with("https://") {
+        return Some(s.to_string());
+    }
+    // 常见文件扩展名：`.md` 形态与 `.md` 域名一样长，只能列出来排除
+    const NOT_TLD: &[&str] = &[
+        "md", "rs", "txt", "png", "jpg", "jpeg", "gif", "svg", "webp", "pdf", "mp3", "mp4",
+        "wav", "ogg", "flac", "zip", "tar", "gz", "xz", "zst", "toml", "yaml", "yml", "json",
+        "sh", "py", "js", "ts", "html", "htm", "css", "iso", "img", "bin", "log", "conf", "cfg",
+        "ini", "lock", "so", "exe", "dll", "deb", "rpm", "c", "h", "cpp", "go", "java", "xml",
+        "csv", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "epub", "mobi",
+    ];
+    let host = s.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host.strip_prefix("www.").unwrap_or(host);
+    let (_, tld) = host.rsplit_once('.')?;
+    if !(2..=24).contains(&tld.len()) || !tld.chars().all(|c| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    if NOT_TLD.contains(&tld.to_ascii_lowercase().as_str()) {
+        return None;
+    }
+    // 主机名部分至少得像个名字（单个字符的点分串不接）
+    if host.split('.').any(|p| p.is_empty() || p.chars().count() > 63) {
+        return None;
+    }
+    Some(s.to_string())
 }
 
 /// 面板按键处理。
@@ -361,11 +412,18 @@ pub fn handle_key(p: &mut Palette, ev: &PaletteKey) -> PaletteAction {
             PaletteAction::Handled
         }
         PaletteKey::Escape => PaletteAction::Close,
-        PaletteKey::Enter => match p.selected_item() {
-            // 没有结果时回车**什么都不做**（不是"关掉面板"—— 用户可能是想补打两个字）
-            None => PaletteAction::Ignored,
-            Some(it) => PaletteAction::Run(it.target),
-        },
+        PaletteKey::Enter => {
+            // 网址优先：用户打的是一整个地址时，"列表里恰好有什么"不该决定回车干什么
+            // （否则打 `example.com` 回车会打开标题含这串字的文件，这是最坏的一种"聪明"）。
+            if let Some(u) = as_url(&p.query) {
+                return PaletteAction::FetchUrl(u);
+            }
+            match p.selected_item() {
+                // 没有结果时回车**什么都不做**（不是"关掉面板"—— 用户可能是想补打两个字）
+                None => PaletteAction::Ignored,
+                Some(it) => PaletteAction::Run(it.target),
+            }
+        }
     }
 }
 
@@ -684,6 +742,56 @@ mod tests {
         let mut p = Palette::default();
         p.open_with(three_items());
         assert_eq!(handle_key(&mut p, &K::Escape), PaletteAction::Close);
+    }
+
+    /// 输入是网址时回车**去抓网页**，而不是打开"标题里恰好含这串字"的文件 ——
+    /// 后者是最坏的一种聪明：用户以为在开网页，结果开出了个本地文件。
+    #[test]
+    fn a_url_query_enters_fetch_instead_of_opening_a_file() {
+        let mut p = Palette::default();
+        p.open_with(vec![Item {
+            title: "example.com 的笔记.md".into(),
+            hint: "文件".into(),
+            kind: Kind::File,
+            target: Target::OpenFile(0),
+        }]);
+        assert!(!p.results.is_empty(), "这个文件确实会被搜到（正因为如此才要抢在它前面）");
+        for c in "example.com".chars() {
+            p.insert(c);
+        }
+        assert_eq!(p.url_hint().as_deref(), Some("example.com"));
+        assert_eq!(
+            handle_key(&mut p, &K::Enter),
+            PaletteAction::FetchUrl("example.com".into())
+        );
+    }
+
+    /// 网址判定要保守：文件扩展名与 `.md` 同形，认错了就是"回车没反应还弹错误"。
+    #[test]
+    fn url_detection_is_conservative() {
+        for good in [
+            "example.com",
+            "https://example.com/a?b=1",
+            "http://example.com",
+            "www.example.org",
+            "sub.aether.cbnac.com",
+        ] {
+            assert!(as_url(good).is_some(), "{good} 应当被当成网址");
+        }
+        for bad in [
+            "aether.md",
+            "main.rs",
+            "README",
+            "两张 图.png",
+            "",
+            "   ",
+            "a.b",
+            "?x=1",
+            "hello.world.txt",
+            "报告.docx",
+        ] {
+            assert!(as_url(bad).is_none(), "{bad} 不应当被当成网址");
+        }
     }
 
     /// 鼠标点选：**条目下标** → `Target`；越界给 `None`（不许 panic）。

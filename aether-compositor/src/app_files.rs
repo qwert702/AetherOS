@@ -7,12 +7,29 @@ pub(crate) fn open_app(desktop: &mut Desktop, icon: usize) -> Option<ToastMsg> {
     if icon >= APP_TITLES.len() {
         return Some(toast_msg("未知应用", "Unknown app"));
     }
+    // 浏览器（2026-12-06）：Dock 上这一格以前打开的是"标题写着浏览器"的文件管理器。
+    // 现在网页窗口是真的（`app_browser`），所以这里只做两件事：已有的抬到最前，
+    // 没有的**告诉用户怎么开**（Ctrl+K 里打网址）—— 不再造一个假窗口。
+    if icon == crate::app_browser::BROWSER_ICON {
+        if let Some(i) = desktop
+            .wins
+            .iter()
+            .position(|w| w.app == Some(draw::AppId::Builtin(icon)))
+        {
+            restore_if_minimized(desktop, i);
+            activate_window(desktop, i);
+            return None;
+        }
+        return Some(toast_msg(
+            "在命令面板（Ctrl+K）里输入网址即可打开网页",
+            "Type a URL in the command palette (Ctrl+K) to open a page",
+        ));
+    }
     if desktop.wins.len() >= 8 {
         return Some(toast_msg("窗口数量已达上限（8）", "Window limit reached (8)"));
     }
     let idx = desktop.wins.len();
-    // 2026-09-29 P3：**设置有了专门内容**（设置中心），不再复用文件管理器的纸面；
-    // 浏览器仍暂用文件管理器纸面渲染。
+    // 2026-09-29 P3：**设置有了专门内容**（设置中心），不再复用文件管理器的纸面。
     let kind = match icon {
         1 => draw::WinKind::Terminal,
         3 => draw::WinKind::Music,
@@ -474,8 +491,10 @@ pub(crate) fn sidebar_targets() -> Vec<(String, String)> {
 pub(crate) fn sync_files_title(desktop: &mut Desktop) {
     let leaf = draw::path_leaf(&desktop.cwd);
     for w in desktop.wins.iter_mut() {
-        // 只改真正的文件管理器（Dock 0 号）。浏览器也用 `WinKind::Files` 渲染，
-        // 不能靠 kind 判断，否则它的标题会被改成文件目录名。
+        // 只改真正的文件管理器（Dock 0 号），靠 `AppId` 而不是 `kind` 认：
+        // 2026-12-06 起浏览器是 `WinKind::Preview`（网页窗口），但凡是"用文件管理器
+        // 纸面渲染"的旧路径（装应用时的目录窗等）仍然是 `WinKind::Files` ——
+        // 按 kind 判断会把它们的标题一起改成当前目录名。
         if matches!(&w.app, Some(draw::AppId::Builtin(0))) {
             w.title = leaf.clone();
         }
