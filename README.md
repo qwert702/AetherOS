@@ -14,8 +14,8 @@
 
 | | |
 |---|---|
-| **规模** | 合计 63,990 行 Rust / 114 个源文件 / 7 个 crate（2026-11-13 实测） |
-| **验证** | 940 项单元测试全绿（含 1 项真实网络探针，需 `AETHER_LIVE_TESTS=1` 才真跑）· Windows 侧 0 编译警告、musl 侧 6/7 crate 0 警告（`aetherd` 受 ring 交叉编译限制查不了）· 连续 **12 小时 43 分**不崩 · 权限链路端到端实证 |
+| **规模** | 合计 64,589 行 Rust / 114 个源文件 / 7 个 crate（2026-11-13 实测） |
+| **验证** | 951 项单元测试全绿（含 1 项真实网络探针，需 `AETHER_LIVE_TESTS=1` 才真跑）· Windows 侧 0 编译警告、musl 侧 6/7 crate 0 警告（`aetherd` 受 ring 交叉编译限制查不了）· 连续 **12 小时 43 分**不崩 · 权限链路端到端实证 |
 | **产物** | 可引导 ISO 约 26.0 MB，QEMU / VirtualBox / VMware 三个平台都实测开机过 |
 
 ![桌面（明亮主题）](assets/ui-archive/host-ui-light-desktop.png)
@@ -47,7 +47,7 @@
   外泄路径是用**两个假 LLM 端点 + canary 文件**端到端证明的（13 字输入、两次读文件，
   云端端点确实收到了 canary），修复后的行为由 `router` 的两条单测钉住。
 - **连字体都自己带。** 桌面用 **Noto Sans CJK SC 子集**（GB2312 + 拉丁 + 标点，约 5.7 MB，**含真粗体**）—— 不是「粗体=正文字体」的伪粗。
-- **可验证，而不是"我觉得没问题"。** 除 940 项单测外，还有 **57 档 `--shot` 的逐字节回归门禁**
+- **可验证，而不是"我觉得没问题"。** 除 951 项单测外，还有 **57 档 `--shot` 的逐字节回归门禁**
   （差异 > 0.02% 即失败）、12 小时 43 分的稳定性长跑（3053 轮巡检：服务退出 0 / 自动重启 0 /
   panic 0，内存无泄漏趋势）、四轮代码审查且**未修项归零**。
 - **真能装应用。** 在没有任何包管理器的系统上做了自己的应用包格式（清单 + 依赖预检），
@@ -64,7 +64,7 @@ cd AetherOS
 cargo run -p aether-compositor                     # 交互预览（默认明亮主题）
 cargo run -p aether-compositor -- --theme dark     # 深空主题
 cargo run -p aether-compositor -- --shot 2         # 单帧截图自检
-cargo test --workspace                             # 单元测试（Windows 940 项，见「测试与验证」）
+cargo test --workspace                             # 单元测试（Windows 951 项，见「测试与验证」）
 ```
 
 构建可引导 ISO 需要一台 Linux 构建机（Buildroot），见 `platform/README.md`。
@@ -89,9 +89,11 @@ Windows 开发机请显式用 GNU 工具链：本仓库的 `.cargo/config.toml` 
 - **系统**：`aether-init` 作 PID 1，服务白名单 + 拓扑排序 + 指数退避重启 + 僵尸收割；
   持久化分区；整盘安装器
 - **AI 运维**：`aether-ops` 每 15 秒巡检，异常服务自动重启，故障诊断报告落盘
-- **网页（阅读器）**：`Ctrl+K` 里输入网址回车即可 —— 由 aetherd 用**与 AI 的 `fetch_url`
-  同一套三道闸**（地址 / 跳转 / 体积）抓回来，折行后显示在网页窗口里；失败只说原因、不开空窗口。
-  **没有地址栏、前进后退，链接不可点，不执行 JS、不显示图片** —— 是"能读网页"，不是"能浏览网页"
+- **网页（浏览器）**：`Ctrl+K` 里输入网址回车，或 `Ctrl+L` 在地址栏里输入 —— 由 aetherd 用
+  **与 AI 的 `fetch_url` 同一套三道闸**（地址 / 跳转 / 体积）抓回来，折行后显示在网页窗口里。
+  地址栏可改可重试，`←/→` 后退前进、`F5` 刷新（历史栈只存地址，重放要重新过闸）；
+  加载中显示占位页，失败时新页换错误页、旧页保留正文只写状态行。
+  **链接不可点，不执行 JS、不显示图片** —— 是"能读网页"，不是"能跑网页应用"
 
 ![中文输入法](assets/ui-archive/host-ui-light-ime.png)
 
@@ -236,7 +238,7 @@ aether-ops 巡检 ─▶ init 服务状态 + /var/log/aether ─▶ 自愈重启
 
 | 目录 | 行数 | 说明 | 里程碑 |
 |---|---|---|---|
-| `aether-compositor/` | 41,442 | 合成器 + 桌面 Shell 职责（渲染 / 布局 / 终端 / IME / Wayland spike） | M1–M2 |
+| `aether-compositor/` | 42,041 | 合成器 + 桌面 Shell 职责（渲染 / 布局 / 终端 / IME / Wayland spike） | M1–M2 |
 | `aetherd/` | 15,211 | AI 中枢守护进程（agent / 工具 / 权限 / 路由 / 模型配置 / 回收站 / 应用安装） | M4 |
 | `aether-init/` | 3,493 | PID 1 与服务管理 | M3 |
 | `aether-ops/` | 1,250 | AI 运维与自修复 | M5 |
@@ -289,7 +291,7 @@ AI 能操作真实的机器，所以权限这块是系统里设计得最细的�
 
 | 手段 | 现状 |
 |---|---|
-| 单元测试 | Windows 940 项全绿（含 1 项真实网络探针，设 `AETHER_LIVE_TESTS=1` 才真跑；2026-12-04 实测，`cargo test --workspace`）；Linux 侧**未实测**（本机跑不了 Linux 二进制，需在构建机复核） |
+| 单元测试 | Windows 951 项全绿（含 1 项真实网络探针，设 `AETHER_LIVE_TESTS=1` 才真跑；2026-12-04 实测，`cargo test --workspace`）；Linux 侧**未实测**（本机跑不了 Linux 二进制，需在构建机复核） |
 | 编译警告 | Windows 侧 0 条；musl 侧 0 条但**只覆盖 6/7 crate**（`aetherd` 受 ring 交叉编译限制查不了，见上） |
 | 视觉回归 | **57 档 `--shot` 逐字节比对**（基线 `docs/证据/shot-baseline.json`），当前 57/57 零差异 |
 | 代码审查 | 四轮全量 / 增量审查，问题全部修复（未修项归零）；结论总集见 [`docs/归档/代码审查总集（CODE-REVIEW）-2026-09-29.md`](docs/归档/代码审查总集（CODE-REVIEW）-2026-09-29.md) |

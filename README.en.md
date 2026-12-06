@@ -21,8 +21,8 @@ The kernel is deliberately the one piece that is *not* rewritten — Android and
 
 | | |
 |---|---|
-| **Scale** | 63,990 lines of Rust / 114 source files / 7 crates (measured 2026-12-04) |
-| **Verification** | 940 unit tests green (incl. 1 live-network probe, which only runs with `AETHER_LIVE_TESTS=1`) · 0 compiler warnings on Windows and on 6/7 crates for musl (`aetherd` cannot be cross-checked because of ring) · 12 h 43 m of continuous uptime without a crash · permission chain proven end to end |
+| **Scale** | 64,589 lines of Rust / 114 source files / 7 crates (measured 2026-12-04) |
+| **Verification** | 951 unit tests green (incl. 1 live-network probe, which only runs with `AETHER_LIVE_TESTS=1`) · 0 compiler warnings on Windows and on 6/7 crates for musl (`aetherd` cannot be cross-checked because of ring) · 12 h 43 m of continuous uptime without a crash · permission chain proven end to end |
 | **Artifact** | bootable ISO ≈ 26.0 MB, tested booting in QEMU, VirtualBox and VMware |
 
 ## What makes it unusual
@@ -39,7 +39,7 @@ The kernel is deliberately the one piece that is *not* rewritten — Android and
   xkb data; shipping an xkb keymap from the server needs memfd + `SCM_RIGHTS`, which the socket layer
   does not do yet.
 - **The permission model is the most carefully designed part of the system.** Four authorization levels (L0–L3), one-time confirmation tokens bound to both the tool and its arguments (5-minute expiry, single use), six distinct audit verdicts, and a rejection cooldown. The key invariant is **sensitive output is pinned local**: once `read_file` or `clipboard_read` results enter the context, every later round of that conversation stays on-device and never goes to the cloud. This was not inferred — the exfiltration path was demonstrated end to end with **two fake LLM endpoints and a canary file** (a 13-character input and two file reads, with the canary indeed arriving at the cloud endpoint), and the fixed behavior is pinned by two `router` unit tests.
-- **Verifiable, not "looks fine to me".** Beyond the 940 unit tests there is a **per-pixel regression gate over 19 archived walkthrough images** (fails on more than 0.02% difference), a 12 h 43 m stability soak (3,053 patrol rounds: 0 service exits, 0 restarts, 0 panics, no memory leak trend), and four full code-review rounds with **zero unresolved findings**.
+- **Verifiable, not "looks fine to me".** Beyond the 951 unit tests there is a **per-pixel regression gate over 19 archived walkthrough images** (fails on more than 0.02% difference), a 12 h 43 m stability soak (3,053 patrol rounds: 0 service exits, 0 restarts, 0 panics, no memory leak trend), and four full code-review rounds with **zero unresolved findings**.
 - **It really installs applications.** On a system with no package manager at all, it ships its own application package format (manifest + dependency preflight). Installed programs are immediately callable from `/usr/local/bin`, **an icon appears in the Dock**, and clicking it opens a terminal and runs the program.
 
 ## Quick start
@@ -55,7 +55,7 @@ cd AetherOS
 cargo run -p aether-compositor                     # interactive preview (light theme by default)
 cargo run -p aether-compositor -- --theme dark     # deep-space theme
 cargo run -p aether-compositor -- --shot 2         # single-frame screenshot self-check
-cargo test --workspace                             # unit tests (940 on Windows, see "Testing and verification")
+cargo test --workspace                             # unit tests (951 on Windows, see "Testing and verification")
 ```
 
 Building the bootable ISO requires a Linux build host running Buildroot — see `platform/README.md`.
@@ -73,10 +73,13 @@ self-contained mingw, while `rustup` usually resolves `stable` to MSVC (which fa
 - **AI hub** — `aetherd` runs resident: intent → routing → tools (up to 4 rounds) → permission gate → audit.
 - **System** — `aether-init` runs as PID 1 with a service whitelist, topological ordering, exponential-backoff restarts and zombie reaping; a persistent partition; and a whole-disk installer.
 - **AI operations** — `aether-ops` patrols every 15 seconds, restarts unhealthy services, and writes a diagnosis report to disk.
-- **Web pages (reader)** — type a URL into `Ctrl+K` and it opens: `aetherd` fetches it through the **same
-  three gates as the AI's `fetch_url`** (address, redirect, size), and the text is wrapped into a page window.
-  Failures say why and never open an empty window. **No address bar, no back/forward, links are not
-  clickable, no JS, no images** — you can *read* the web, not *browse* it.
+- **Web pages (browser)** — type a URL into `Ctrl+K`, or into the address bar after `Ctrl+L`: `aetherd`
+  fetches it through the **same three gates as the AI's `fetch_url`** (address, redirect, size), and the
+  text is wrapped into a page window. The address bar is editable (failures keep the wanted URL so one
+  keystroke retries), `←/→` go back/forward and `F5` reloads — the history holds addresses only, because
+  replaying a page must pass the gates again. A fresh failure replaces the loading page with an error
+  page; a failure while navigating keeps the old page and writes the reason to the status line.
+  **Links are not clickable, no JS, no images** — you can *read* the web, not *run* web apps.
 
 ![Chinese input method](assets/ui-archive/host-ui-light-ime.png)
 
@@ -252,7 +255,7 @@ A few invariants hold this together:
 
 | Method | Status |
 |---|---|
-| Unit tests | 940 green on Windows (incl. 1 live-network probe gated by `AETHER_LIVE_TESTS=1`; measured 2026-12-06, `cargo test --workspace`); the Linux side is **not measured here** (a Windows host cannot run Linux binaries — needs a build-host run) |
+| Unit tests | 951 green on Windows (incl. 1 live-network probe gated by `AETHER_LIVE_TESTS=1`; measured 2026-12-06, `cargo test --workspace`); the Linux side is **not measured here** (a Windows host cannot run Linux binaries — needs a build-host run) |
 | Compiler warnings | 0 on Windows; 0 on the 6 crates that can be musl-checked (`aetherd` cannot: ring needs x86_64-linux-musl-gcc) |
 | Visual regression | **57 `--shot` modes compared byte by byte** (baseline `docs/证据/shot-baseline.json`), currently 57/57 identical |
 | Code review | Four full and incremental review rounds, every finding fixed (zero unresolved); the consolidated report is [`docs/归档/代码审查总集（CODE-REVIEW）-2026-09-29.md`](docs/归档/代码审查总集（CODE-REVIEW）-2026-09-29.md) |
