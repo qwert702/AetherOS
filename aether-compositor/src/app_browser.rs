@@ -124,6 +124,11 @@ pub struct BrowserState {
     /// 缓存 HTML 等于给闸门留一个后门。
     pub back: Vec<String>,
     pub fwd: Vec<String>,
+    /// 折行之后"哪一行有链接"：`(行号, 地址)`。行号是 `PreviewData::lines` 的**下标**
+    /// （含正文前的提示行），所以聚焦滚动用的也是同一个下标，不用另算偏移。
+    pub line_links: Vec<(usize, String)>,
+    /// 当前聚焦的链接（`line_links` 的下标）；`None` = 没有聚焦
+    pub focus: Option<usize>,
 }
 
 /// "正在加载…"这句文案只有一处来源：状态行与占位页都用它，
@@ -227,8 +232,7 @@ impl BrowserState {
         Some(target)
     }
 
-    /// 抓取回来了：结束加载态，成功则把地址校正成**最终地址**（跳转后的那个）。
-    ///
+    /// 抓取回来了：结束加载态，成功则把地址校正成**最终地址**（跳转后的那个）。    ///
     /// 失败时 `current` **保留**：地址栏继续显示"想去的那个地址"，
     /// 用户改一个字符就能重试，而不是被清空成一片空白。
     pub fn on_page(&mut self, ok: bool, final_url: &str, message: &str) {
@@ -238,6 +242,49 @@ impl BrowserState {
             self.url = final_url.to_string();
         }
         self.status = message.to_string();
+    }
+
+    /// 换页之后重置链接表（聚焦位置一并清掉：旧页面的第 12 行和新页面没关系）。
+    pub fn set_links(&mut self, links: Vec<(usize, String)>) {
+        self.line_links = links;
+        self.focus = None;
+    }
+
+    /// `Tab`：聚焦下一个链接（循环）。返回聚焦的**行号**。
+    ///
+    /// 循环而不是"到头停"：一页上百个链接，停在最后一个再按没反应
+    /// 会让人以为键盘坏了；循环至少还能回到第一个。
+    pub fn next_link(&mut self) -> Option<usize> {
+        if self.line_links.is_empty() {
+            return None;
+        }
+        let n = self.line_links.len();
+        let k = match self.focus {
+            Some(i) => (i + 1) % n,
+            None => 0,
+        };
+        self.focus = Some(k);
+        Some(self.line_links[k].0)
+    }
+
+    /// 当前聚焦的行号（画高亮与滚动都认它）。
+    pub fn focus_line(&self) -> Option<usize> {
+        self.focus.and_then(|i| self.line_links.get(i)).map(|(l, _)| *l)
+    }
+
+    /// 这一行是不是链接行（是就给地址）。
+    pub fn line_url(&self, line: usize) -> Option<&str> {
+        self.line_links
+            .iter()
+            .find(|(l, _)| *l == line)
+            .map(|(_, u)| u.as_str())
+    }
+
+    /// 聚焦链接的地址（`Enter` 打开它）。
+    pub fn focused_url(&self) -> Option<String> {
+        self.focus
+            .and_then(|i| self.line_links.get(i))
+            .map(|(_, u)| u.clone())
     }
 }
 
@@ -347,6 +394,28 @@ fn start_fetch(tx: mpsc::Sender<AiEvent>, url: String) {
     }
 }
 
+/// 把"页面上的链接（文字 + 地址）"对到折行后的行号。
+///
+/// 一行里出现多个链接时只认**第一个**：一个链接占满一行是常态，而"一行里挑一个"
+/// 需要像素级命中，这一版不做。**匹配不上的链接直接丢掉** —— 被折行切断的、
+/// 纯图片的、文字在正文里被改写的都属于这类；宁可不给可点的假象。
+pub(crate) fn map_links(lines: &[String], links: &[(String, String)]) -> Vec<(usize, String)> {
+    let mut out: Vec<(usize, String)> = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Some((_, url)) = links
+            .iter()
+            .find(|(t, _)| !t.is_empty() && line.contains(t.as_str()))
+        {
+            // 同一个链接占多行时每行都记：用户点到哪一行都想要那个目标
+            out.push((i, url.clone()));
+        }
+    }
+    out
+}
+
 /// 网页窗口的键盘处理（返回 `true` = 已消费，主循环应 `continue`）。
 ///
 /// 只在这个窗口**是活动窗口**时吃键 —— 否则切到别的窗口后，方向键还会去翻网页。
@@ -368,6 +437,8 @@ pub(crate) fn handle_key(desktop: &mut Desktop, ev: &UiEvent, tx: &mpsc::Sender<
         None => return false,
     };
     let mut fetch: Option<String> = None;
+    let mut reveal: Option<usize> = None;
+    let has_status = !b.status.is_empty();
     let consumed = match *ev {
         UiEvent::Ctrl('l', false) => {
             b.focus();
@@ -405,6 +476,22 @@ pub(crate) fn handle_key(desktop: &mut Desktop, ev: &UiEvent, tx: &mpsc::Sender<
             fetch = b.commit();
             true
         }
+        // 非编辑态的回车：打开聚焦的链接（没有聚焦就放行，别吞掉）
+        UiEvent::Enter => match b.focused_url() {
+            Some(u) => {
+                fetch = b.goto(u);
+                true
+            }
+            None => false,
+        },
+        // Tab：聚焦下一个链接。没有链接时放行（给全局的窗口切换用）
+        UiEvent::Nav(NavKey::Tab) if !b.editing => match b.next_link() {
+            Some(line) => {
+                reveal = Some(line);
+                true
+            }
+            None => false,
+        },
         UiEvent::Func(5) => {
             fetch = b.reload_nav();
             true
@@ -421,6 +508,28 @@ pub(crate) fn handle_key(desktop: &mut Desktop, ev: &UiEvent, tx: &mpsc::Sender<
     };
     if let Some(w) = desktop.wins.get_mut(i) {
         w.browser = Some(b);
+    }
+    // 聚焦的链接如果在屏幕外，用户按 Tab 会看不到任何变化 —— 先把它滚进视野
+    if let Some(line) = reveal {
+        if let Some(w) = desktop.wins.get_mut(i) {
+            let bar = draw::theme::size::px(34)
+                + if has_status { draw::theme::size::px(18) } else { 0 };
+            let body_h =
+                (w.rect.h - draw::theme::metric::TITLE_H - 2 - bar - 4).max(1);
+            let visible = (((body_h - 8) / 18).max(1)) as usize;
+            if let Some(p) = w.preview.as_mut() {
+                let total = p.lines.len();
+                let off = p.scroll.offset();
+                let want = if line < off {
+                    line
+                } else if line >= off + visible {
+                    line + 1 - visible
+                } else {
+                    off
+                };
+                p.scroll.line(want as isize - off as isize, total, visible);
+            }
+        }
     }
     if let Some(u) = fetch {
         if let Some(w) = desktop.wins.get_mut(i) {
@@ -471,6 +580,7 @@ pub(crate) fn show_page(
     final_url: String,
     title: String,
     text: String,
+    links: Vec<(String, String)>,
     message: String,
 ) -> Option<ToastMsg> {
     if !ok {
@@ -505,11 +615,18 @@ pub(crate) fn show_page(
     }
     let mut body = wrap_for_reader(&text, READER_COLS);
     let cut = body.len() >= MAX_LINES;
+    let body_start = lines.len();
     lines.append(&mut body);
     if cut {
         lines.push(String::new());
         lines.push("（正文过长，已截断显示）".to_string());
     }
+    // 链接对行：只在**正文区间**里找（`body_start..`），提示行与截断说明行
+    // 里的字不该被当成可点目标
+    let line_links = map_links(&lines[body_start..], &links)
+        .into_iter()
+        .map(|(i, u)| (i + body_start, u))
+        .collect::<Vec<_>>();
     let win_title = if title.trim().is_empty() {
         // 没有 <title> 的页面（很多文档站就这样）：用主机名当标题，
         // 总比一排"网页"分不清哪个是哪个强
@@ -534,6 +651,7 @@ pub(crate) fn show_page(
         w.title = win_title;
         let mut b = w.browser.take().unwrap_or_default();
         b.on_page(true, &final_url, &message);
+        b.set_links(line_links);
         w.browser = Some(b);
     }
     None
@@ -737,7 +855,7 @@ mod tests {
         let mut d = demo_desktop();
         let (tx, _rx) = mpsc::channel();
         open_url(&mut d, tx, "https://x.example/".into());
-        show_page(&mut d, false, String::new(), String::new(), String::new(), "连接超时".into());
+        show_page(&mut d, false, String::new(), String::new(), String::new(), Vec::new(), "连接超时".into());
         let w = d.wins.last().unwrap();
         let b = w.browser.as_ref().unwrap();
         assert!(!b.loading);
@@ -752,13 +870,77 @@ mod tests {
     fn failed_navigation_keeps_the_old_page() {
         let mut d = demo_desktop();
         let (tx, _rx) = mpsc::channel();
-        show_page(&mut d, true, "https://ok.example/".into(), "ok".into(), "正文正文".into(), String::new());
+        show_page(&mut d, true, "https://ok.example/".into(), "ok".into(), "正文正文".into(), Vec::new(), String::new());
         open_url(&mut d, tx, "https://bad.example/".into());
-        show_page(&mut d, false, String::new(), String::new(), String::new(), "404".into());
+        show_page(&mut d, false, String::new(), String::new(), String::new(), Vec::new(), "404".into());
         let w = d.wins.last().unwrap();
         let p = w.preview.as_ref().unwrap();
         assert!(p.lines.iter().any(|l| l.contains("正文正文")), "旧正文必须留着");
         assert_eq!(w.browser.as_ref().unwrap().status, "404");
+    }
+
+    /// 链接对行：整行命中、被折行切断的不匹配、空文字忽略。
+    #[test]
+    fn links_are_mapped_to_wrapped_lines() {
+        let lines: Vec<String> = vec![
+            "标题".into(),
+            "点这里 看文档".into(),
+            "".into(),
+            "首页".into(),
+        ];
+        let links = vec![
+            ("看文档".to_string(), "https://a.example/d".to_string()),
+            ("一整段很长的链接文字被折断了".to_string(), "https://a.example/long".to_string()),
+            (String::new(), "https://a.example/empty".to_string()),
+            ("首页".to_string(), "https://a.example/".to_string()),
+        ];
+        let got = map_links(&lines, &links);
+        assert_eq!(
+            got,
+            vec![(1, "https://a.example/d".to_string()), (3, "https://a.example/".to_string())]
+        );
+    }
+
+    /// Tab 在链接之间循环，聚焦位置给出地址；换页后旧行号必须失效。
+    #[test]
+    fn tab_cycles_links_and_resets_on_new_page() {
+        let mut b = BrowserState::default();
+        assert!(b.next_link().is_none(), "没有链接时按 Tab 不该聚焦任何东西");
+        b.set_links(vec![(2, "https://a.example/1".into()), (5, "https://a.example/2".into())]);
+        assert_eq!(b.next_link(), Some(2));
+        assert_eq!(b.focused_url().as_deref(), Some("https://a.example/1"));
+        assert_eq!(b.next_link(), Some(5));
+        assert_eq!(b.next_link(), Some(2), "最后一个之后循环回第一个");
+        assert_eq!(b.focus_line(), Some(2));
+        assert_eq!(b.line_url(2), Some("https://a.example/1"));
+        assert_eq!(b.line_url(3), None);
+
+        b.set_links(Vec::new());
+        assert!(b.next_link().is_none());
+        assert!(b.focused_url().is_none(), "换页之后旧的聚焦必须清掉");
+    }
+
+    /// 抓回来的链接要在窗口里落到具体行上（含正文前的提示行偏移）。
+    #[test]
+    fn show_page_records_link_lines_with_the_body_offset() {
+        let mut d = demo_desktop();
+        let body = "欢迎来到本站，请点 关于 了解我们。".to_string();
+        let links = vec![("关于".to_string(), "https://a.example/about".to_string())];
+        show_page(
+            &mut d,
+            true,
+            "https://a.example/".into(),
+            "t".into(),
+            body,
+            links,
+            "（正文超过 512 KiB，已截断）".into(),
+        );
+        let w = d.wins.last().unwrap();
+        let b = w.browser.as_ref().unwrap();
+        assert_eq!(b.line_links.len(), 1, "{:?}", b.line_links);
+        // 提示行占 2 行（说明 + 空行），正文第一行是第 3 行（0 基 2）
+        assert_eq!(b.line_links[0].0, 2);
+        assert_eq!(b.line_links[0].1, "https://a.example/about");
     }
 
     /// 超长正文要截断并**明说**（不能悄悄只剩前 3000 行）。
@@ -766,7 +948,7 @@ mod tests {
     fn very_long_pages_are_cut_with_a_note() {
         let mut d = demo_desktop();
         let body = "字".repeat(READER_COLS / 2 * (MAX_LINES + 50));
-        let _ = show_page(&mut d, true, "https://x.example/".into(), String::new(), body, String::new());
+        let _ = show_page(&mut d, true, "https://x.example/".into(), String::new(), body, Vec::new(), String::new());
         let w = d.wins.last().expect("应当建了一个窗口");
         let p = w.preview.as_ref().expect("窗口应当带内容");
         assert!(p.truncated, "超长页必须标出 truncated");

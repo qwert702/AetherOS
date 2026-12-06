@@ -1055,6 +1055,7 @@ pub fn draw_preview_content(buf: &mut [u32], w: usize, h: usize, r: Rect, data: 
         fill_rect(buf, w, h, Rect { x: r.x + gutter, y: r.y + 1, w: 1, h: r.h - 2 }, color::hairline(), 0.08);
     }
 
+    let focus_line = browser.and_then(|b| b.focus_line());
     for (slot, i) in (start..end).enumerate() {
         let ly = (r.y + 8 + slot as i32 * LINE_H) as f32;
         // 行号用**真实行号**（滚动后仍与源文件一一对应）
@@ -1065,7 +1066,27 @@ pub fn draw_preview_content(buf: &mut [u32], w: usize, h: usize, r: Rect, data: 
         }
         // 预览不换行：行号必须与源文件行号一一对应，换行会打乱这个对应关系
         let shown = ellipsize(tr, &d.lines[i], font::LABEL, (r.w - gutter - 20) as f32);
-        draw_text(tr, buf, w, h, (r.x + gutter + 10) as f32, ly, &shown, font::LABEL, color::text(), 0.92);
+        // 链接行：整行强调色 + 聚焦行再加一道底纹。**不用下划线** ——
+        // 底色上一根细线在 1px 网格里经常断成一格一格的虚线，看起来像渲染坏了。
+        let is_link = browser.and_then(|b| b.line_url(i)).is_some();
+        let ink = if focus_line == Some(i) {
+            color::accent_strong()
+        } else if is_link {
+            color::accent()
+        } else {
+            color::text()
+        };
+        if focus_line == Some(i) {
+            fill_rect(
+                buf,
+                w,
+                h,
+                Rect { x: r.x + gutter + 4, y: ly as i32 - 3, w: r.w - gutter - 12, h: LINE_H },
+                color::accent(),
+                0.12,
+            );
+        }
+        draw_text(tr, buf, w, h, (r.x + gutter + 10) as f32, ly, &shown, font::LABEL, ink, 0.92);
     }
 
     // 三种情况都要给提示：向上滚过、还有下文、**文件被截断**

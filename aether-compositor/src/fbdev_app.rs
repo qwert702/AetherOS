@@ -1035,6 +1035,7 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                 final_url,
                 title,
                 text,
+                links,
                 message,
             } => {
                 if let Some(t) = crate::app_browser::show_page(
@@ -1043,6 +1044,7 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                     final_url,
                     title,
                     text,
+                    links,
                     message,
                 ) {
                     push_toast(&mut toast, &mut renderer.notifs, t, notifications::Kind::Err);

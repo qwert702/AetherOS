@@ -657,6 +657,7 @@ fn handle_request(
                     final_url: String::new(),
                     title: String::new(),
                     text: String::new(),
+                    links: Vec::new(),
                     message: "地址是空的".into(),
                 }];
             }
@@ -683,6 +684,11 @@ fn handle_request(
                         final_url: p.final_url,
                         title: p.title.unwrap_or_default(),
                         text: p.text,
+                        links: p
+                            .links
+                            .into_iter()
+                            .map(|l| aether_ipc::PageLink { text: l.text, url: l.href })
+                            .collect(),
                         message: notes.join("；"),
                     }]
                 }
@@ -697,6 +703,7 @@ fn handle_request(
                         final_url: target,
                         title: String::new(),
                         text: String::new(),
+                        links: Vec::new(),
                         message: format!("{e}"),
                     }]
                 }

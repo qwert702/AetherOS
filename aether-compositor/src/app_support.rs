@@ -395,6 +395,11 @@ pub(crate) enum AiEvent {
         final_url: String,
         title: String,
         text: String,
+        /// 页面上能点的链接（已绝对化）：`(可见文字, 地址)`。
+        ///
+        /// 只带文字不带位置 —— 正文经过空白规范化，位置对不上；显示层按行匹配，
+        /// 匹配不上的链接就当它不存在（被折行切断的链接、图片链接都属于这类）。
+        links: Vec<(String, String)>,
         message: String,
     },
 }

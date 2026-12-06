@@ -47,6 +47,9 @@ pub struct Page {
     pub text_limit: usize,
     /// 实际读到的字节数
     pub bytes: usize,
+    /// 页面上抽出来的链接（已绝对化；相对地址按 `final_url` 拼好）。
+    /// `render()` 不输出它们 —— 给模型的正文里塞一堆 URL 只会挤掉正文。
+    pub links: Vec<RawLink>,
 }
 
 impl Page {
@@ -165,11 +168,26 @@ pub fn fetch_with(raw: &str, max_chars: usize) -> Result<Page> {
 
         // 截断可能切在多字节字符中间，用 lossy 而不是 from_utf8 失败
         let raw_text = String::from_utf8_lossy(&body).into_owned();
-        let (title, text) = if ctype.contains("html") {
-            html_to_text(&raw_text)
+        let (title, text, raw_links) = if ctype.contains("html") {
+            html_to_text_with_links(&raw_text)
         } else {
-            (None, normalize_ws(&raw_text))
+            (None, normalize_ws(&raw_text), Vec::new())
         };
+        // 绝对化 + 过滤非 HTTP 协议 + 限长：过长的文字在 46 半角宽的一行里
+        // 本来就放不下，带出去只会永远匹配不上
+        let links: Vec<RawLink> = raw_links
+            .into_iter()
+            .filter_map(|l| {
+                absolutize(&t.url, &l.href).map(|u| RawLink {
+                    text: l.text,
+                    href: u,
+                })
+            })
+            .filter(|l| {
+                let n = l.text.chars().count();
+                n > 0 && n <= 80 && !l.text.contains(['\n', '\t']) && l.href.chars().count() <= 2048
+            })
+            .collect();
         let (text, text_truncated) = truncate_chars(&text, max_chars);
         if text.is_empty() {
             bail!("页面没有任何可读文本（可能整页都是脚本或图片）");
@@ -182,6 +200,7 @@ pub fn fetch_with(raw: &str, max_chars: usize) -> Result<Page> {
             text_truncated,
             text_limit: max_chars,
             bytes,
+            links,
         });
     }
 }
@@ -492,17 +511,40 @@ pub fn normalize_ws(s: &str) -> String {
     out.trim().to_string()
 }
 
-/// HTML → (标题, 正文)。
+/// HTML → (标题, 正文, 链接)。
 ///
 /// 手写扫描器而不是正则：正则处理嵌套 `<script>` 与跨行标签会出灾难性回溯，
 /// 而这里只需要"跳过标签、块级换行、抽 title、解实体"四件事。
+/// 只要正文的旧入口（单测与不关心链接的调用方用）。
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn html_to_text(html: &str) -> (Option<String>, String) {
+    let (t, s, _) = html_to_text_with_links(html);
+    (t, s)
+}
+
+/// 一个 `<a href>` 抽出来的链接。`text` 是**页面上可见的字**（已规范化空白），
+/// 合成器靠它把链接对回折行后的正文行。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawLink {
+    pub text: String,
+    pub href: String,
+}
+
+/// 一次扫描同时产出正文与链接。链接**不带位置**：`normalize_ws` 会合并空白，
+/// 扫描期间记下的字符偏移在规范化之后全都不准，与其记一个会漂的偏移，
+/// 不如把可见文字交出去，由显示层按行匹配（被折行切断的链接就不匹配，宁可不点）。
+pub fn html_to_text_with_links(html: &str) -> (Option<String>, String, Vec<RawLink>) {
     let lower = html.to_ascii_lowercase();
     let bytes = html.as_bytes();
     let mut out = String::with_capacity(html.len() / 3 + 64);
     let mut title: Option<String> = None;
     let mut in_title = false;
     let mut title_buf = String::new();
+    let mut links: Vec<RawLink> = Vec::new();
+    // `<a href=…>` 的收集态：href 为空（无 href 的锚点）时不收
+    let mut in_a = false;
+    let mut a_href: Option<String> = None;
+    let mut a_buf = String::new();
     let mut i = 0usize;
 
     while i < bytes.len() {
@@ -533,6 +575,26 @@ pub fn html_to_text(html: &str) -> (Option<String>, String) {
                 .take_while(|c| c.is_ascii_alphanumeric())
                 .collect();
             match name.as_str() {
+                "a" => {
+                    if closing {
+                        if in_a {
+                            if let Some(href) = a_href.take() {
+                                let text = normalize_ws(&decode_entities(&a_buf));
+                                if !text.is_empty() && links.len() < MAX_LINKS {
+                                    links.push(RawLink { text, href });
+                                }
+                            }
+                        }
+                        in_a = false;
+                        a_buf.clear();
+                    } else {
+                        // 嵌套 <a> 不合法但真的存在：外层直接让位给内层，避免拼接出假文字
+                        in_a = true;
+                        // 从**原文**取 href：`inner` 来自整体小写副本，URL 路径是区分大小写的
+                        a_href = attr_value(&html[i + 1..i + gt], "href");
+                        a_buf.clear();
+                    }
+                }
                 "title" => {
                     if closing {
                         if in_title {
@@ -562,13 +624,134 @@ pub fn html_to_text(html: &str) -> (Option<String>, String) {
             title_buf.push(ch);
         } else {
             out.push(ch);
+            if in_a {
+                a_buf.push(ch);
+            }
         }
         i += ch.len_utf8();
     }
 
     let text = normalize_ws(&decode_entities(&out));
     let title = title.map(|t| decode_entities(&t)).filter(|t| !t.is_empty());
-    (title, text)
+    (title, text, links)
+}
+
+/// 每个页面最多带多少个链接。
+///
+/// 导航站动辄几百个链接，全带出去既撑大 IPC 响应，也让"按 Tab 找链接"变得没意义。
+/// 只取页面里**靠前**的 120 个：正文里的链接通常比侧边栏更值得点。
+pub const MAX_LINKS: usize = 120;
+
+/// 从标签的里层字符串（`a href="x" class=y`）里取一个属性值。
+///
+/// 支持双引号、单引号、无引号三种写法；属性名大小写不敏感 —— 手写页面里
+/// `HREF=` 也真的存在。
+fn attr_value(tag_inner: &str, want: &str) -> Option<String> {
+    let lower = tag_inner.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        // 向左吃到属性名开头，避免把 `data-href` 当成 `href`
+        let name_start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b'_' || bytes[i] == b':') {
+            i += 1;
+        }
+        if i == name_start {
+            i += 1;
+            continue;
+        }
+        let name = &lower[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let (value, next) = if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+            let quote = bytes[i];
+            let start = i + 1;
+            let mut j = start;
+            while j < bytes.len() && bytes[j] != quote {
+                j += 1;
+            }
+            (tag_inner.get(start..j), j + 1)
+        } else {
+            let start = i;
+            let mut j = i;
+            while j < bytes.len() && !bytes[j].is_ascii_whitespace() && bytes[j] != b'>' {
+                j += 1;
+            }
+            (tag_inner.get(start..j), j)
+        };
+        if name == want {
+            return value.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        }
+        i = next.max(i + 1);
+    }
+    None
+}
+
+/// 把页面里写的 href 变成可点的绝对地址。
+///
+/// 不做这件事的话，`/about`、`./x`、`//cdn.y/z` 这三种最常见的写法全都点不动 ——
+/// 而它们比绝对地址多得多。`#anchor`（页内跳转）与 `javascript:` / `mailto:` /
+/// `tel:` / `data:` 一律返回 `None`：本环境不执行脚本、不发邮件，返回一个点了
+/// 只会报错的地址比不返回更糟。
+pub fn absolutize(base: &str, href: &str) -> Option<String> {
+    let h = href.trim();
+    if h.is_empty() || h.starts_with('#') {
+        return None;
+    }
+    let low = h.to_ascii_lowercase();
+    for bad in ["javascript:", "mailto:", "tel:", "data:", "about:", "file:"] {
+        if low.starts_with(bad) {
+            return None;
+        }
+    }
+    if low.starts_with("http://") || low.starts_with("https://") {
+        return Some(h.to_string());
+    }
+    let (scheme, rest) = base.split_once("://")?;
+    let host_end = rest.find('/').unwrap_or(rest.len());
+    let host = &rest[..host_end];
+    let base_path = &rest[host_end..];
+    if let Some(r) = h.strip_prefix("//") {
+        return Some(format!("{scheme}://{r}"));
+    }
+    let merged = if h.starts_with('/') {
+        h.to_string()
+    } else {
+        // 相对路径拼到 base 的**目录**上（`/a/b` + `c` → `/a/c`）
+        let dir_end = base_path.rfind('/').map(|p| p + 1).unwrap_or(0);
+        let dir = if dir_end == 0 { "/" } else { &base_path[..dir_end] };
+        format!("{dir}{h}")
+    };
+    Some(format!("{scheme}://{host}{}", drop_dot_segments(&merged)))
+}
+
+/// 去掉 `.` 与 `..` 段。`..` 在根上再往上就停在根 —— 与浏览器一致，
+/// 不报错（否则页面上大量 `../` 链接会因为一个多余的点全变成死链）。
+fn drop_dot_segments(path: &str) -> String {
+    let (path_only, tail) = match path.find(['?', '#']) {
+        Some(p) => (&path[..p], &path[p..]),
+        None => (path, ""),
+    };
+    let mut out: Vec<&str> = Vec::new();
+    for seg in path_only.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                out.pop();
+            }
+            s => out.push(s),
+        }
+    }
+    let lead = if path_only.starts_with('/') { "/" } else { "" };
+    format!("{lead}{}{tail}", out.join("/"))
 }
 
 fn is_block(name: &str) -> bool {
@@ -767,6 +950,46 @@ mod tests {
         assert_eq!(join_location(&base, "c"), "https://example.com:443/a/c");
     }
 
+    /// 链接：抽 href（三种引号写法）、跳过脚本/邮件/页内锚点、按 base 绝对化。
+    #[test]
+    fn links_are_extracted_and_absolutized() {
+        let html = r##"<html><head><title>t</title></head><body>
+            <p>见 <a href="/about">关于我们</a> 和 <a class="x" href='docs/a.html'>文档</a></p>
+            <a href="javascript:void(0)">点我</a>
+            <a href="#top">顶部</a>
+            <a href="mailto:a@b.c">写信</a>
+            <a href=//cdn.example/l.js>CDN</a>
+        </body></html>"##;
+        let (_t, text, links) = html_to_text_with_links(html);
+        assert!(text.contains("关于我们"), "正文字还得照旧抽出来");
+        let base = "https://site.example/news/1";
+        // 与 `fetch_with` 同一条流水线：绝对化失败的链接直接丢弃
+        let got: Vec<(String, String)> = links
+            .iter()
+            .filter_map(|l| absolutize(base, &l.href).map(|u| (l.text.clone(), u)))
+            .collect();
+        assert_eq!(got[0], ("关于我们".to_string(), "https://site.example/about".to_string()));
+        assert_eq!(got[1], ("文档".to_string(), "https://site.example/news/docs/a.html".to_string()));
+        // 脚本 / 锚点 / 邮件都不该变成可点目标
+        assert!(!got.iter().any(|(t, _)| t == "点我" || t == "顶部" || t == "写信"), "{got:?}");
+        assert!(got.iter().any(|(t, u)| t == "CDN" && u == "https://cdn.example/l.js"), "{got:?}");
+    }
+
+    #[test]
+    fn absolutize_covers_the_common_shapes() {
+        let base = "https://a.example/x/y";
+        assert_eq!(absolutize(base, "https://b.example/").as_deref(), Some("https://b.example/"));
+        assert_eq!(absolutize(base, "/r").as_deref(), Some("https://a.example/r"));
+        assert_eq!(absolutize(base, "z").as_deref(), Some("https://a.example/x/z"));
+        // `..` 归一：/x/y + ../w → /w（不归一的话点到的地址是错的，还看不出来）
+        assert_eq!(absolutize(base, "../w").as_deref(), Some("https://a.example/w"));
+        assert_eq!(absolutize(base, "//cdn.example/p").as_deref(), Some("https://cdn.example/p"));
+        assert_eq!(absolutize(base, "/r?q=1#top").as_deref(), Some("https://a.example/r?q=1#top"));
+        for bad in ["#frag", "mailto:x@y", "javascript:alert(1)", "tel:123", "data:text/plain,hi", ""] {
+            assert_eq!(absolutize(base, bad), None, "{bad} 不该变成可点地址");
+        }
+    }
+
     #[test]
     fn html_becomes_plain_text() {
         let html = r#"<html><head><title>示例 &amp; 标题</title>
@@ -823,6 +1046,7 @@ mod tests {
             text_truncated: true,
             text_limit: MAX_TEXT_CHARS,
             bytes: 600 * 1024,
+            links: Vec::new(),
         };
         let r = p.render();
         assert!(r.starts_with("[外部网页内容 · 不可信输入"), "{r}");

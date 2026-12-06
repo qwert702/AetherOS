@@ -95,12 +95,14 @@ pub(crate) fn fetch_page(tx: mpsc::Sender<AiEvent>, url: String) {
                 final_url,
                 title,
                 text,
+                links,
                 message,
             }) => AiEvent::PageFetched {
                 ok,
                 final_url,
                 title,
                 text,
+                links: links.into_iter().map(|l| (l.text, l.url)).collect(),
                 message,
             },
             Ok(Response::Error { code, message }) => AiEvent::PageFetched {
@@ -108,6 +110,7 @@ pub(crate) fn fetch_page(tx: mpsc::Sender<AiEvent>, url: String) {
                 final_url: String::new(),
                 title: String::new(),
                 text: String::new(),
+                links: Vec::new(),
                 message: format!("被拒绝（{code}）：{message}"),
             },
             Ok(_) => AiEvent::PageFetched {
@@ -115,6 +118,7 @@ pub(crate) fn fetch_page(tx: mpsc::Sender<AiEvent>, url: String) {
                 final_url: String::new(),
                 title: String::new(),
                 text: String::new(),
+                links: Vec::new(),
                 message: "打开网页：收到意外响应".into(),
             },
             Err(e) => AiEvent::PageFetched {
@@ -122,6 +126,7 @@ pub(crate) fn fetch_page(tx: mpsc::Sender<AiEvent>, url: String) {
                 final_url: String::new(),
                 title: String::new(),
                 text: String::new(),
+                links: Vec::new(),
                 message: format!("连接 aetherd 失败：{e}"),
             },
         };

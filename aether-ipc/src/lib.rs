@@ -363,6 +363,15 @@ pub struct UserInfo {
     pub shell: String,
 }
 
+/// 网页里的一个链接：页面上显示的**字** + 已绝对化的地址。
+///
+/// 不带位置（理由见 `Response::PageFetched` 的 `links` 字段注释）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageLink {
+    pub text: String,
+    pub url: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemovableWire {
     pub dev: String,
@@ -639,6 +648,13 @@ pub enum Response {
         title: String,
         /// 正文（去标签、空白规范化、按 `max_chars` 截断）
         text: String,
+        /// 页面上抽出来的链接（已绝对化）。
+        ///
+        /// **不带位置**：正文经过空白规范化，扫描 HTML 时记的字符偏移
+        /// 在规范化之后全都对不上；带可见文字由显示层按行匹配更诚实 ——
+        /// 被折行切断的链接就匹配不上，宁可不点，也不要让用户点到一个错的目标。
+        #[serde(default)]
+        links: Vec<PageLink>,
         /// 截断/跳过说明；没有就是空串
         message: String,
     },
@@ -1023,6 +1039,7 @@ mod tests {
             final_url: "https://example.com/".into(),
             title: String::new(),
             text: String::new(),
+            links: Vec::new(),
             message: "服务器返回 HTTP 404".into(),
         };
         let back: Response = decode(&encode(&resp)).unwrap();
