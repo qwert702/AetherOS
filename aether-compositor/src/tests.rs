@@ -1341,6 +1341,38 @@ mod wayland_sync_tests {
         assert!(perf_hud_text(16.0, "不可用（非 Linux：无 /proc）").contains("不可用"));
     }
 
+    /// 存储行（「关于」页）：三个数字都要在，且边界不撒谎。
+    #[test]
+    fn disk_text_reports_used_free_and_total() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let total = 232 * GIB;
+        let free = 18 * GIB; // 232 - 18 = 214 → 214/232 ≈ 92.2% → 92%
+        let zh = disk_text(total, free, false);
+        assert!(zh.contains("已用 92%"), "{zh}");
+        assert!(zh.contains("剩 18.0 GiB"), "{zh}");
+        assert!(zh.contains("/ 232.0 GiB"), "{zh}");
+        let en = disk_text(total, free, true);
+        assert!(en.contains("92% used"), "{en}");
+        assert!(en.contains("18.0 GiB free of 232.0 GiB"), "{en}");
+        // 容量为 0（伪文件系统/内核给了 0）：说"不可用"，不能除零
+        let zero = disk_text(0, 0, false);
+        assert!(zero.contains("不可用"), "{zero}");
+        // 可用 > 总量（磁盘配额/预留）：clamp 到 0% 已用，绝不能显示"-3%"
+        let quota = disk_text(10 * GIB, 12 * GIB, false);
+        assert!(quota.contains("已用 0%"), "{quota}");
+        assert!(!quota.contains('-'), "{quota}");
+    }
+
+    /// 容量的单位写法必须与 `aether-ops` 的 `fmt_size` 一致（同一条信息两处两种写法会让人以为是两个数）。
+    #[test]
+    fn capacity_units_match_ops() {
+        assert_eq!(fmt_capacity(0), "0 B");
+        assert_eq!(fmt_capacity(2048), "2 KiB");
+        assert_eq!(fmt_capacity(3 * 1024 * 1024), "3 MiB");
+        assert_eq!(fmt_capacity(1536 * 1024 * 1024), "1.5 GiB");
+        assert_eq!(fmt_capacity(2 * 1024 * 1024 * 1024 * 1024), "2.0 TiB");
+    }
+
     /// §3.2：通知中心打开后必须**真的能看见**，且打开即清未读、不叠第二个窗口。
     #[test]
     fn notifications_window_shows_history_and_clears_unread() {

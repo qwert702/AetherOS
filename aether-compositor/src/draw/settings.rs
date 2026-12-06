@@ -1849,6 +1849,18 @@ pub fn draw_settings_content(
                 ry += theme::size::px(theme::size::LINE_GAP);
             }
 
+            // 存储（2026-12-06）：磁盘告警本来就已进 aether-ops 的串口日志与 /var/diag，
+            // 但界面上一直看不到 —— 用户要登串口才知道"还剩多少"。放在「关于」页的理由
+            // 与下面的电源入口相同：低频、看一眼就走，不值得单开一页。
+            // 数字与告警同源（statvfs 的 f_bavail），不会出现"告警说快满、这里说还很空"。
+            let store = match crate::app_notify::disk_usage() {
+                Some((total, free)) => crate::app_notify::disk_text(total, free, crate::i18n::is_en()),
+                None => crate::i18n::pick(lang, "不可用（读不到根分区）", "Unavailable (root fs unreadable)").to_string(),
+            };
+            tr.draw_bold(buf, w, h, (content.x + theme::size::px(theme::size::CONTENT_PAD)) as f32, ry as f32, crate::i18n::pick(lang, "存储", "Storage"), font::CAPTION, color::text(), 0.9);
+            tr.draw(buf, w, h, (content.x + theme::size::px(130)) as f32, ry as f32, &store, font::CAPTION, color::text_dim(), 0.85);
+            ry += theme::size::px(theme::size::LINE_GAP);
+
             // 电源入口（2026-10-02 功能批次 J-2）。
             //
             // 放在「关于」页而不是新造一页：关机/重启/注销是**低频**动作，

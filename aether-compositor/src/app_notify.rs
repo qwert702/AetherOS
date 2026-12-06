@@ -35,6 +35,83 @@ pub(crate) fn rss_label() -> String {
     "不可用（非 Linux：无 /proc）".into()
 }
 
+/// 根分区容量：返回 `(总字节, 普通用户可用字节)`。
+///
+/// 与 `aether-ops` 的磁盘告警取**同一个来源**（`statvfs("/")` 的 `f_bavail`）：
+/// 告警说"剩 3%"、界面说"剩 40%"这种事只要发生一次，两条数字就都不可信了。
+/// `f_bsize` 是推荐 IO 大小，不是块大小 —— 乘错会得到离谱的容量，故用 `f_frsize`。
+#[cfg(target_os = "linux")]
+pub(crate) fn disk_usage() -> Option<(u64, u64)> {
+    // SAFETY: statvfs 成功时写满整个结构体；失败时返回非 0，我们不读它的任何字段。
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c"/".as_ptr(), &mut st) };
+    if rc != 0 {
+        return None;
+    }
+    let unit = st.f_frsize as u64;
+    // 极端情况下内核给 0（部分伪文件系统）：这时候乘出来是 0，交给 disk_text 报"不可用"
+    Some((
+        (st.f_blocks as u64).saturating_mul(unit),
+        (st.f_bavail as u64).saturating_mul(unit),
+    ))
+}
+
+#[cfg(not(target_os = "linux"))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn disk_usage() -> Option<(u64, u64)> {
+    None // 非 Linux 没有 statvfs：如实返回"拿不到"，不编一个数字
+}
+
+/// 容量的人读写法。单位与 `aether-ops::monitor::fmt_size` 逐字一致 ——
+/// 同一条信息在两处显示成 "34.2 GB" / "31.9 GiB" 会让人以为是两个数。
+pub(crate) fn fmt_capacity(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * KIB;
+    const GIB: u64 = 1024 * MIB;
+    const TIB: u64 = 1024 * GIB;
+    if bytes >= TIB {
+        format!("{:.1} TiB", bytes as f64 / TIB as f64)
+    } else if bytes >= GIB {
+        format!("{:.1} GiB", bytes as f64 / GIB as f64)
+    } else if bytes >= MIB {
+        format!("{} MiB", bytes / MIB)
+    } else if bytes >= KIB {
+        format!("{} KiB", bytes / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// 拼「关于 → 存储」那一行（纯函数，**可单测**）。
+///
+/// 三件事必须说清楚：已用多少、还剩多少、总的多大。只写"剩 8%"是不够的 ——
+/// 8% 在 32 GB 上是 2.5 GB，在 2 TB 上是 160 GB，用户要做的决定完全不同。
+pub(crate) fn disk_text(total: u64, free: u64, en: bool) -> String {
+    if total == 0 {
+        return if en {
+            "Unavailable (filesystem reports zero size)".to_string()
+        } else {
+            "不可用（文件系统报告容量为 0）".to_string()
+        };
+    }
+    let free = free.min(total); // 配额/预留会让可用大于总量：clamp，别显示负数已用
+    // 四舍五入到整数百分比：整数截断会把 99.6% 显示成 99%，满盘时最需要准的那一格
+    let used_pct = (((total - free) as u128 * 200 + total as u128) / (total as u128 * 2)) as u64;
+    if en {
+        format!(
+            "{used_pct}% used · {} free of {}",
+            fmt_capacity(free),
+            fmt_capacity(total)
+        )
+    } else {
+        format!(
+            "已用 {used_pct}% · 剩 {} / {}",
+            fmt_capacity(free),
+            fmt_capacity(total)
+        )
+    }
+}
+
 /// 息屏 / 亮屏（§3.6）：写内核的 fb blank 接口。
 ///
 /// **不自己在帧缓冲上涂黑**：那只让"画面看起来黑了"，输出与背光照旧 ——
