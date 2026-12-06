@@ -266,6 +266,7 @@ pub(crate) fn open_notifications(
         restore_floating: false,
         minimized_rect: None,
         preview: Some(data),
+        browser: None,
         term: None,
         wayland: None,
     });

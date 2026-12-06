@@ -84,6 +84,7 @@ pub(crate) fn open_app(desktop: &mut Desktop, icon: usize) -> Option<ToastMsg> {
         restore_floating: false,
         minimized_rect: None,
         preview: None,
+        browser: None,
         // 终端窗口在建立时就开会话（尺寸稍后由每帧维护同步给 PTY）
         term: if kind == draw::WinKind::Terminal {
             Some(term::Terminal::spawn(80, 24, Some(&desktop.cwd)))
@@ -209,6 +210,7 @@ pub(crate) fn open_installed_app(desktop: &mut Desktop, id: &str, name: &str) ->
         restore_floating: false,
         minimized_rect: None,
         preview: None,
+        browser: None,
         term: Some(term),
         wayland: None,
     });
@@ -570,6 +572,7 @@ pub(crate) fn open_entry(desktop: &mut Desktop, idx: usize) -> Option<ToastMsg> 
             restore_floating: false,
             minimized_rect: None,
             preview: Some(data),
+            browser: None,
             term: None,
             wayland: None,
         };

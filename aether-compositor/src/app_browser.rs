@@ -1,10 +1,13 @@
-//! 浏览器通道的落地端（第一版）：把 aetherd 抓回来的正文折成能显示的行，
-//! 放进一个预览窗口里。
+//! 浏览器通道的落地端：把 aetherd 抓回来的正文折成能显示的行，放进一个网页窗口，
+//! 并维护这个窗口的地址栏、前进后退栈与加载态。
 //!
-//! **为什么第一版没有地址栏**：命令面板（`Ctrl+K`）里直接打网址就能开 page ——
-//! 判定、回车行为、可见提示（`palette::as_url` / `Palette::url_hint`）是同一套，
-//! 少一个输入框就少一处"输入法、光标、多窗口抢键盘"的问题。真正的浏览器窗口
-//! （地址栏 + 前进后退 + 链接可点）是下一轮的事，这里不假装有。
+//! **窗口仍然复用 `WinKind::Preview` 画正文**：那套行号栏/滚动/折行已经稳定，
+//! 为浏览器单开一个 `WinKind` 会连带改几十处 `match`。靠
+//! `app == Some(AppId::Builtin(BROWSER_ICON))` 认出"这是网页窗口"，
+//! 地址栏与状态行在 `draw::content` 里按 `win.browser` 是否存在决定画不画。
+//!
+//! **历史栈只存地址，不存页面内容**：重放一页要重新过 aetherd 的三道闸
+//! （地址校验 / 跳转校验 / 体积上限），缓存 HTML 等于给闸门留后门。
 //!
 //! **折行是必须的**：`fetch_url` 给模型的文本适合塞上下文，不适合直接画 ——
 //! 网页正文里一段就是几百字，不折行的话每行只有最左边一截能看见。
@@ -14,6 +17,7 @@
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use super::*;
+use crate::input::{NavKey, UiEvent};
 
 /// 阅读窗一行能放多少个**半角单位**。全角（中日文）算 2 —— 按字符数折行会让
 /// 中文段落比英文短一半，一屏能看的字数差一倍。
@@ -96,12 +100,371 @@ pub(crate) fn wrap_for_reader(text: &str, cols: usize) -> Vec<String> {
     out
 }
 
-/// 把一页显示出来（成功），或在失败时告诉用户原因（不开空窗口）。
+// ---------------------------------------------------------------------------
+// 浏览器状态：地址栏 / 前进后退 / 加载
+// ---------------------------------------------------------------------------
+
+/// 网页窗口的浏览器状态。
 ///
-/// 失败**不建窗口**：一个写着"加载失败"的空窗口既没有信息、又要用户亲手关掉。
+/// **挂在窗口上而不是全局**：地址栏文字与历史栈本来就是"这个窗口走到哪了"，
+/// 全局一份的话，以后允许并排两个网页窗口时得推倒重来。
+#[derive(Debug, Clone, Default)]
+pub struct BrowserState {
+    /// 地址栏里的文字。**不是"当前页地址"** —— 用户可能正在改它。
+    pub url: String,
+    /// 当前页地址（回车提交或加载成功之后的值；空 = 还没打开过）
+    pub current: String,
+    /// 地址栏是否吃键盘（`Ctrl+L` 进入，`Esc` 退出）
+    pub editing: bool,
+    pub caret: crate::textview::TextCursor,
+    pub loading: bool,
+    /// 状态行："正在加载…" / 服务端原因 / 空
+    pub status: String,
+    /// 后退 / 前进栈。**存地址而不是页面内容**：重放一页要重新过三道闸，
+    /// 缓存 HTML 等于给闸门留一个后门。
+    pub back: Vec<String>,
+    pub fwd: Vec<String>,
+}
+
+/// "正在加载…"这句文案只有一处来源：状态行与占位页都用它，
+/// 失败时靠它认"正文里那行字是占位还是真内容"。
+fn loading_text() -> String {
+    crate::i18n::tr("正在加载…", "Loading…").to_string()
+}
+
+impl BrowserState {
+    /// 聚焦地址栏（`Ctrl+L`）：光标放到末尾而不是全选 ——
+    /// 全选要处理"第一个字符是否覆盖原文"，末尾则是"接着敲"，行为更好猜。
+    pub fn focus(&mut self) {
+        self.editing = true;
+        self.caret.end(self.url.chars().count());
+    }
+
+    pub fn type_char(&mut self, c: char) {
+        // 与服务端 URL 上限（2048）一致：再长下去抓取一定失败，不如先停住
+        if self.url.chars().count() < 2048 {
+            self.caret.insert(&mut self.url, c);
+        }
+    }
+
+    pub fn backspace(&mut self) {
+        self.caret.backspace(&mut self.url);
+    }
+
+    pub fn caret_left(&mut self) {
+        self.caret.left();
+    }
+
+    pub fn caret_right(&mut self) {
+        self.caret.right(self.url.chars().count());
+    }
+
+    pub fn caret_home(&mut self) {
+        self.caret.home();
+    }
+
+    pub fn caret_end(&mut self) {
+        self.caret.end(self.url.chars().count());
+    }
+
+    /// 去一个地址：记历史、清前进栈、进入加载态。返回要抓的地址（空输入返回 `None`）。
+    pub fn goto(&mut self, url: String) -> Option<String> {
+        let u = url.trim().to_string();
+        if u.is_empty() {
+            return None; // 空回车什么都不做：不是错误，用户只是还没打完
+        }
+        if !self.current.is_empty() && self.current != u {
+            self.back.push(self.current.clone());
+        }
+        self.fwd.clear();
+        self.current = u.clone();
+        self.url = u.clone();
+        self.editing = false;
+        self.loading = true;
+        self.status = loading_text();
+        Some(u)
+    }
+
+    /// 提交地址栏（回车）。
+    pub fn commit(&mut self) -> Option<String> {
+        let u = self.url.clone();
+        self.goto(u)
+    }
+
+    pub fn back_nav(&mut self) -> Option<String> {
+        self.shift_hist(true)
+    }
+
+    pub fn fwd_nav(&mut self) -> Option<String> {
+        self.shift_hist(false)
+    }
+
+    /// 刷新：重新抓**当前页**（不是地址栏里可能改了一半的文字）。
+    pub fn reload_nav(&mut self) -> Option<String> {
+        if self.current.is_empty() {
+            return None;
+        }
+        self.loading = true;
+        self.status = loading_text();
+        Some(self.current.clone())
+    }
+
+    fn shift_hist(&mut self, back: bool) -> Option<String> {
+        let (from, to) = if back {
+            (&mut self.back, &mut self.fwd)
+        } else {
+            (&mut self.fwd, &mut self.back)
+        };
+        let target = from.pop()?;
+        if !self.current.is_empty() {
+            to.push(self.current.clone());
+        }
+        self.current = target.clone();
+        self.url = target.clone();
+        self.editing = false;
+        self.loading = true;
+        self.status = loading_text();
+        Some(target)
+    }
+
+    /// 抓取回来了：结束加载态，成功则把地址校正成**最终地址**（跳转后的那个）。
+    ///
+    /// 失败时 `current` **保留**：地址栏继续显示"想去的那个地址"，
+    /// 用户改一个字符就能重试，而不是被清空成一片空白。
+    pub fn on_page(&mut self, ok: bool, final_url: &str, message: &str) {
+        self.loading = false;
+        if ok && !final_url.is_empty() {
+            self.current = final_url.to_string();
+            self.url = final_url.to_string();
+        }
+        self.status = message.to_string();
+    }
+}
+
+/// "正在加载"占位页：点开之后马上有反应，而不是一个白窗口（白窗口看起来像卡死）。
+fn loading_page(url: &str) -> draw::PreviewData {
+    draw::PreviewData {
+        path: url.to_string(),
+        lines: vec![
+            loading_text(),
+            String::new(),
+            url.to_string(),
+        ],
+        error: None,
+        truncated: false,
+        scroll: Default::default(),
+    }
+}
+
+/// 网页窗口在 `wins` 里的下标（`AppId::Builtin(BROWSER_ICON)`）。
+fn page_index(desktop: &Desktop) -> Option<usize> {
+    desktop
+        .wins
+        .iter()
+        .position(|w| w.app == Some(draw::AppId::Builtin(BROWSER_ICON)))
+}
+
+/// 找到网页窗口（顺带还原 + 抬到最前），没有就建一个空壳。窗口满了给 `None`。
+fn ensure_window(desktop: &mut Desktop) -> Option<usize> {
+    if let Some(i) = page_index(desktop) {
+        restore_if_minimized(desktop, i);
+        activate_window(desktop, i);
+        return Some(i);
+    }
+    if desktop.wins.len() >= 8 {
+        return None;
+    }
+    let (sw, sh) = desktop.screen;
+    let w = draw::theme::size::px(660).min((sw - 40).max(draw::theme::size::px(320)));
+    let h = draw::theme::size::px(540).min((sh - 120).max(draw::theme::size::px(240)));
+    desktop.wins.push(draw::Win {
+        id: new_win_id(),
+        rect: Rect {
+            x: ((sw - w) / 2).max(8),
+            y: 60,
+            w,
+            h,
+        },
+        target: None,
+        title: crate::i18n::tr("网页", "Web").to_string(),
+        kind: draw::WinKind::Preview,
+        // 标成"浏览器"这个内建应用：地址栏、复用窗口、Dock 抬窗都靠它认
+        app: Some(draw::AppId::Builtin(BROWSER_ICON)),
+        floating: true,
+        restore: None,
+        restore_floating: false,
+        minimized_rect: None,
+        preview: None,
+        browser: Some(BrowserState::default()),
+        term: None,
+        wayland: None,
+    });
+    let i = desktop.wins.len() - 1;
+    desktop.active = i;
+    Some(i)
+}
+
+/// 打开一个地址（命令面板回车 / 地址栏回车都走这里）：建/复用窗口 → 记历史 → 抓取。
+pub(crate) fn open_url(
+    desktop: &mut Desktop,
+    tx: mpsc::Sender<AiEvent>,
+    url: String,
+) -> Option<ToastMsg> {
+    let Some(i) = ensure_window(desktop) else {
+        return Some(toast_msg("窗口数量已达上限（8）", "Window limit reached (8)"));
+    };
+    let mut b = desktop
+        .wins
+        .get_mut(i)
+        .and_then(|w| w.browser.take())
+        .unwrap_or_default();
+    let target = b.goto(url);
+    if let Some(w) = desktop.wins.get_mut(i) {
+        if let Some(u) = target.as_deref() {
+            // 只有**还没有正文**（首次打开 / 上次停在错误页）时才铺占位页：
+            // 从旧页面上导航时保留旧正文，否则"点一下后退"就把正在读的内容清空了
+            if w.preview.as_ref().is_none_or(is_loading_placeholder) {
+                w.preview = Some(loading_page(u));
+            }
+        }
+        w.browser = Some(b);
+    }
+    if let Some(u) = target {
+        start_fetch(tx, u);
+    }
+    None
+}
+
+/// 发起抓取。**Linux 上真的走 aetherd**；预览后端不联网，窗口会停在"正在加载"。
+fn start_fetch(tx: mpsc::Sender<AiEvent>, url: String) {
+    #[cfg(target_os = "linux")]
+    {
+        crate::app_service::fetch_page(tx, url);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (tx, url);
+    }
+}
+
+/// 网页窗口的键盘处理（返回 `true` = 已消费，主循环应 `continue`）。
 ///
-/// 成功时复用已有的网页窗口（同一时刻只想看一页 —— 每点一次就多一个窗口，
-/// 读三篇之后桌面就没法用了）：标题与内容就地替换。
+/// 只在这个窗口**是活动窗口**时吃键 —— 否则切到别的窗口后，方向键还会去翻网页。
+///
+/// 按键分工：`Ctrl+L` 聚焦地址栏；编辑态下字符/退格/方向键/Home/End 归输入框，
+/// 回车提交、`Esc` 退出编辑；非编辑态 `←/→` 是后退/前进（网页窗口里左右方向键
+/// 本来没有用处，滚动是上下），`F5` 刷新。滚动仍交给预览窗口的既有逻辑。
+pub(crate) fn handle_key(desktop: &mut Desktop, ev: &UiEvent, tx: &mpsc::Sender<AiEvent>) -> bool {
+    let Some(i) = page_index(desktop) else {
+        return false;
+    };
+    if desktop.active != i {
+        return false;
+    }
+    // 先把状态取出来改，再放回：直接 `&mut win.browser` 与 `&mut desktop.wins`
+    // 会撞在一起，而拆开写又让每条分支都要重新借一次。
+    let mut b = match desktop.wins.get_mut(i).and_then(|w| w.browser.take()) {
+        Some(b) => b,
+        None => return false,
+    };
+    let mut fetch: Option<String> = None;
+    let consumed = match *ev {
+        UiEvent::Ctrl('l', false) => {
+            b.focus();
+            true
+        }
+        UiEvent::Escape if b.editing => {
+            b.editing = false;
+            true
+        }
+        UiEvent::Char(c) if b.editing => {
+            b.type_char(c);
+            true
+        }
+        UiEvent::Backspace if b.editing => {
+            b.backspace();
+            true
+        }
+        UiEvent::Nav(NavKey::Left) if b.editing => {
+            b.caret_left();
+            true
+        }
+        UiEvent::Nav(NavKey::Right) if b.editing => {
+            b.caret_right();
+            true
+        }
+        UiEvent::Nav(NavKey::Home) if b.editing => {
+            b.caret_home();
+            true
+        }
+        UiEvent::Nav(NavKey::End) if b.editing => {
+            b.caret_end();
+            true
+        }
+        UiEvent::Enter if b.editing => {
+            fetch = b.commit();
+            true
+        }
+        UiEvent::Func(5) => {
+            fetch = b.reload_nav();
+            true
+        }
+        UiEvent::Nav(NavKey::Left) => {
+            fetch = b.back_nav();
+            true
+        }
+        UiEvent::Nav(NavKey::Right) => {
+            fetch = b.fwd_nav();
+            true
+        }
+        _ => false,
+    };
+    if let Some(w) = desktop.wins.get_mut(i) {
+        w.browser = Some(b);
+    }
+    if let Some(u) = fetch {
+        if let Some(w) = desktop.wins.get_mut(i) {
+            if w.preview.as_ref().is_none_or(is_loading_placeholder) {
+                w.preview = Some(loading_page(&u));
+            }
+        }
+        start_fetch(tx.clone(), u);
+    }
+    consumed
+}
+
+/// 正文第一行是不是"正在加载…"占位页 —— 失败时靠它决定"换错误页"还是"留着旧正文"。
+fn is_loading_placeholder(p: &draw::PreviewData) -> bool {
+    p.lines.first().is_some_and(|l| *l == loading_text())
+}
+
+/// 失败页：占位页写着"正在加载…"，失败之后留着它等于自相矛盾 —— 换成说明。
+///
+/// 只在**这次是新开的地址**（加载占位页还在）时用；用户从旧页面上导航失败时
+/// 保留旧页正文，只在状态行写原因，别把已经读到一半的内容清掉。
+fn failed_page(url: &str, message: &str) -> draw::PreviewData {
+    draw::PreviewData {
+        path: url.to_string(),
+        lines: vec![
+            crate::i18n::tr("无法打开这个地址", "Cannot open this address").to_string(),
+            String::new(),
+            message.to_string(),
+            String::new(),
+            url.to_string(),
+            String::new(),
+            crate::i18n::tr("按 Ctrl+L 改地址后回车重试", "Press Ctrl+L to edit the URL and retry").to_string(),
+        ],
+        error: None,
+        truncated: false,
+        scroll: Default::default(),
+    }
+}
+
+/// 把一页显示出来（成功），或在失败时告诉用户原因。
+///
+/// 失败时：**窗口已存在**（用户是在导航）就把原因写进状态行、保留旧页面 ——
+/// 地址栏还在，改一个字符就能重试；**窗口不存在**（命令面板首次打开）只发通知，
+/// 不建一个写着"加载失败"的空窗口。
 pub(crate) fn show_page(
     desktop: &mut Desktop,
     ok: bool,
@@ -111,6 +474,21 @@ pub(crate) fn show_page(
     message: String,
 ) -> Option<ToastMsg> {
     if !ok {
+        if let Some(i) = page_index(desktop) {
+            if let Some(w) = desktop.wins.get_mut(i) {
+                let mut b = w.browser.take().unwrap_or_default();
+                // 占位页还在正文里 = 这次导航没有旧内容可留 → 换成错误页；
+                // 否则旧正文留着，只在状态行写原因
+                let was_loading = w.preview.as_ref().is_none_or(is_loading_placeholder);
+                b.on_page(false, &final_url, &message);
+                b.editing = false;
+                if was_loading {
+                    w.preview = Some(failed_page(&final_url, &message));
+                }
+                w.browser = Some(b);
+            }
+            return None;
+        }
         // 原因来自 aetherd（DNS 失败 / 内网地址被拒 / HTTP 非 200 …），**原样带出来**：
         // 只说"打不开"的话，用户连该改地址还是该查网络都不知道。
         return Some(ToastMsg::new(
@@ -140,54 +518,24 @@ pub(crate) fn show_page(
         title.trim().to_string()
     };
     let data = draw::PreviewData {
-        path: final_url,
+        // 地址栏是**另一处**显示（可编辑）；这里的 path 只用来给"无地址栏的
+        // 预览窗口"兜底显示，网页窗口不读它
+        path: final_url.clone(),
         lines,
         error: None,
         truncated: cut,
         scroll: Default::default(),
     };
-    if let Some(idx) = desktop
-        .wins
-        .iter()
-        .position(|w| w.app == Some(draw::AppId::Builtin(BROWSER_ICON)))
-    {
-        if let Some(w) = desktop.wins.get_mut(idx) {
-            w.preview = Some(data);
-            w.title = win_title;
-        }
-        // 最小化的窗口要还原、在后面的要抬到最前：否则"点了网址看起来什么都没发生"
-        restore_if_minimized(desktop, idx);
-        activate_window(desktop, idx);
-        return None;
-    }
-    if desktop.wins.len() >= 8 {
+    let Some(idx) = ensure_window(desktop) else {
         return Some(toast_msg("窗口数量已达上限（8）", "Window limit reached (8)"));
+    };
+    if let Some(w) = desktop.wins.get_mut(idx) {
+        w.preview = Some(data);
+        w.title = win_title;
+        let mut b = w.browser.take().unwrap_or_default();
+        b.on_page(true, &final_url, &message);
+        w.browser = Some(b);
     }
-    let (sw, sh) = desktop.screen;
-    let w = draw::theme::size::px(660).min((sw - 40).max(draw::theme::size::px(320)));
-    let h = draw::theme::size::px(540).min((sh - 120).max(draw::theme::size::px(240)));
-    desktop.wins.push(draw::Win {
-        id: new_win_id(),
-        rect: Rect {
-            x: ((sw - w) / 2).max(8),
-            y: 60,
-            w,
-            h,
-        },
-        target: None,
-        title: win_title,
-        kind: draw::WinKind::Preview,
-        // 标成"浏览器"这个内建应用：下次打开同一页要认出这个窗口
-        app: Some(draw::AppId::Builtin(BROWSER_ICON)),
-        floating: true,
-        restore: None,
-        restore_floating: false,
-        minimized_rect: None,
-        preview: Some(data),
-        term: None,
-        wayland: None,
-    });
-    desktop.active = desktop.wins.len() - 1;
     None
 }
 
@@ -244,6 +592,173 @@ mod tests {
         assert_eq!(host_of("https://a.example/x?y=1"), "a.example");
         assert_eq!(host_of("example.com"), "example.com");
         assert_eq!(host_of(""), "");
+    }
+
+    /// 超长正文要截断并**明说**（不能悄悄只剩前 3000 行）。
+    #[test]
+    fn history_moves_back_and_forward() {
+        let mut b = BrowserState::default();
+        assert_eq!(b.goto("https://a.example/".into()), Some("https://a.example/".into()));
+        assert!(b.loading, "提交地址后必须进入加载态");
+        b.on_page(true, "https://a.example/", "");
+        assert!(!b.loading);
+
+        b.goto("https://b.example/".into());
+        b.on_page(true, "https://b.example/", "");
+        assert_eq!(b.back, vec!["https://a.example/".to_string()]);
+
+        assert_eq!(b.back_nav().as_deref(), Some("https://a.example/"));
+        assert!(b.loading);
+        b.on_page(true, "https://a.example/", "");
+        assert_eq!(b.fwd, vec!["https://b.example/".to_string()]);
+
+        assert_eq!(b.fwd_nav().as_deref(), Some("https://b.example/"));
+        assert_eq!(b.back, vec!["https://a.example/".to_string()]);
+    }
+
+    /// 新地址一旦提交，前进栈必须清空 —— 否则"后退 → 再开新页 → 前进"会跳回
+    /// 一个已经不在这条时间线上的页面。
+    #[test]
+    fn goto_clears_the_forward_stack() {
+        let mut b = BrowserState::default();
+        b.goto("https://a.example/".into());
+        b.on_page(true, "https://a.example/", "");
+        b.goto("https://b.example/".into());
+        b.on_page(true, "https://b.example/", "");
+        b.back_nav();
+        assert_eq!(b.fwd.len(), 1);
+        b.goto("https://c.example/".into());
+        assert!(b.fwd.is_empty(), "提交新地址后前进栈应为空");
+        assert_eq!(b.back.last().map(String::as_str), Some("https://a.example/"));
+    }
+
+    /// 失败时地址栏保留"想去的地址"，状态行写原因 —— 改一个字符就能重试。
+    #[test]
+    fn failed_load_keeps_the_wanted_address() {
+        let mut b = BrowserState::default();
+        b.goto("https://x.example/".into());
+        b.on_page(false, "", "DNS 解析失败");
+        assert_eq!(b.url, "https://x.example/");
+        assert_eq!(b.current, "https://x.example/");
+        assert_eq!(b.status, "DNS 解析失败");
+        assert!(!b.loading);
+        assert!(!b.editing);
+    }
+
+    /// 跳转成功后地址栏显示**最终**地址（`http → https`、`/x → /x/` 之类）。
+    #[test]
+    fn redirect_rewrites_the_address_bar() {
+        let mut b = BrowserState::default();
+        b.goto("http://a.example".into());
+        b.on_page(true, "https://a.example/", "");
+        assert_eq!(b.url, "https://a.example/");
+        assert_eq!(b.current, "https://a.example/");
+        assert!(b.status.is_empty());
+    }
+
+    #[test]
+    fn caret_edits_the_address_bar() {
+        let mut b = BrowserState {
+            url: "abc".into(),
+            ..Default::default()
+        };
+        b.focus();
+        assert!(b.editing);
+        b.caret_home();
+        b.type_char('X');
+        assert_eq!(b.url, "Xabc");
+        b.caret_end();
+        b.backspace();
+        assert_eq!(b.url, "Xab");
+        b.caret_left();
+        b.type_char('Y');
+        assert_eq!(b.url, "XaYb");
+    }
+
+    #[test]
+    fn empty_enter_does_nothing() {
+        let mut b = BrowserState::default();
+        assert_eq!(b.commit(), None);
+        assert!(!b.loading, "空回车不该进入加载态");
+        assert!(!b.editing);
+    }
+
+    /// 刷新抓的是**当前页**，不是地址栏里改了一半的文字。
+    #[test]
+    fn reload_uses_the_current_page_not_half_typed_text() {
+        let mut b = BrowserState::default();
+        b.goto("https://a.example/".into());
+        b.on_page(true, "https://a.example/", "");
+        b.url = "https://half-typ".into();
+        assert_eq!(b.reload_nav().as_deref(), Some("https://a.example/"));
+        assert!(b.loading);
+    }
+
+    /// 打开地址：建窗口、把地址显示出来、立刻进入加载态（不要白窗口）。
+    #[test]
+    fn open_url_creates_a_window_in_loading_state() {
+        let mut d = demo_desktop();
+        let (tx, _rx) = mpsc::channel();
+        assert!(open_url(&mut d, tx.clone(), "https://a.example/".into()).is_none());
+        let i = page_index(&d).expect("应当建了网页窗口");
+        assert_eq!(d.active, i);
+        let w = &d.wins[i];
+        assert_eq!(w.kind, draw::WinKind::Preview);
+        let b = w.browser.as_ref().expect("网页窗口必须带浏览器状态");
+        assert_eq!(b.url, "https://a.example/");
+        assert!(b.loading);
+        assert!(w.preview.is_some(), "加载中也要有占位页");
+
+        // 再开一个地址：复用同一个窗口，不新建
+        let before = d.wins.len();
+        open_url(&mut d, tx, "https://b.example/".into());
+        assert_eq!(d.wins.len(), before, "第二个地址必须复用网页窗口");
+        assert_eq!(page_index(&d), Some(i));
+    }
+
+    /// 键盘只在网页窗口**是活动窗口**时吃键，否则切到文件窗口后 ← → 还会翻网页。
+    #[test]
+    fn keys_are_only_taken_when_the_browser_is_active() {
+        let mut d = demo_desktop();
+        let (tx, _rx) = mpsc::channel();
+        assert!(!handle_key(&mut d, &UiEvent::Ctrl('l', false), &tx), "没有网页窗口时不该吃键");
+
+        open_url(&mut d, tx.clone(), "https://a.example/".into());
+        assert!(handle_key(&mut d, &UiEvent::Ctrl('l', false), &tx), "活动网页窗口应当吃 Ctrl+L");
+
+        // 切到别的窗口后就不吃了
+        d.active = (d.active + 1) % d.wins.len();
+        assert!(!handle_key(&mut d, &UiEvent::Ctrl('l', false), &tx));
+    }
+
+    /// 失败：占位页要换成错误页，而不是永远停在"正在加载…"。
+    #[test]
+    fn failed_first_load_replaces_the_placeholder() {
+        let mut d = demo_desktop();
+        let (tx, _rx) = mpsc::channel();
+        open_url(&mut d, tx, "https://x.example/".into());
+        show_page(&mut d, false, String::new(), String::new(), String::new(), "连接超时".into());
+        let w = d.wins.last().unwrap();
+        let b = w.browser.as_ref().unwrap();
+        assert!(!b.loading);
+        assert_eq!(b.status, "连接超时");
+        let p = w.preview.as_ref().unwrap();
+        assert!(p.lines.iter().any(|l| l.contains("连接超时")), "错误页要写出原因");
+        assert!(!p.lines.iter().any(|l| l.contains("正在加载")), "不能再留着占位文案");
+    }
+
+    /// 失败：旧页面保留（用户在读的正文不该被清掉）。
+    #[test]
+    fn failed_navigation_keeps_the_old_page() {
+        let mut d = demo_desktop();
+        let (tx, _rx) = mpsc::channel();
+        show_page(&mut d, true, "https://ok.example/".into(), "ok".into(), "正文正文".into(), String::new());
+        open_url(&mut d, tx, "https://bad.example/".into());
+        show_page(&mut d, false, String::new(), String::new(), String::new(), "404".into());
+        let w = d.wins.last().unwrap();
+        let p = w.preview.as_ref().unwrap();
+        assert!(p.lines.iter().any(|l| l.contains("正文正文")), "旧正文必须留着");
+        assert_eq!(w.browser.as_ref().unwrap().status, "404");
     }
 
     /// 超长正文要截断并**明说**（不能悄悄只剩前 3000 行）。

@@ -151,6 +151,12 @@ pub struct Win {
     pub minimized_rect: Option<Rect>,
     /// 预览窗口的内容（仅 `WinKind::Preview` 有值）
     pub preview: Option<PreviewData>,
+    /// 浏览器状态（仅网页窗口有值：`app == Builtin(BROWSER_ICON)`）。
+    ///
+    /// 网页窗口仍然用 `WinKind::Preview` 来画正文（那套行号/滚动已经够用），
+    /// 但地址栏、前进后退栈、加载态是浏览器独有的，不能塞进 `PreviewData`：
+    /// 那个结构同时服务文件预览与通知中心，加地址栏会让它们凭空多出三个字段。
+    pub browser: Option<crate::app_browser::BrowserState>,
     /// 终端会话（仅 `WinKind::Terminal` 有值）。
     /// 内容由 `term::Terminal` 持有：Linux 上是真实 PTY，开发机预览是喂进同一解析器的演示脚本。
     pub term: Option<crate::term::Terminal>,

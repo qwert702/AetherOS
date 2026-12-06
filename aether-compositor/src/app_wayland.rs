@@ -167,6 +167,7 @@ pub fn sync_wayland(desktop: &mut Desktop, sessions: &[(u32, Session)]) {
                 restore_floating: false,
                 minimized_rect: None,
                 preview: None,
+                browser: None,
                 term: None,
                 wayland: Some(draw::WaylandSurface {
                     conn: *conn,

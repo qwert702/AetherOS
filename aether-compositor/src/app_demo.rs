@@ -59,9 +59,9 @@ pub(crate) fn shot_fixture() -> Option<(String, Vec<draw::FsEntry>, Option<Strin
 #[cfg_attr(target_os = "linux", allow(dead_code))] // 仅预览/走查路径使用
 pub(crate) fn demo_desktop() -> Desktop {
     let mut wins = vec![
-        Win { id: new_win_id(), rect: Rect { x: 0, y: 0, w: 0, h: 0 }, target: None, title: text::strings::win_label(text::strings::WIN_FILES).to_string(), kind: draw::WinKind::Files, app: Some(draw::AppId::Builtin(0)), floating: false, restore: None, restore_floating: false, minimized_rect: None, preview: None, term: None, wayland: None },
-        Win { id: new_win_id(), rect: Rect { x: 0, y: 0, w: 0, h: 0 }, target: None, title: text::strings::win_label(text::strings::WIN_TERM).to_string(), kind: draw::WinKind::Terminal, app: Some(draw::AppId::Builtin(1)), floating: false, restore: None, restore_floating: false, minimized_rect: None, preview: None, term: Some(term::Terminal::spawn(80, 24, None)) , wayland: None },
-        Win { id: new_win_id(), rect: Rect { x: 0, y: 0, w: 0, h: 0 }, target: None, title: text::strings::win_label(text::strings::WIN_MUSIC).to_string(), kind: draw::WinKind::Music, app: Some(draw::AppId::Builtin(3)), floating: false, restore: None, restore_floating: false, minimized_rect: None, preview: None, term: None, wayland: None },
+        Win { id: new_win_id(), rect: Rect { x: 0, y: 0, w: 0, h: 0 }, target: None, title: text::strings::win_label(text::strings::WIN_FILES).to_string(), kind: draw::WinKind::Files, app: Some(draw::AppId::Builtin(0)), floating: false, restore: None, restore_floating: false, minimized_rect: None, preview: None, browser: None, term: None, wayland: None },
+        Win { id: new_win_id(), rect: Rect { x: 0, y: 0, w: 0, h: 0 }, target: None, title: text::strings::win_label(text::strings::WIN_TERM).to_string(), kind: draw::WinKind::Terminal, app: Some(draw::AppId::Builtin(1)), floating: false, restore: None, restore_floating: false, minimized_rect: None, preview: None, browser: None, term: Some(term::Terminal::spawn(80, 24, None)) , wayland: None },
+        Win { id: new_win_id(), rect: Rect { x: 0, y: 0, w: 0, h: 0 }, target: None, title: text::strings::win_label(text::strings::WIN_MUSIC).to_string(), kind: draw::WinKind::Music, app: Some(draw::AppId::Builtin(3)), floating: false, restore: None, restore_floating: false, minimized_rect: None, preview: None, browser: None, term: None, wayland: None },
     ];
     let work = layout::work_area(WIDTH, HEIGHT);
     let tg = layout::tiled_targets(wins.len(), Layout::TwoCol, work);

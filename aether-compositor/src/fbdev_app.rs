@@ -318,12 +318,12 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                         crate::palette::PaletteAction::FetchUrl(url) => {
                             // 先关面板：抓取要等网络（最长 15 秒），面板留着会像个卡死的框
                             renderer.palette.close();
-                            // 后台线程去抓：网络等待不能占住这一帧的事件循环
-                            crate::app_service::fetch_page(ai_tx.clone(), url);
-                            toast = Some((
-                                toast_msg("正在打开网页…", "Loading page…"),
-                                std::time::Instant::now(),
-                            ));
+                            // 走 `app_browser::open_url`（而不是直接 fetch_page）：
+                            // 它负责建窗口、初始化地址栏、把"想去的地址"立刻显示出来，
+                            // 否则抓回来之前用户看到的是一片空白，还以为回车没生效。
+                            if let Some(t) = crate::app_browser::open_url(&mut desktop, ai_tx.clone(), url) {
+                                toast = Some((t, std::time::Instant::now()));
+                            }
                         }
                         // Handled / Ignored 都是"吞掉"
                         _ => {}
@@ -336,6 +336,12 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
             // 改 4 处就有 4 处出错机会，守卫只有一处。
             // **只拦键盘** —— 鼠标等事件继续走下面的匹配，否则编辑态下界面会僵住。
             if matches!(route, KeyRoute::Dns) && handle_dns_key(&mut renderer.dns, &ev, &ai_tx) {
+                continue;
+            }
+
+            // 网页窗口是活动窗口时，`Ctrl+L` / 地址栏输入 / `←→` 后退前进 / `F5` 刷新
+            // 归浏览器。放在终端之前：网页窗口里没有 shell，这些键不该漏给终端。
+            if crate::app_browser::handle_key(&mut desktop, &ev, &ai_tx) {
                 continue;
             }
 

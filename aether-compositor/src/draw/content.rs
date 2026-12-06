@@ -105,7 +105,7 @@ pub fn draw_window(
         WinKind::Files => draw_files_content(
             buf, w, h, r, r, mouse, tr, fv, cells, up, sidebar_hits, crumb_hits, backdrop,
         ),
-        WinKind::Preview => draw_preview_content(buf, w, h, content, win.preview.as_ref(), tr),
+        WinKind::Preview => draw_preview_content(buf, w, h, content, win.preview.as_ref(), win.browser.as_ref(), tr),
         WinKind::Wayland => draw_wayland_content(buf, w, h, content, win.wayland.as_ref()),
         WinKind::Settings => {
             // 设置正文可能比窗口高（页面有滚动）。画到整屏暂存层，再把窗口内容矩形
@@ -957,13 +957,76 @@ pub fn draw_icon_grid(buf: &mut [u32], w: usize, h: usize, area: Rect, win: Rect
 
 /// 文本预览窗口：行号栏 + 内容行。
 ///
+/// 网页窗口的头顶：地址栏（`Ctrl+L` 后可编辑）+ 状态行（加载中 / 失败原因）。
+///
+/// 返回**正文区** —— 扣掉地址栏与状态行之后剩下的部分。地址栏高度写死 34px
+/// 而不是跟着字号算：它是固定家具，跟着换主题跳动会让同一个窗口的布局乱晃。
+fn draw_browser_head(buf: &mut [u32], w: usize, h: usize, r: Rect, b: &crate::app_browser::BrowserState, tr: &TextRenderer) -> Rect {
+    let lang = crate::i18n::lang();
+    let bar_h = theme::size::px(34);
+    fill_clipped(buf, w, h, Rect { x: r.x, y: r.y, w: r.w, h: bar_h }, r, radius::LG, color::inset(), 0.62);
+    // 可后退/可前进各画一个箭头；没有历史就不画 —— 画个按了没反应的灰箭头更糟
+    let mut marks = String::new();
+    if !b.back.is_empty() {
+        marks.push('←');
+    }
+    if !b.fwd.is_empty() {
+        marks.push('→');
+    }
+    let mw = if marks.is_empty() { 0.0 } else { tr.measure(&marks, font::CAPTION) + theme::size::px(10) as f32 };
+    let inner_w = (r.w - theme::size::px(24)) as f32;
+    let hint = if b.url.is_empty() {
+        crate::i18n::pick(lang, "按 Ctrl+L 输入网址", "Ctrl+L to type a URL").to_string()
+    } else if b.editing {
+        // 光标：竖线贴在这一行文字末尾，而不是把整段选中 —— 用户多半想接着改
+        format!("{}▏", b.url)
+    } else {
+        b.url.clone()
+    };
+    // 超长时保留**头 24 + 尾 40**：域名在前、页面路径在后，两头都比中间有用
+    let shown = if tr.measure(&hint, font::BODY) > inner_w - mw {
+        let n = hint.chars().count();
+        let tail_n = n.saturating_sub(64);
+        let head: String = hint.chars().take(24).collect();
+        let tail: String = hint.chars().skip(n - tail_n.min(n - 24)).collect();
+        format!("{head}…{tail}")
+    } else {
+        hint
+    };
+    let ink = if b.editing { color::text() } else { color::text_dim() };
+    let ty = (r.y + (bar_h - theme::size::px(18)) / 2) as f32;
+    draw_text(tr, buf, w, h, (r.x + theme::size::px(12)) as f32, ty, &shown, font::BODY, ink, 0.96);
+    if !marks.is_empty() {
+        draw_text(tr, buf, w, h, (r.x + r.w) as f32 - mw, ty, &marks, font::CAPTION, color::text_faint(), 0.9);
+    }
+    let mut y = r.y + bar_h + 2;
+    if b.status.is_empty() {
+        return Rect { x: r.x, y, w: r.w, h: r.y + r.h - y };
+    }
+    // 失败/加载说明留在窗口里，而不是只发一条三秒就消失的通知 ——
+    // 用户回头再看时，窗口本身必须还能说清"这页为什么还是旧的"
+    let msg = ellipsize(tr, &b.status, font::CAPTION, inner_w);
+    draw_text(tr, buf, w, h, (r.x + theme::size::px(12)) as f32, (y + 2) as f32, &msg, font::CAPTION, color::danger_text(), 0.95);
+    y += theme::size::px(18);
+    Rect { x: r.x, y: y + 2, w: r.w, h: (r.y + r.h - y - 2).max(theme::size::px(20)) }
+}
+
 /// 出错时**在窗口内显示原因**（而不是空白）—— "打不开"和"文件是空的"必须能区分，
 /// 否则用户只会看到一个空窗口，不知道该重试还是该换个文件。
-pub fn draw_preview_content(buf: &mut [u32], w: usize, h: usize, r: Rect, data: Option<&PreviewData>, tr: Option<&TextRenderer>) {
+#[allow(clippy::too_many_arguments)]
+pub fn draw_preview_content(buf: &mut [u32], w: usize, h: usize, r: Rect, data: Option<&PreviewData>, browser: Option<&crate::app_browser::BrowserState>, tr: Option<&TextRenderer>) {
     // §3.5：本函数的文案双语
     let lang = crate::i18n::lang();
+    const LINE_H: i32 = 18;
+    const GUTTER_W: i32 = 52;
     fill_clipped(buf, w, h, r, r, radius::LG, color::surface_2(), 0.42);
     let Some(tr) = tr else { return };
+    // 网页窗口：地址栏与状态行占掉顶部，正文区下移，并且**不要行号栏** ——
+    // 网页正文已经按宽度折好行，行号既不指向源文件也不指向页面，留着只是噪音。
+    let (r, gutter) = match browser {
+        Some(b) => (draw_browser_head(buf, w, h, r, b, tr), 0),
+        None => (r, GUTTER_W),
+    };
 
     let Some(d) = data else {
         draw_text(tr, buf, w, h, (r.x + theme::size::px(theme::size::INSET_SM)) as f32, (r.y + 14) as f32, crate::i18n::pick(lang, "（无内容）", "(empty)"), font::BODY, color::text_faint(), 0.9);
@@ -978,8 +1041,6 @@ pub fn draw_preview_content(buf: &mut [u32], w: usize, h: usize, r: Rect, data: 
         return;
     }
 
-    const LINE_H: i32 = 18;
-    const GUTTER: i32 = 52;
     let max_lines = preview_visible_lines(r);
     // 滚动偏移在这里**只读地**夹取：窗口缩放后原偏移可能越界，
     // 而渲染函数拿的是 `&PreviewData`，不该改状态（状态由主循环改）
@@ -988,19 +1049,23 @@ pub fn draw_preview_content(buf: &mut [u32], w: usize, h: usize, r: Rect, data: 
     let start = d.scroll.offset().min(max_off);
     let end = (start + max_lines).min(total);
 
-    // 行号栏
-    fill_clipped(buf, w, h, Rect { x: r.x, y: r.y, w: GUTTER, h: r.h }, r, radius::LG, color::inset(), 0.5);
-    fill_rect(buf, w, h, Rect { x: r.x + GUTTER, y: r.y + 1, w: 1, h: r.h - 2 }, color::hairline(), 0.08);
+    // 行号栏（网页窗口 gutter == 0，整栏连同分隔线一起省掉）
+    if gutter > 0 {
+        fill_clipped(buf, w, h, Rect { x: r.x, y: r.y, w: gutter, h: r.h }, r, radius::LG, color::inset(), 0.5);
+        fill_rect(buf, w, h, Rect { x: r.x + gutter, y: r.y + 1, w: 1, h: r.h - 2 }, color::hairline(), 0.08);
+    }
 
     for (slot, i) in (start..end).enumerate() {
         let ly = (r.y + 8 + slot as i32 * LINE_H) as f32;
         // 行号用**真实行号**（滚动后仍与源文件一一对应）
-        let num = format!("{}", i + 1);
-        let nw = tr.measure(&num, font::LABEL);
-        draw_text(tr, buf, w, h, (r.x + GUTTER - 10) as f32 - nw, ly, &num, font::LABEL, color::text_faint(), 0.7);
+        if gutter > 0 {
+            let num = format!("{}", i + 1);
+            let nw = tr.measure(&num, font::LABEL);
+            draw_text(tr, buf, w, h, (r.x + gutter - 10) as f32 - nw, ly, &num, font::LABEL, color::text_faint(), 0.7);
+        }
         // 预览不换行：行号必须与源文件行号一一对应，换行会打乱这个对应关系
-        let shown = ellipsize(tr, &d.lines[i], font::LABEL, (r.w - GUTTER - 20) as f32);
-        draw_text(tr, buf, w, h, (r.x + GUTTER + 10) as f32, ly, &shown, font::LABEL, color::text(), 0.92);
+        let shown = ellipsize(tr, &d.lines[i], font::LABEL, (r.w - gutter - 20) as f32);
+        draw_text(tr, buf, w, h, (r.x + gutter + 10) as f32, ly, &shown, font::LABEL, color::text(), 0.92);
     }
 
     // 三种情况都要给提示：向上滚过、还有下文、**文件被截断**
@@ -1030,13 +1095,13 @@ pub fn draw_preview_content(buf: &mut [u32], w: usize, h: usize, r: Rect, data: 
             format!("… 第 {}-{} 行 / 共 {total} 行", start + 1, end)
         }
         };
-        draw_text(tr, buf, w, h, (r.x + GUTTER + 10) as f32, (r.y + r.h - 24) as f32, &msg, font::LABEL, color::text_faint(), 0.85);
+        draw_text(tr, buf, w, h, (r.x + gutter + 10) as f32, (r.y + r.h - 24) as f32, &msg, font::LABEL, color::text_faint(), 0.85);
     }
 
     // 右下角显示完整路径：标题栏只放得下文件名，"这文件到底在哪"是打开后第一个疑问
     let pw = tr.measure(&d.path, font::LABEL);
     let px = (r.x + r.w - 12) as f32 - pw;
-    if px > (r.x + GUTTER + 10) as f32 {
+    if px > (r.x + gutter + 10) as f32 {
         draw_text(tr, buf, w, h, px, (r.y + r.h - 24) as f32, &d.path, font::LABEL, color::text_faint(), 0.8);
     }
 }

@@ -381,6 +381,7 @@ mod window_mgmt_tests {
             restore_floating: false,
             minimized_rect: None,
             preview: None,
+            browser: None,
             term: None,
             wayland: None,
         }
@@ -689,6 +690,7 @@ mod window_mgmt_tests {
             restore_floating: false,
             minimized_rect: None,
             preview: None,
+            browser: None,
             term: Some(term::Terminal::spawn(40, 8, None)),
         wayland: None,
         };
