@@ -2286,6 +2286,12 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                         desktop.selected = Some(idx);
                     }
                 }
+            } else if click_pending && app_browser::click(&mut desktop, mouse.0, mouse.1, &ai_tx) {
+                // 网页正文里的链接：点中就打开（与 Tab+Enter 同一条路径 ——
+                // 一样记历史、一样重新过 aetherd 的三道闸）。
+                // **只在松手那一下**：按住期间每帧都触发会连着开好几页。
+                // 点在空白处时 `click` 返回 false，落到下面的"抬窗口"分支。
+                open_menu = None;
             } else {
                 open_menu = None;
                 // 菜单/Dock 是覆盖层：按在它们上面时不要顺手抬起底下的窗口

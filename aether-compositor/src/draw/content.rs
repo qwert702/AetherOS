@@ -962,6 +962,51 @@ pub fn draw_icon_grid(buf: &mut [u32], w: usize, h: usize, area: Rect, win: Rect
 
 /// 文本预览窗口：行号栏 + 内容行。
 ///
+/// 网页窗口的**正文区**：扣掉标题栏、地址栏（34px）、状态行（有才扣）。
+///
+/// 抽出来是给鼠标点链接用的 —— 点击处不能再抄一遍 34/18/2 这些数字，
+/// 否则改一次地址栏高度，键盘与鼠标就认两个不同的正文区，点空一行。
+/// 只做换算、不画东西，也不读 `Renderer`，所以可以脱离绘制帧单测。
+pub fn browser_body_rect(win: Rect, has_status: bool) -> Rect {
+    let content = Rect {
+        x: win.x + 1,
+        y: win.y + metric::TITLE_H + 1,
+        w: win.w - 2,
+        h: win.h - metric::TITLE_H - 2,
+    };
+    let bar_h = theme::size::px(34);
+    let status_h = if has_status { theme::size::px(18) + 2 } else { 0 };
+    let y = content.y + bar_h + 2 + status_h;
+    Rect {
+        x: content.x,
+        y,
+        w: content.w,
+        h: (content.y + content.h - y).max(0),
+    }
+}
+
+/// 正文里**第几个可见槽位**被点中 —— 与 `draw_preview_content` 的"顶距 8px、行高 18px"同一套。
+///
+/// 返回的是 `PreviewData::lines` 的**下标**（已加上滚动起点），不是槽位：
+/// 调用方拿它直接查 `line_url`，不用再算一次偏移。点在正文外/顶边留白里返回 `None`。
+pub fn preview_line_at(body: Rect, start: usize, visible: usize, p: (f32, f32)) -> Option<usize> {
+    const LINE_H: i32 = 18;
+    if !body.contains(p.0, p.1) {
+        return None;
+    }
+    let top = body.y + 8;
+    let py = p.1 as i32;
+    if py < top {
+        return None;
+    }
+    let slot = (py - top) / LINE_H;
+    if slot < 0 || slot as usize >= visible {
+        return None;
+    }
+    let line = start + slot as usize;
+    Some(line)
+}
+
 /// 网页窗口的头顶：地址栏（`Ctrl+L` 后可编辑）+ 状态行（加载中 / 失败原因）。
 ///
 /// 返回**正文区** —— 扣掉地址栏与状态行之后剩下的部分。地址栏高度写死 34px

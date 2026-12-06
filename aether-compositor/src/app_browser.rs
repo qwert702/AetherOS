@@ -542,6 +542,68 @@ pub(crate) fn handle_key(desktop: &mut Desktop, ev: &UiEvent, tx: &mpsc::Sender<
     consumed
 }
 
+/// 鼠标点链接（返回 `true` = 这次点击被网页窗口吃掉了）。
+///
+/// 三条规矩：
+/// - **只认最上面那一层窗口**：点在有窗口盖住的位置不该穿透到下面那页的链接；
+/// - **只认 `click_pending`（松手那一下）**，由调用方保证 —— 按住期间每帧都触发会连着开好几页；
+/// - **点空白不算点击**：正文里没有链接的行、地址栏、状态行一律放行，
+///   让调用方接着做它原来那件事（抬窗口）。
+pub(crate) fn click(desktop: &mut Desktop, x: f32, y: f32, tx: &mpsc::Sender<AiEvent>) -> bool {
+    let Some(i) = desktop
+        .wins
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, w)| w.rect.contains(x, y))
+        .map(|(i, _)| i)
+    else {
+        return false;
+    };
+    let Some(win) = desktop.wins.get(i) else {
+        return false;
+    };
+    let (Some(b), Some(d)) = (win.browser.as_ref(), win.preview.as_ref()) else {
+        return false;
+    };
+    // 几何与绘制同源：正文区扣掉标题栏/地址栏/状态行，行高 18、顶距 8
+    let body = draw::browser_body_rect(win.rect, !b.status.is_empty());
+    let visible = draw::preview_visible_lines(body);
+    let start = d.scroll.offset().min(d.lines.len().saturating_sub(visible));
+    let Some(line) = draw::preview_line_at(body, start, visible, (x, y)) else {
+        return false;
+    };
+    let Some(url) = b.line_url(line).map(str::to_string) else {
+        return false;
+    };
+    // 点到就抬窗（正文点击本来也会抬），再把这行设成聚焦：
+    // 键盘 Tab 从这里继续往下走，用户"点一下、再按几下 Tab"不会跳回页首
+    if i + 1 != desktop.wins.len() {
+        let w = desktop.wins.remove(i);
+        desktop.wins.push(w);
+    }
+    let top = desktop.wins.len() - 1;
+    desktop.active = top;
+    if let Some(win) = desktop.wins.get_mut(top) {
+        if let Some(b) = win.browser.as_mut() {
+            b.focus = b.line_links.iter().position(|(l, _)| *l == line);
+        }
+    }
+    let mut fetched = None;
+    if let Some(b) = desktop.wins.get_mut(top).and_then(|w| w.browser.as_mut()) {
+        fetched = b.goto(url);
+    }
+    if let Some(u) = fetched {
+        if let Some(w) = desktop.wins.get_mut(top) {
+            if w.preview.as_ref().is_none_or(is_loading_placeholder) {
+                w.preview = Some(loading_page(&u));
+            }
+        }
+        start_fetch(tx.clone(), u);
+    }
+    true
+}
+
 /// 正文第一行是不是"正在加载…"占位页 —— 失败时靠它决定"换错误页"还是"留着旧正文"。
 fn is_loading_placeholder(p: &draw::PreviewData) -> bool {
     p.lines.first().is_some_and(|l| *l == loading_text())
@@ -955,5 +1017,100 @@ mod tests {
         assert!(p.lines.iter().any(|l| l.contains("截断")), "要有一行说明截断");
         // 没有 <title> 时用主机名当标题
         assert_eq!(w.title, "x.example");
+    }
+
+    /// 坐标 → 行号：顶边留白不算正文、行高 18、滚动起点要加上、超出可见行数返回 None。
+    ///
+    /// 这个映射一变，鼠标点到的就不是用户看到的那一行 —— 所以按像素卡死。
+    #[test]
+    fn preview_line_hit_maps_y_to_line_index() {
+        let body = draw::Rect { x: 100, y: 200, w: 400, h: 200 };
+        assert_eq!(draw::preview_line_at(body, 0, 10, (110.0, 199.0)), None, "正文区上面不是正文");
+        assert_eq!(draw::preview_line_at(body, 0, 10, (110.0, 209.0)), Some(0));
+        assert_eq!(draw::preview_line_at(body, 0, 10, (110.0, 226.0)), Some(1), "第 18 像素起是下一行");
+        assert_eq!(draw::preview_line_at(body, 5, 10, (110.0, 209.0)), Some(5), "滚动起点要算进去");
+        assert_eq!(draw::preview_line_at(body, 0, 3, (110.0, 262.0)), None, "超出可见行数");
+        assert_eq!(draw::preview_line_at(body, 0, 10, (99.0, 209.0)), None, "行号栏/正文左外侧");
+    }
+
+    /// 鼠标点链接：落在链接行就打开（同一条 goto → 加载 → 抓取路径），
+    /// 落在非链接行或地址栏则放行给上层（抬窗口）。
+    #[test]
+    fn clicking_a_link_line_opens_it() {
+        let mut d = demo_desktop();
+        let (tx, _rx) = mpsc::channel();
+        let body_text = "第一行不是链接\n关于我们".to_string();
+        show_page(
+            &mut d,
+            true,
+            "https://a.example/".into(),
+            "t".into(),
+            body_text,
+            vec![("关于我们".to_string(), "https://a.example/about".to_string())],
+            String::new(),
+        );
+        let (rect, line, has_status) = d
+            .wins
+            .iter()
+            .find_map(|w| {
+                let b = w.browser.as_ref()?;
+                let l = b.line_links.first()?.0;
+                Some((w.rect, l, !b.status.is_empty()))
+            })
+            .expect("应有带链接的网页窗口");
+        let body = draw::browser_body_rect(rect, has_status);
+        assert!(body.h > 0, "正文区高度必须是正的：{body:?}");
+        let start = 0usize; // 刚打开的页面滚动在顶部
+        let y = (body.y + 8 + line as i32 * 18 + 4) as f32;
+        let x = (body.x + 40) as f32;
+
+        // 先确认这条坐标确实落在"有链接的那一行"上
+        assert_eq!(draw::preview_line_at(body, start, draw::preview_visible_lines(body), (x, y)), Some(line));
+
+        assert!(click(&mut d, x, y, &tx), "点在链接行上应当被网页窗口吃掉");
+        let w = d
+            .wins
+            .iter()
+            .find(|w| w.browser.as_ref().is_some_and(|b| b.current == "https://a.example/about"))
+            .expect("点完之后当前地址应变成链接目标");
+        assert!(w.browser.as_ref().unwrap().loading, "点链接要进入加载态");
+        assert_eq!(w.browser.as_ref().unwrap().url, "https://a.example/about", "地址栏也要跟着变");
+        assert!(w.browser.as_ref().unwrap().back.contains(&"https://a.example/".to_string()), "要知道怎么退回去");
+    }
+
+    /// 点在正文非链接行 / 地址栏上：不算点链接，交回上层（抬窗口、拖拽都不受影响）。
+    #[test]
+    fn clicking_plain_text_or_the_address_bar_is_not_a_link_click() {
+        let mut d = demo_desktop();
+        let (tx, _rx) = mpsc::channel();
+        show_page(
+            &mut d,
+            true,
+            "https://a.example/".into(),
+            "t".into(),
+            "第一行不是链接\n关于我们".to_string(),
+            vec![("关于我们".to_string(), "https://a.example/about".to_string())],
+            String::new(),
+        );
+        let (rect, link_line, has_status) = d
+            .wins
+            .iter()
+            .find_map(|w| {
+                let b = w.browser.as_ref()?;
+                Some((w.rect, b.line_links.first()?.0, !b.status.is_empty()))
+            })
+            .expect("应有带链接的网页窗口");
+        let body = draw::browser_body_rect(rect, has_status);
+        let before = d.wins.iter().find_map(|w| w.browser.as_ref().map(|b| b.current.clone())).unwrap();
+
+        // 地址栏（正文区上方）
+        assert!(!click(&mut d, (body.x + 40) as f32, (rect.y + 20) as f32, &tx), "点地址栏不是点链接");
+        // 非链接的那一行（链接行的前一行）
+        if link_line > 0 {
+            let y = (body.y + 8 + (link_line - 1) as i32 * 18 + 4) as f32;
+            assert!(!click(&mut d, (body.x + 40) as f32, y, &tx), "点纯文字那一行不是点链接");
+        }
+        let after = d.wins.iter().find_map(|w| w.browser.as_ref().map(|b| b.current.clone())).unwrap();
+        assert_eq!(before, after, "没有点中链接就不该换页");
     }
 }
