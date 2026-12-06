@@ -40,6 +40,8 @@ pub struct FileEdit {
     pub mode: FileEditMode,
     /// 正在编辑的名字（不含目录）
     pub text: String,
+    /// 光标（**字符**索引，与 `textview` 同一套）
+    pub caret: crate::textview::TextCursor,
     /// 改名时被改的原名（用于算目标路径、以及"没改就不发请求"）
     pub original: String,
 }

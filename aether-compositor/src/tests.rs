@@ -1165,6 +1165,46 @@ mod window_mgmt_tests {
         assert!(d.files_edit.is_none(), "Esc 取消后应回到列表");
     }
 
+    /// 编辑框的光标：F2 之后光标在末尾，能左移、能插到中间、能删掉光标处的字。
+    ///
+    /// 这几条以前是"追加 + 末尾退格"，中间打错一个字只能整段删掉重打。
+    #[test]
+    fn file_edit_caret_supports_mid_string_edits() {
+        let mut d = files_desk(2);
+        d.selected = Some(0);
+        crate::app_files::begin_rename(&mut d);
+        let name = d.entries[0].name.clone();
+        {
+            let e = d.files_edit.as_mut().expect("应进入编辑态");
+            assert_eq!(e.caret.pos(), name.chars().count(), "F2 之后光标在末尾");
+            // 左移一格、在中间插入
+            e.caret.left();
+            e.caret.insert(&mut e.text, 'X');
+            let at = name.chars().count() - 1;
+            let mut want: String = name.chars().take(at).collect();
+            want.push('X');
+            want.extend(name.chars().skip(at));
+            assert_eq!(e.text, want, "字符要插在光标处，而不是末尾");
+            // Delete 删光标处那个字（Backspace 删的是前一个）
+            let before = e.text.clone();
+            e.caret.delete(&mut e.text);
+            assert_ne!(e.text, before, "Delete 应删掉一个字符");
+            assert_eq!(e.text.chars().count() + 1, before.chars().count());
+            // Home / End
+            e.caret.home();
+            assert_eq!(e.caret.pos(), 0);
+            e.caret.end(e.text.chars().count());
+            assert_eq!(e.caret.pos(), e.text.chars().count());
+        }
+        // 中文名同样按字符走（不能按字节切）
+        let e = d.files_edit.as_mut().unwrap();
+        e.text = "中文名".into();
+        e.caret.end(3);
+        e.caret.left();
+        e.caret.backspace(&mut e.text);
+        assert_eq!(e.text, "中名");
+    }
+
     /// 切到别的窗口后编辑态必须失效并被收走 ——
     /// 否则回到文件窗口时框里还留着上一次的半个名字。
     #[test]

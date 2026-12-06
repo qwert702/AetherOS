@@ -584,8 +584,9 @@ pub fn draw_files_content(
             .unwrap_or(if crate::i18n::is_en() { "Files" } else { "文件" })
             .to_string();
         // 编辑态（F2 / Ctrl+Shift+N）：标题位置换成"动作：正在输入的名字"。
-        // 选标题栏而不是浮层：它就在窗口最上面一行，不遮内容，也不需要
-        // 额外的命中区与光标绘制 —— 代价是看不见输入光标，如实记在这里。
+        // 选标题栏而不是浮层：它就在窗口最上面一行，不遮内容，也不需要额外的命中区。
+        // 光标用竖线画在**字符之间**（按 `caret` 的字符索引切开字符串），
+        // 不然用户按 ← 时看不出光标在哪、以为没生效。
         let (title_text, title_color) = match fv.edit {
             Some(e) => {
                 let verb = match e.mode {
@@ -596,7 +597,11 @@ pub fn draw_files_content(
                         crate::i18n::pick(lang, "新建文件夹", "New folder")
                     }
                 };
-                (format!("{verb}：{}", e.text), color::accent())
+                let at = e.caret.pos().min(e.text.chars().count());
+                let mut shown: String = e.text.chars().take(at).collect();
+                shown.push('▏');
+                shown.extend(e.text.chars().skip(at));
+                (format!("{verb}：{shown}"), color::accent())
             }
             None => (folder, color::text()),
         };

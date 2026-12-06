@@ -386,9 +386,14 @@ pub(crate) fn valid_name(name: &str) -> Result<(), &'static str> {
 pub(crate) fn begin_rename(desktop: &mut Desktop) -> Option<ToastMsg> {
     let i = desktop.selected?;
     let e = desktop.entries.get(i)?.clone();
+    // 光标放末尾：用户多半是在原名后面补一个字（`.txt` 之前），
+    // 全选/置首都需要用户再按一次 End，而置尾少一次按键
+    let mut caret = crate::textview::TextCursor::default();
+    caret.end(e.name.chars().count());
     desktop.files_edit = Some(draw::FileEdit {
         mode: draw::FileEditMode::Rename,
         text: e.name.clone(),
+        caret,
         original: e.name,
     });
     None
@@ -400,9 +405,12 @@ pub(crate) fn begin_rename(desktop: &mut Desktop) -> Option<ToastMsg> {
 /// 一个"永远成功"的函数如果也返回 `Option`，调用方就得写一句永远走不到的 if。
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn begin_new_folder(desktop: &mut Desktop) {
+    let mut caret = crate::textview::TextCursor::default();
+    caret.end("新建文件夹".chars().count());
     desktop.files_edit = Some(draw::FileEdit {
         mode: draw::FileEditMode::NewFolder,
         text: "新建文件夹".to_string(),
+        caret,
         original: String::new(),
     });
 }

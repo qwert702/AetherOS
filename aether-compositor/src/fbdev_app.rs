@@ -656,7 +656,9 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                             if let Some(edit) = desktop.files_edit.as_mut() {
                                 // 120 是屏幕上一行放得下的量级；再长也读不出来了
                                 if edit.text.chars().count() < 120 {
-                                    edit.text.push(c);
+                                    // 在**光标处**插入（不是追加）：F2 之后用户
+                                    // 常要在原名的中间改一个错字
+                                    edit.caret.insert(&mut edit.text, c);
                                 }
                             }
                         }
@@ -716,7 +718,7 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                     tidy_file_edit(&mut desktop);
                     if files_edit_active(&desktop) {
                         if let Some(edit) = desktop.files_edit.as_mut() {
-                            edit.text.pop();
+                            edit.caret.backspace(&mut edit.text);
                         }
                         continue;
                     }
@@ -878,6 +880,26 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                     }
                 }
                 input::UiEvent::Nav(n) => {
+                    // A5：编辑框在编辑时**独占**方向键/Home/End/Delete。
+                    // 不吞的话按 ← 会去翻文件列表，而光标/index 不来 —— 两件事同时动，
+                    // 用户以为自己在移动光标。没列出来的 Nav（Tab/上下）一并吞掉。
+                    tidy_file_edit(&mut desktop);
+                    if files_edit_active(&desktop) {
+                        if let Some(edit) = desktop.files_edit.as_mut() {
+                            let len = edit.text.chars().count();
+                            match n {
+                                input::NavKey::Left => edit.caret.left(),
+                                input::NavKey::Right => edit.caret.right(len),
+                                input::NavKey::Home => edit.caret.home(),
+                                input::NavKey::End => edit.caret.end(len),
+                                input::NavKey::Delete => {
+                                    edit.caret.delete(&mut edit.text);
+                                }
+                                _ => {}
+                            }
+                        }
+                        continue;
+                    }
                     if let Some(msg) =
                         dispatch_nav(&mut desktop, n, &mut ai_input, &mut ai_cursor, &mut ime, &ai_tx)
                     {
