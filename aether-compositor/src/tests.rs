@@ -1205,6 +1205,57 @@ mod window_mgmt_tests {
         assert_eq!(e.text, "中名");
     }
 
+    /// 粘贴进名字框：路径分隔符与控制字符先洗掉，插在光标处，卡 120 字符。
+    ///
+    /// 洗的理由：文件管理器的 Ctrl+Shift+C 复制的是**完整路径**。不洗就粘进去，
+    /// 回车会被 `valid_name` 打回，用户还得自己找是哪几个字符不合法。
+    #[test]
+    fn paste_into_the_name_box_cleans_and_caps() {
+        let mut d = files_desk(2);
+        d.selected = Some(0);
+        crate::app_files::begin_rename(&mut d);
+
+        // 1) 复制来的是一条路径：分隔符被洗掉，其余原样进框（插在光标=末尾处）
+        d.clipboard = "/home/cbn/docs/\n报告".into();
+        let before = d.files_edit.as_ref().unwrap().text.clone();
+        let msg = crate::app_files::paste_into_file_edit(&mut d).expect("应当给个说法");
+        let after = d.files_edit.as_ref().unwrap().text.clone();
+        assert_eq!(after, format!("{before}homecbndocs报告"), "分隔符与控制字符都要洗掉：{msg:?}");
+        assert!(!after.contains('/') && !after.contains('\n'));
+
+        // 2) 光标在中间：插在光标处，不是末尾
+        {
+            let e = d.files_edit.as_mut().unwrap();
+            e.text = "ab".into();
+            e.caret.home();
+        }
+        d.clipboard = "X".into();
+        let _ = crate::app_files::paste_into_file_edit(&mut d);
+        assert_eq!(d.files_edit.as_ref().unwrap().text, "Xab");
+
+        // 3) 上限：只给剩多少位，多的截掉，并且**明说**截了
+        {
+            let e = d.files_edit.as_mut().unwrap();
+            e.text = "字".repeat(crate::app_files::NAME_MAX - 2);
+            e.caret.end(e.text.chars().count());
+        }
+        d.clipboard = "甲乙丙丁".into();
+        let msg = crate::app_files::paste_into_file_edit(&mut d).expect("应当给个说法");
+        assert!(msg.text().contains("120"), "截断必须说出来（两种语言都带 120）：{}", msg.text());
+        let text = &d.files_edit.as_ref().unwrap().text;
+        assert_eq!(text.chars().count(), crate::app_files::NAME_MAX, "不能超上限");
+        assert!(text.ends_with("甲乙"), "只收得下两位：{text}");
+
+        // 4) 洗完之后什么都不剩：说一句，而不是静默
+        d.clipboard = "///".into();
+        assert!(crate::app_files::paste_into_file_edit(&mut d).is_some(), "应当给个说法");
+
+        // 5) 不在编辑态 / 剪贴板为空：不插手（交回原来的粘贴路径）
+        d.clipboard = "x".into();
+        crate::app_files::cancel_file_edit(&mut d);
+        assert!(crate::app_files::paste_into_file_edit(&mut d).is_none());
+    }
+
     /// 切到别的窗口后编辑态必须失效并被收走 ——
     /// 否则回到文件窗口时框里还留着上一次的半个名字。
     #[test]

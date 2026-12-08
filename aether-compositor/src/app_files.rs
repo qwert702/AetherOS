@@ -353,6 +353,10 @@ pub(crate) fn tidy_file_edit(desktop: &mut Desktop) {
     }
 }
 
+/// 名字输入框的字符上限。120 是屏幕上一行放得下的量级（标题栏宽度约 30 个汉字），
+/// 再长也读不出来 —— 逐字输入与粘贴共用这一个数，不能再各写一份。
+pub(crate) const NAME_MAX: usize = 120;
+
 /// 文件名的合法性（纯函数，测试直接打它）。
 ///
 /// 只挡**一定不对**的输入，不替用户做风格判断：
@@ -420,8 +424,53 @@ pub(crate) fn cancel_file_edit(desktop: &mut Desktop) {
     desktop.files_edit = None;
 }
 
-/// 提交编辑态。
+/// 把任意剪贴板文字洗成"能放进文件名"的一行：去掉控制字符与路径分隔符，再剪掉首尾空白。
 ///
+/// 为什么要洗而不是"先放进去、回车再报错"：Ctrl+Shift+C 在文件管理器里复制的就是
+/// **完整路径**（`/home/cbn/x`），粘进名字框十有八九是想粘最后那一段；不洗的话
+/// 回车会被 `valid_name` 打回，用户还得自己找出是哪几个字符不合法。
+pub(crate) fn sanitize_name_paste(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control() && *c != '/' && *c != '\\')
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Ctrl+Shift+V：把剪贴板粘进名字框（光标处插入，按字符数卡上限）。
+///
+/// 返回 `Some` = 已经给了用户一个说法；`None` = 没有剪贴板内容或不在编辑态，
+/// 调用方按老路走。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn paste_into_file_edit(desktop: &mut Desktop) -> Option<ToastMsg> {
+    if desktop.clipboard.is_empty() || desktop.files_edit.is_none() {
+        return None;
+    }
+    let clean = sanitize_name_paste(&desktop.clipboard);
+    let edit = desktop.files_edit.as_mut()?;
+    if clean.is_empty() {
+        return Some(toast_msg(
+            "剪贴板里没有能用作文件名的字符",
+            "The clipboard has no characters usable in a file name",
+        ));
+    }
+    let room = NAME_MAX.saturating_sub(edit.text.chars().count());
+    let total = clean.chars().count();
+    let take: Vec<char> = clean.chars().take(room).collect();
+    for c in &take {
+        edit.caret.insert(&mut edit.text, *c);
+    }
+    if take.len() < total {
+        return Some(toast_msg_1(
+            "已粘贴 {} 个字符（名字上限 120，后面截断了）",
+            "Pasted {} characters (name limit 120, the rest was cut)",
+            take.len(),
+        ));
+    }
+    Some(toast_msg_1("已粘贴 {} 个字符", "Pasted {} characters", take.len()))
+}
+
+/// 提交编辑态。
 /// 返回 `Some` = 已经给了用户一个说法（拒绝原因或"请求已发出"）；
 /// 名字不合法时**保留编辑态**，让用户改 —— 关掉输入框等于把刚打的字扔了。
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]

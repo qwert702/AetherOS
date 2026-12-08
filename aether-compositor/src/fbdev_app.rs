@@ -655,7 +655,7 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                         if !c.is_control() {
                             if let Some(edit) = desktop.files_edit.as_mut() {
                                 // 120 是屏幕上一行放得下的量级；再长也读不出来了
-                                if edit.text.chars().count() < 120 {
+                                if edit.text.chars().count() < NAME_MAX {
                                     // 在**光标处**插入（不是追加）：F2 之后用户
                                     // 常要在原名的中间改一个错字
                                     edit.caret.insert(&mut edit.text, c);
@@ -846,6 +846,28 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                     // **"哪个键会关窗"由 `ctrl_intent` 定义**（与 `apply_ctrl` 同源）——
                     // 原来是手抄的 `!shift && c == 'w'`，两处会各自漂移。
                     let intent = ctrl_intent(c, shift);
+                    // 粘贴先给**正在编辑的那一格**：名字框 / 审计搜索框。
+                    // 以前 Ctrl+Shift+V 只弹一句"已粘贴 N 个字符"，字其实没进任何输入框
+                    // （`apply_ctrl` 拿不到这些字段，只能改一下剪贴板再报个数）。
+                    if matches!(intent, CtrlIntent::Paste) {
+                        tidy_file_edit(&mut desktop);
+                        if files_edit_active(&desktop) {
+                            if let Some(msg) = paste_into_file_edit(&mut desktop) {
+                                push_toast(&mut toast, &mut renderer.notifs, msg, notifications::Kind::Info);
+                            }
+                            continue;
+                        }
+                        if renderer.audit_editing {
+                            // 审计搜索框：换行折成空格，卡在 200 字符（搜索词不是正文）
+                            let text = desktop.clipboard.replace(['\r', '\n'], " ");
+                            let text = text.trim();
+                            if !text.is_empty() {
+                                let room = 200usize.saturating_sub(renderer.audit_query.chars().count());
+                                renderer.audit_query.extend(text.chars().take(room));
+                            }
+                            continue;
+                        }
+                    }
                     let closed = matches!(intent, CtrlIntent::CloseWindow);
                     match apply_ctrl(&mut desktop, c, shift) {
                         CtrlOutcome::Closed { at, message, win } => {
