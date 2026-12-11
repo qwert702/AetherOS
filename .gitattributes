@@ -1,0 +1,8 @@
+# 字节即契约的文件：不许做换行转换。
+#
+# `keymap.xkb` 是**内嵌进二进制**再原样发给 Wayland 客户端的键位表，
+# 它的字节数就是 `wl_keyboard.keymap` 事件里的 `size`。Windows 的
+# `core.autocrlf=true` 会在 checkout 时把 LF 换成 CRLF，文件就变长、
+# 结尾从 `};\n` 变成 `};\r\n` —— 本地看着没事（本地从未 checkout），
+# CI 上 `embedded_keymap_is_self_contained` 就会红。
+aether-compositor/src/wayland/keymap.xkb -text

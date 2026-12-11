@@ -75,7 +75,16 @@ mod tests {
         assert!(KEYMAP_US.contains("xkb_symbols"), "至少要有键位段");
         assert!(KEYMAP_US.len() > 10_000, "太小了，八成是把 include 版存进来了");
         assert!(KEYMAP_US.is_ascii(), "XKB v1 文本是 ASCII，混进 UTF-8 说明拼错了");
-        assert!(KEYMAP_US.ends_with("};\n"), "结尾不完整：文件被截断了");
+        assert!(
+            KEYMAP_US.ends_with("};\n"),
+            "结尾不是 `}};\\n`：要么被截断，要么被换行转换过（CRLF —— 见 .gitattributes）"
+        );
+        // 字节数就是 `wl_keyboard.keymap` 的 `size`：CRLF 会让它变长，
+        // 而客户端拿到的是"变了长"的文件，问题却只会显示成解析失败。
+        assert!(
+            !KEYMAP_US.contains('\r'),
+            "键位表里出现了 CR：检查 Git 的 autocrlf 是否把 LF 换成了 CRLF"
+        );
     }
 
     /// memfd 里必须能**从头**读到完整键位表（Linux-only）。
