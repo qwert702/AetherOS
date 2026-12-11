@@ -620,13 +620,22 @@ impl Session {
                 self.insert_object(id, "wl_keyboard", 4)?;
                 self.keyboard = Some(id);
                 // **必须先发 keymap**，客户端收到它之前不会接受任何 key 事件。
-                // format=0 = `no_keymap`：客户端用自己的 xkb 数据编译键位表。
-                // 标准做法是 format=1 + memfd（xkb 文本），那要先有 SCM_RIGHTS
-                // 发送能力（见 server 头注释）。三个参数与签名 "uhu" 一一对应。
+                //
+                // 2026-12-11 起走 `format=1`（XKB_V1）+ 真键位表：文本在本进程
+                // 内嵌（`wayland::keymap::KEYMAP_US`），发送时写进 memfd、经
+                // `SCM_RIGHTS` 随这条消息送出（server 侧 `send_event` 负责）。
+                // 这里放 `Arg::Fd(-1)` 只是**占位**，让参数序列与签名 "uhu" 对齐。
+                //
+                // 为什么不再用 `format=0`：那等于要求客户端自带 xkb 数据，
+                // 而我们自己的系统里没有 —— 客户端只能把键码原样吐回来。
                 Ok(vec![event(
                     id,
                     0,
-                    vec![Arg::Uint(0), Arg::Fd(-1), Arg::Uint(0)],
+                    vec![
+                        Arg::Uint(1),
+                        Arg::Fd(-1),
+                        Arg::Uint(crate::wayland::keymap::KEYMAP_US.len() as u32),
+                    ],
                 )])
             }
             2 => Err(ProtocolError {
@@ -1989,8 +1998,11 @@ mod tests {
 
     /// `get_keyboard` 的**第一件事**是发 keymap。客户端拿到它之前会把 key
     /// 事件全部丢掉（协议要求），所以这条"必须先发"的性质要测。
+    ///
+    /// 2026-12-11 起是 `format=1`（XKB_V1）+ 真键位表：size 必须等于内嵌文本的
+    /// 字节数 —— 客户端按 size 读 fd，写小了它会截断解析、写大了它会卡住等数据。
     #[test]
-    fn get_keyboard_sends_no_keymap_first() {
+    fn get_keyboard_sends_the_keymap_first() {
         let mut s = setup_input();
         let out = s
             .handle(
@@ -2001,9 +2013,13 @@ mod tests {
         assert_eq!(out.len(), 1, "就一条 keymap");
         assert_eq!(out[0].object_id, KEYBOARD);
         assert_eq!(out[0].opcode, 0, "keymap");
-        assert_eq!(out[0].args[0], Arg::Uint(0), "format=0 即 no_keymap");
-        assert_eq!(out[0].args[1], Arg::Fd(-1), "没有 fd：-1");
-        assert_eq!(out[0].args[2], Arg::Uint(0), "size=0");
+        assert_eq!(out[0].args[0], Arg::Uint(1), "format=1 即 XKB_V1");
+        assert_eq!(out[0].args[1], Arg::Fd(-1), "fd 是发送时补的占位");
+        assert_eq!(
+            out[0].args[2],
+            Arg::Uint(crate::wayland::keymap::KEYMAP_US.len() as u32),
+            "size 要与内嵌键位表一致"
+        );
     }
 
     /// 有 `wl_keyboard` 但没有焦点：一个 key 都不能发（协议要求先 enter）。

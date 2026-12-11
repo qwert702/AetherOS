@@ -29,6 +29,13 @@ pub enum FdError {
     UnsupportedPlatform,
     /// `recvmsg` 系统调用失败，携带原始 errno。
     RecvFailed(i32),
+    /// `sendmsg` 系统调用失败，携带原始 errno。
+    SendFailed(i32),
+    /// `sendmsg` 只写进去一部分字节（对端缓冲满 / 信号打断）。
+    ///
+    /// Wayland 一条消息不过几十字节、fd 不占字节，正常不会发生；
+    /// 但"发了一半"必须报出来，假装发完会让客户端解析到错位的数据流。
+    ShortWrite(usize, usize),
     /// ancillary data 里 fd 数量超过 [`MAX_FDS`] 上限。
     TooManyFds(usize),
 }
@@ -40,6 +47,10 @@ impl fmt::Display for FdError {
                 write!(f, "当前平台不支持 SCM_RIGHTS fd 传递（仅 Linux 支持）")
             }
             FdError::RecvFailed(errno) => write!(f, "recvmsg 失败，errno={errno}"),
+            FdError::SendFailed(errno) => write!(f, "sendmsg 失败，errno={errno}"),
+            FdError::ShortWrite(wrote, want) => {
+                write!(f, "sendmsg 只写入 {wrote}/{want} 字节")
+            }
             FdError::TooManyFds(n) => write!(f, "一次随附 {n} 个 fd，超过上限 {MAX_FDS}"),
         }
     }
@@ -86,8 +97,60 @@ mod imp {
     use std::os::unix::io::AsRawFd;
     use std::os::unix::net::UnixStream;
     use libc::{
-        cmsghdr, iovec, msghdr, recvmsg, MSG_CMSG_CLOEXEC, SCM_RIGHTS, SOL_SOCKET,
+        cmsghdr, iovec, msghdr, recvmsg, sendmsg, MSG_CMSG_CLOEXEC, SCM_RIGHTS, SOL_SOCKET,
     };
+
+    /// 发一条报文，把 `fds` 随 `SCM_RIGHTS` 一起送出去。
+    ///
+    /// 与 [`recvmsg_fds`] 对称。目前唯一的用户是 `wl_keyboard.keymap`：
+    /// 键位表文本走 fd（memfd），消息体里只留一个占位参数。
+    ///
+    /// **cmsg_len 用 CMSG_LEN、msg_controllen 用 CMSG_SPACE**：前者是"头部+数据"的
+    /// 实际长度（内核按它解析），后者是含尾部对齐的容量。两者混用会让对端读出
+    /// 末尾几个垃圾字节当第四个 fd —— 这类错在内核里不报错，只在客户端崩。
+    pub fn sendmsg_fds(stream: &UnixStream, bytes: &[u8], fds: &[i32]) -> Result<(), FdError> {
+        if fds.len() > MAX_FDS {
+            return Err(FdError::TooManyFds(fds.len()));
+        }
+        let mut iov = iovec {
+            iov_base: bytes.as_ptr() as *mut _,
+            iov_len: bytes.len(),
+        };
+        let n = fds.len();
+        let hdr_len = cmsg_header_len();
+        let payload = std::mem::size_of_val(fds);
+        let cmsg_len = hdr_len + payload;
+        let cmsg_space = cmsg_align(cmsg_len);
+        let mut cmsg_buf = vec![0u8; if n == 0 { 0 } else { cmsg_space }];
+
+        let mut msg: msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        if n > 0 {
+            msg.msg_control = cmsg_buf.as_mut_ptr() as *mut _;
+            msg.msg_controllen = cmsg_space as _;
+            unsafe {
+                let hdr = cmsg_buf.as_mut_ptr() as *mut cmsghdr;
+                (*hdr).cmsg_len = cmsg_len as _;
+                (*hdr).cmsg_level = SOL_SOCKET;
+                (*hdr).cmsg_type = SCM_RIGHTS;
+                let data = cmsg_buf.as_ptr().add(hdr_len) as *mut i32;
+                for (i, fd) in fds.iter().enumerate() {
+                    std::ptr::write(data.add(i), *fd);
+                }
+            }
+        }
+
+        let rc = unsafe { sendmsg(stream.as_raw_fd(), &msg, 0) };
+        if rc < 0 {
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            return Err(FdError::SendFailed(errno));
+        }
+        if rc as usize != bytes.len() {
+            return Err(FdError::ShortWrite(rc as usize, bytes.len()));
+        }
+        Ok(())
+    }
 
     /// 从 Unix stream 收一条报文：消息体进 `buf`，ancillary 里的 fd 解析出来。
     ///
@@ -162,7 +225,7 @@ mod imp {
 }
 
 #[cfg(target_os = "linux")]
-pub use imp::recvmsg_fds;
+pub use imp::{recvmsg_fds, sendmsg_fds};
 
 #[cfg(test)]
 mod tests {
@@ -265,6 +328,40 @@ mod tests {
         let mut txt = String::new();
         received.read_to_string(&mut txt).unwrap();
         assert_eq!(txt, "probe");
+
+        let _ = std::fs::remove_file(tmp);
+    }
+
+    /// 端到端（Linux-only）：`sendmsg_fds` 与 `recvmsg_fds` 互为逆运算。
+    ///
+    /// 这条守的是 **CMSG_LEN 与 CMSG_SPACE 不能混用**：写错时内核不报错，
+    /// 对端会多读出一个"fd"（其实是尾部对齐的垃圾），然后客户端在无关的地方崩。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sendmsg_fds_round_trips_bytes_and_one_fd() {
+        use std::fs::File;
+        use std::io::Read as _;
+        use std::os::unix::io::{AsRawFd, FromRawFd};
+        use std::os::unix::net::UnixStream;
+
+        let (a, b) = UnixStream::pair().unwrap();
+        let tmp = std::env::temp_dir().join("aether-sendmsg-probe");
+        std::fs::write(&tmp, b"payload").unwrap();
+        let file = File::open(&tmp).unwrap();
+
+        let payload = b"keymap-bytes";
+        sendmsg_fds(&a, payload, &[file.as_raw_fd()]).unwrap();
+
+        let mut buf = [0u8; 64];
+        let recv = recvmsg_fds(&b, &mut buf).unwrap();
+        assert_eq!(recv.bytes, payload.len());
+        assert_eq!(&buf[..recv.bytes], payload);
+        assert_eq!(recv.fds.len(), 1, "应收到 1 个随附 fd（多了说明 cmsg_len 写大了）");
+
+        let mut got = unsafe { File::from_raw_fd(recv.fds[0]) };
+        let mut txt = String::new();
+        got.read_to_string(&mut txt).unwrap();
+        assert_eq!(txt, "payload");
 
         let _ = std::fs::remove_file(tmp);
     }

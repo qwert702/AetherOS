@@ -379,7 +379,7 @@ mod imp {
                     Input::Key { code, pressed } => session.keyboard_key(code, pressed, ms),
                 };
                 for ev in &events {
-                    if stream.write_all(&encode_event(&session, ev)).is_err() {
+                    if send_event(&mut stream, &session, ev).is_err() {
                         break 'conn;
                     }
                 }
@@ -448,7 +448,7 @@ mod imp {
                             Arg::Str(e.message.clone()),
                         ],
                     };
-                    let _ = stream.write_all(&encode_event(&session, &err));
+                    let _ = send_event(&mut stream, &session, &err);
                     break;
                 }
             };
@@ -461,7 +461,7 @@ mod imp {
                 }
             }
             for ev in &events {
-                if stream.write_all(&encode_event(&session, ev)).is_err() {
+                if send_event(&mut stream, &session, ev).is_err() {
                     break;
                 }
             }
@@ -498,6 +498,31 @@ mod imp {
             .and_then(|i: &'static Interface| i.event_signature_of(msg.opcode))
             .unwrap_or("");
         msg.encode(sig)
+    }
+
+    /// 发一条事件：消息体走 `write`，**带 fd 的走 `sendmsg`**。
+    ///
+    /// 目前只有 `wl_keyboard.keymap` 带 fd：把内嵌的键位表写进 memfd，随消息
+    /// 经 `SCM_RIGHTS` 送出去。fd 建不出来时**退回 no_keymap**（format=0）：
+    /// 宁可客户端翻不出字符，也不要因为一个 fd 把整条 Wayland 连接断掉 ——
+    /// 连接一断，那个窗口就整个消失了。
+    fn send_event(stream: &mut UnixStream, session: &Session, ev: &Message) -> std::io::Result<()> {
+        let bytes = encode_event(session, ev);
+        if !ev.args.iter().any(|a| matches!(a, Arg::Fd(_))) {
+            return stream.write_all(&bytes);
+        }
+        use std::os::unix::io::AsRawFd;
+        match crate::wayland::keymap::memfd("aether-keymap", crate::wayland::keymap::KEYMAP_US.as_bytes())
+        {
+            Ok(fd) => crate::wayland::fd::sendmsg_fds(stream, &bytes, &[fd.as_raw_fd()])
+                .map_err(|e| std::io::Error::other(e.to_string())),
+            Err(e) => {
+                eprintln!("[wayland] keymap memfd 失败（{e}），退回 no_keymap");
+                let mut patched = ev.clone();
+                patched.args = vec![Arg::Uint(0), Arg::Fd(-1), Arg::Uint(0)];
+                stream.write_all(&encode_event(session, &patched))
+            }
+        }
     }
 
     #[cfg(test)]

@@ -15,13 +15,14 @@
 //! | `wl_shm` / `wl_shm_pool` / `wl_buffer` | `wl_subsurface`、多缓冲协议扩展 |
 //! | `xdg_wm_base` / `xdg_surface` / `xdg_toplevel` | 装饰、popup、layer-shell |
 //! | `wl_seat` / `wl_pointer`（2026-12-04：进/离开/移动/按键/滚轮） | 输入法（`text_input`） |
-//! | `wl_keyboard`（2026-12-05：keymap/enter/leave/key/modifiers） | 服务端下发 xkb 键位表（要 fd 通道） |
+//! | `wl_keyboard`（2026-12-05：keymap/enter/leave/key/modifiers；2026-12-11：真键位表） | 输入法（`text_input`） |
 //!
 //! spike 的验收只有一条：**一个 `wl_shm` 客户端能画出一块矩形并 map 成顶层窗口。**
 //! 输入分两步补：2026-12-04 指针（`wl_seat` 声明 `POINTER`，客户端收到
 //! enter/leave/motion/button/axis，「能看到」变成「能点」）；2026-12-05 键盘
-//! （声明 `POINTER | KEYBOARD`，`keymap` 走 `format=0` = 客户端自带 xkb 数据，
-//! 之后 enter/leave/key/modifiers —— 「能点」变成「能打字」）。
+//! （声明 `POINTER | KEYBOARD`，之后 enter/leave/key/modifiers —— 「能点」变成「能打字」）；
+//! 2026-12-11 `keymap` 从 `format=0` 换成 `format=1 + memfd`（内嵌自包含键位表，
+//! 见 [`keymap`]）—— 客户端不必自带 xkb 数据也能把键码翻成字符。
 //!
 //! 分层：
 //!
@@ -29,6 +30,7 @@
 //! wire     ← 消息编解码（纯逻辑，可单测）
 //! object   ← 对象表（纯逻辑，可单测）
 //! protocol ← 接口与签名定义（纯数据）
+//! keymap   ← 内嵌 xkb 键位表 + memfd（Linux）
 //! server   ← socket 与生命周期（Linux-only）
 //! ```
 
@@ -38,6 +40,7 @@
 #![allow(dead_code)]
 
 pub mod fd;
+pub mod keymap;
 pub mod object;
 pub mod protocol;
 pub mod server;
