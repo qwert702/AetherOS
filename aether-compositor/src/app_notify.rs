@@ -40,8 +40,27 @@ pub(crate) fn rss_label() -> String {
 /// 与 `aether-ops` 的磁盘告警取**同一个来源**（`statvfs("/")` 的 `f_bavail`）：
 /// 告警说"剩 3%"、界面说"剩 40%"这种事只要发生一次，两条数字就都不可信了。
 /// `f_bsize` 是推荐 IO 大小，不是块大小 —— 乘错会得到离谱的容量，故用 `f_frsize`。
-#[cfg(target_os = "linux")]
 pub(crate) fn disk_usage() -> Option<(u64, u64)> {
+    // 走查夹具（与 `text::now_utc_secs` 的 `AETHER_FAKE_UTC` 同一条路数）：
+    // Windows 上没有 statvfs，归档截图里这一页只能拍到「不可用（读不到根分区）」
+    // —— 那是真实边界，但不是产品常态，拿它当视觉基线等于没基线。
+    // 夹具只喂数字，不参与任何判定。
+    if let Some(v) = std::env::var("AETHER_FAKE_DISK").ok().as_deref().and_then(parse_disk) {
+        return Some(v);
+    }
+    statvfs_root()
+}
+
+/// `"<总字节>:<可用字节>"` → 元组。写错就当作没设（宁可拍真实边界，也不拍一个瞎编的数）。
+fn parse_disk(s: &str) -> Option<(u64, u64)> {
+    let (a, b) = s.split_once(':')?;
+    let total: u64 = a.trim().parse().ok()?;
+    let free: u64 = b.trim().parse().ok()?;
+    (total > 0 && free <= total).then_some((total, free))
+}
+
+#[cfg(target_os = "linux")]
+fn statvfs_root() -> Option<(u64, u64)> {
     // SAFETY: statvfs 成功时写满整个结构体；失败时返回非 0，我们不读它的任何字段。
     let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
     let rc = unsafe { libc::statvfs(c"/".as_ptr(), &mut st) };
@@ -57,8 +76,7 @@ pub(crate) fn disk_usage() -> Option<(u64, u64)> {
 }
 
 #[cfg(not(target_os = "linux"))]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn disk_usage() -> Option<(u64, u64)> {
+fn statvfs_root() -> Option<(u64, u64)> {
     None // 非 Linux 没有 statvfs：如实返回"拿不到"，不编一个数字
 }
 
@@ -272,4 +290,22 @@ pub(crate) fn open_notifications(
     });
     desktop.active = desktop.wins.len() - 1;
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 夹具解析：写错要**当作没设** —— 残缺或矛盾的数字被当成容量显示出来，
+    /// 用户会拿它判断"要不要清盘"。
+    #[test]
+    fn fake_disk_parsing() {
+        assert_eq!(parse_disk("100:40"), Some((100, 40)));
+        assert_eq!(parse_disk(" 100 : 40 "), Some((100, 40)), "两侧空格不算错");
+        assert_eq!(parse_disk("100"), None, "缺字段");
+        assert_eq!(parse_disk("100:0:2"), None, "字段过多");
+        assert_eq!(parse_disk("x:1"), None, "非数字");
+        assert_eq!(parse_disk("0:0"), None, "总量为 0");
+        assert_eq!(parse_disk("10:20"), None, "可用比总量还多");
+    }
 }

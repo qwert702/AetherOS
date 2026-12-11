@@ -1072,6 +1072,16 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                 renderer.removables_loaded = true;
                 renderer.removable_pending = None;
             }
+            // §3.9 存储页：后台扫描回来了。失败时 `items` 一定为空，
+            // 所以这里不需要"清空旧数据"的分支 —— 界面按 error 显示原因。
+            AiEvent::StorageScanned { root, items, truncated, error } => {
+                renderer.storage_root = root;
+                renderer.storage_items = items;
+                renderer.storage_truncated = truncated;
+                renderer.storage_error = error;
+                renderer.storage_loaded = true;
+                renderer.storage_scanning = false;
+            }
             // 浏览器通道：抓回来的一页交给 `app_browser`（折行 + 建/复用窗口）。
             // 失败不建空窗口 —— 只在通知里说原因，用户不必亲手关一个什么都没写的窗。
             AiEvent::PageFetched {
@@ -1717,6 +1727,25 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                     if let settings::SettingsHit::RefreshRemovables = hit {
                         fetch_peripherals(ai_tx.clone());
                         fetch_removables(ai_tx.clone());
+                    }
+                    // §3.9「存储」页：进入时统计一次（只在第一次，之后靠"重新统计"）
+                    if let settings::SettingsHit::Page(i) = hit {
+                        let is_storage = settings::PAGES
+                            .get(i)
+                            .map(|p| p.title == "存储")
+                            .unwrap_or(false);
+                        if is_storage && !renderer.storage_loaded && !renderer.storage_scanning {
+                            renderer.storage_scanning = true;
+                            fetch_storage(ai_tx.clone());
+                        }
+                    }
+                    // §3.9：重新统计（扫描中再点会被绘制层挡住，这里再判一次
+                    // —— 命中可能在派发队列里滞留一帧）
+                    if let settings::SettingsHit::RescanStorage = hit {
+                        if !renderer.storage_scanning {
+                            renderer.storage_scanning = true;
+                            fetch_storage(ai_tx.clone());
+                        }
                     }
                     // §3.7：点一下设备 —— **挂载还是卸载由这一刻的真实状态决定**，
                     // 而不是由绘制那一帧的状态决定（否则中间状态一变就做错事）。

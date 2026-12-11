@@ -35,6 +35,12 @@ pub fn draw_settings_content(
         removables_loaded,
         removable_pending,
         removable_message,
+        storage_items,
+        storage_root,
+        storage_loaded,
+        storage_truncated,
+        storage_error,
+        storage_scanning,
     } = ctx;
     use crate::settings::{SettingsHit, PAGES};
     use crate::widgets;
@@ -1831,6 +1837,183 @@ pub fn draw_settings_content(
             widgets::row(buf, w, h, ai_act, crate::i18n::pick(lang, "重启 AI 服务", "Restart AI service"), Some(crate::i18n::pick(lang, "aetherd 重启后由 init 拉起", "init starts aetherd again after the restart")),
                          widgets::States::at(ai_act, mouse), Some(tr));
             hits.push((ai_act, SettingsHit::RestartService("aetherd")));
+        }
+        "存储" => {
+            // §3.9：容量 + 主目录占用排行。**只读** —— 这里没有任何删除入口，
+            // 删除必须走 aetherd 的权限闸门与审计（见 `storage` 模块头）。
+            let lang = crate::i18n::lang();
+            let pad = theme::size::px(theme::size::CONTENT_PAD);
+            let x = content.x + pad;
+            let text_w = (content.w - pad * 2) as f32;
+
+            widgets::group_header(buf, w, h, x, ry, crate::i18n::tr("固定磁盘", "Local disk"), Some(tr));
+            ry += theme::size::px(theme::size::GROUP_GAP);
+            match crate::app_notify::disk_usage() {
+                Some((total, free)) => {
+                    let used = total.saturating_sub(free);
+                    let pct = crate::storage::share_pct(used, total);
+                    // 容量条：轨道 + 已用。颜色按余量换（<10% 橙、<5% 红），
+                    // 阈值与 aether-ops 的磁盘告警同源，不另定一套。
+                    let bar = Rect {
+                        x: x + theme::size::px(theme::size::CONTROL_INSET),
+                        y: ry,
+                        w: row_w,
+                        h: theme::size::px(10),
+                    };
+                    let rad = bar.h as f32 / 2.0;
+                    rounded_rect(buf, w, h, bar, rad, color::track_off(), 1.0);
+                    let fill_w = (bar.w as f32 * pct as f32 / 100.0).round() as i32;
+                    if fill_w > 0 {
+                        let tone = if pct >= 95 {
+                            color::danger()
+                        } else if pct >= 90 {
+                            color::warning()
+                        } else {
+                            color::accent()
+                        };
+                        rounded_rect(buf, w, h, Rect { w: fill_w.min(bar.w), ..bar }, rad, tone, 1.0);
+                    }
+                    ry += bar.h + theme::size::px(8);
+                    // 三行数字：已用 / 可用 / 总计。只说"剩 8%"不够 ——
+                    // 8% 在 32 GB 上是 2.5 GB，在 2 TB 上是 160 GB（`disk_text` 的理由）。
+                    for (k, v) in [
+                        (
+                            crate::i18n::tr("已用", "Used"),
+                            format!("{} （{pct}%）", crate::app_notify::fmt_capacity(used)),
+                        ),
+                        (crate::i18n::tr("可用", "Available"), crate::app_notify::fmt_capacity(free)),
+                        (crate::i18n::tr("总计", "Total"), crate::app_notify::fmt_capacity(total)),
+                    ] {
+                        tr.draw_bold(buf, w, h, x as f32, ry as f32, k, font::CAPTION, color::text(), 0.9);
+                        tr.draw(buf, w, h, (x + theme::size::px(96)) as f32, ry as f32, &v, font::CAPTION, color::text_dim(), 0.85);
+                        ry += theme::size::px(theme::size::LINE_GAP);
+                    }
+                }
+                None => {
+                    tr.draw(
+                        buf, w, h, x as f32, ry as f32,
+                        crate::i18n::tr(
+                            "不可用（读不到根分区）",
+                            "Unavailable (root filesystem unreadable)",
+                        ),
+                        font::CAPTION, color::text_dim(), 0.9,
+                    );
+                    ry += theme::size::px(theme::size::LINE_GAP);
+                }
+            }
+
+            // 主目录占用排行
+            widgets::group_header(
+                buf, w, h, x, ry,
+                crate::i18n::tr("主目录占用", "Home usage"),
+                Some(tr),
+            );
+            ry += theme::size::px(theme::size::GROUP_GAP);
+
+            // 「重新统计」放最上面：等扫描的时候用户第一眼就看到进度。
+            // 宽度必须留在 `row_w` 以内：`draw_settings_content` 末尾会把右端越出视口的
+            // 命中区裁掉（"滚出窗口的控件不该被点到"），多给 12px 看着更"满"，
+            // 实际换来一个点不到的按钮 —— 单测就是这么红的。
+            let rescan = Rect {
+                x: x + theme::size::px(theme::size::CONTROL_INSET),
+                y: ry,
+                w: row_w,
+                h: theme::size::px(theme::size::ROW_H_SM),
+            };
+            let rescan_label = if storage_scanning {
+                crate::i18n::tr("正在统计…", "Scanning…")
+            } else {
+                crate::i18n::tr("重新统计", "Rescan")
+            };
+            widgets::row(buf, w, h, rescan, rescan_label, None, widgets::States::at(rescan, mouse), Some(tr));
+            // 统计中再点一次没有意义：命中不登记，按钮自然"点不动"
+            if !storage_scanning {
+                hits.push((rescan, SettingsHit::RescanStorage));
+            }
+            ry += theme::size::px(theme::size::ROW_H_SM) + 4;
+
+            if let Some(err) = storage_error {
+                tr.draw(
+                    buf, w, h, x as f32, ry as f32,
+                    &format!("{}：{err}", crate::i18n::tr("统计失败", "Scan failed")),
+                    font::CAPTION, color::text_dim(), 0.9,
+                );
+                ry += theme::size::px(theme::size::LINE_GAP);
+            } else if !storage_loaded {
+                tr.draw(
+                    buf, w, h, x as f32, ry as f32,
+                    crate::i18n::tr("正在读取主目录…", "Reading the home directory…"),
+                    font::CAPTION, color::text_dim(), 0.9,
+                );
+                ry += theme::size::px(theme::size::LINE_GAP);
+            } else if storage_items.is_empty() {
+                tr.draw(
+                    buf, w, h, x as f32, ry as f32,
+                    crate::i18n::tr("主目录里没有子目录", "No subdirectories in the home directory"),
+                    font::CAPTION, color::text_dim(), 0.9,
+                );
+                ry += theme::size::px(theme::size::LINE_GAP);
+            } else {
+                // 排行条的分母是**最大的那一项**，不是磁盘总量：
+                // 拿 2 GiB 的目录去比 60 GiB 的盘，每一条都是 3%，读起来像"都差不多"。
+                let top = storage_items.first().map(|(_, b)| *b).unwrap_or(0).max(1);
+                for (name, bytes) in storage_items {
+                    // 一项占两行：第一行「名字 …… 大小」，第二行才是条。
+                    // 原先条画在 `ry + CTRL_H - 4`（约 40px 下）而游标只前进 `CTRL_H + 6`，
+                    // 条正好压住下一项的名字 —— 截图里看像被人拿笔划掉了。
+                    let label_y = ry;
+                    tr.draw_bold(buf, w, h, x as f32, label_y as f32, name, font::CAPTION, color::text(), 0.9);
+                    tr.draw(
+                        buf, w, h,
+                        (x + row_w - theme::size::px(64)) as f32, label_y as f32,
+                        &crate::app_notify::fmt_capacity(*bytes), font::CAPTION, color::text_dim(), 0.85,
+                    );
+                    let track = Rect {
+                        x: x + theme::size::px(theme::size::CONTROL_INSET),
+                        y: label_y + theme::size::px(22),
+                        w: row_w,
+                        h: theme::size::px(4),
+                    };
+                    rounded_rect(buf, w, h, track, track.h as f32 / 2.0, color::track_off(), 1.0);
+                    let wshare = (track.w as f32 * (*bytes as f32) / top as f32).round() as i32;
+                    if wshare > 0 {
+                        rounded_rect(
+                            buf, w, h,
+                            Rect { w: wshare.min(track.w), ..track },
+                            track.h as f32 / 2.0, color::accent(), 0.85,
+                        );
+                    }
+                    ry = label_y + theme::size::px(22 + 4 + 14);
+                }
+            }
+
+            if storage_truncated {
+                draw_wrapped(
+                    tr, buf, w, h, x as f32, &mut ry,
+                    crate::i18n::tr(
+                        "目录里的文件太多，本次只数了一部分 —— 上面的数字比实际偏小",
+                        "The directory has too many files; only part was counted, so these numbers are lower than reality",
+                    ),
+                    font::CAPTION, color::text_dim(), 0.75, text_w,
+                );
+                ry += theme::size::px(theme::size::HINT_GAP);
+            }
+            draw_wrapped(
+                tr, buf, w, h, x as f32, &mut ry,
+                crate::i18n::tr(
+                    "这里只读。删除请到文件管理器里做 —— 写操作要过权限闸门与审计。",
+                    "Read-only. Delete from the file manager — writes go through the permission gate and audit",
+                ),
+                font::CAPTION, color::text_dim(), 0.75, text_w,
+            );
+            if !storage_root.is_empty() {
+                tr.draw(
+                    buf, w, h, x as f32, ry as f32,
+                    &format!("{}: {storage_root}", crate::i18n::tr("统计范围", "Scanned")),
+                    font::CAPTION, color::text_faint(), 0.8,
+                );
+            }
+            let _ = lang;
         }
         "关于" => {
             // §3.5：本页文案双语

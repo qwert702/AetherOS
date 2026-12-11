@@ -140,6 +140,48 @@ pub(crate) fn main() -> anyhow::Result<()> {
                 renderer.settings_page = if n_pages == 0 { 0 } else { n.min(n_pages - 1) };
             }
         }
+        // `--settings-page-name <中文页名>`：**按名字**选页。
+        //
+        // 走了查的门禁脚本原来用 `--settings-page 5` 这种下标 —— 下标不是身份：
+        // 2026-12-11 发现 `host-ui-light-settings-net.png` 拍的是「关于」页
+        // （中间插过页，5 早就不是「网络」了），而门禁一直在比它、一直在过。
+        // 名字对不上就**大声失败**并列出可用页名：默不作声地拍错页，正是这个 bug 的成因。
+        if let Some(pos) = args.iter().position(|a| a == "--settings-page-name") {
+            let want = args.get(pos + 1).map(|s| s.as_str()).unwrap_or("");
+            match settings::PAGES.iter().position(|p| p.title == want) {
+                Some(i) => renderer.settings_page = i,
+                None => {
+                    let names: Vec<&str> = settings::PAGES.iter().map(|p| p.title).collect();
+                    eprintln!(
+                        "--settings-page-name 「{want}」不是一页；可用：{}",
+                        names.join(" / ")
+                    );
+                    std::process::exit(2);
+                }
+            }
+        }
+        // §3.9 存储页的走查数据：**固定夹具**。
+        //
+        // 这一页的数字来自真实的主目录（各机器都不同），直接截就是一张
+        // "只在这台机器上成立"的基线。走查要的是布局与配色，所以给一份
+        // 固定数据；真机上的路径（后台扫描）一字不改。
+        if settings::PAGES
+            .get(renderer.settings_page)
+            .map(|p| p.title == "存储")
+            .unwrap_or(false)
+        {
+            renderer.storage_root = "/home/aether".to_string();
+            renderer.storage_items = vec![
+                (".cache".to_string(), 6_442_450_944),
+                ("Projects".to_string(), 3_221_225_472),
+                ("Downloads".to_string(), 1_073_741_824),
+                ("Pictures".to_string(), 536_870_912),
+                ("Documents".to_string(), 268_435_456),
+                (".local".to_string(), 134_217_728),
+            ];
+            renderer.storage_loaded = true;
+            renderer.storage_scanning = false;
+        }
         // `--settings-scroll N`：把设置正文滚到 N 像素再截图（走查可滚动页面用）。
         if let Some(pos) = args.iter().position(|a| a == "--settings-scroll") {
             if let Some(n) = args.get(pos + 1).and_then(|s| s.parse::<i32>().ok()) {
@@ -825,6 +867,15 @@ pub(crate) fn preview_main() -> anyhow::Result<()> {
                     renderer.removables_loaded = true;
                     renderer.removable_pending = None;
                 }
+            // §3.9 存储页：两个平台都会构造（只读元数据，不走 IPC）
+            AiEvent::StorageScanned { root, items, truncated, error } => {
+                renderer.storage_root = root;
+                renderer.storage_items = items;
+                renderer.storage_truncated = truncated;
+                renderer.storage_error = error;
+                renderer.storage_loaded = true;
+                renderer.storage_scanning = false;
+            }
             // 网页通道只在 Linux 的 fbdev 循环里被生产代码构造（`app_service::fetch_page`
             // 依赖 `admin_request`）；这个预览后端不为它开窗口，收到就忽略 —— 但**必须**
             // 显式列出：漏一个变体会让 match 不穷尽，而这类"新事件没人处理"正是

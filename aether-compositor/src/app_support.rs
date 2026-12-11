@@ -385,6 +385,17 @@ pub(crate) enum AiEvent {
         ok: bool,
         message: String,
     },
+    /// 主目录占用统计回来了（§3.9 存储页）。
+    ///
+    /// 两个平台都会构造（扫目录只用 `std::fs`，不像其他变体要连 aetherd），
+    /// 所以这里**不加** `allow(dead_code)`。
+    StorageScanned {
+        root: String,
+        items: Vec<(String, u64)>,
+        truncated: bool,
+        /// 失败原因；`Some` 时 `items` 一定为空（不混"读了一半"与"读不到"）。
+        error: Option<String>,
+    },
     /// 网页抓回来了（浏览器通道，`Request::FetchPage` 的应答）。
     ///
     /// 五个字段原样带着：**标题与最终地址要显示**（用户必须知道自己在看哪一页，

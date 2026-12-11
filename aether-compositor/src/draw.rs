@@ -168,6 +168,17 @@ pub struct Renderer {
     pub removables_loaded: bool,
     pub removable_pending: Option<String>,
     pub removable_message: Option<String>,
+    /// 存储页（§3.9）：主目录一级子目录的占用排行。
+    ///
+    /// **数据在后台线程里扫**（`app_service::fetch_storage`）：`read_dir` 是阻塞 IO，
+    /// 放在绘制或事件循环里，主目录一大就是"点一下界面僵两秒"。
+    /// `scanning` 是"已经派人去了，还没回来"，用于把按钮变成"统计中…"并挡住重复点击。
+    pub storage_items: Vec<(String, u64)>,
+    pub storage_root: String,
+    pub storage_loaded: bool,
+    pub storage_truncated: bool,
+    pub storage_error: Option<String>,
+    pub storage_scanning: bool,
     /// 当前虚拟桌面数量（§5.4）。绘制要用它显示"N 个桌面"——
     /// 桌面状态住在事件循环的 `spaces` 里（那里才拿得到窗口），所以这里只镜像一个数字。
     pub space_count: usize,
@@ -279,6 +290,12 @@ impl Renderer {
         removables_loaded: false,
         removable_pending: None,
         removable_message: None,
+        storage_items: Vec::new(),
+        storage_root: String::new(),
+        storage_loaded: false,
+        storage_truncated: false,
+        storage_error: None,
+        storage_scanning: false,
         space_count: crate::spaces::Spaces::<Win>::COUNT,
             settings_hits: Vec::new(),
             control_open: false,
@@ -559,6 +576,12 @@ impl Renderer {
                     removables_loaded: self.removables_loaded,
                     removable_pending: self.removable_pending.as_deref(),
                     removable_message: self.removable_message.as_deref(),
+                    storage_items: &self.storage_items,
+                    storage_root: &self.storage_root,
+                    storage_loaded: self.storage_loaded,
+                    storage_truncated: self.storage_truncated,
+                    storage_error: self.storage_error.as_deref(),
+                    storage_scanning: self.storage_scanning,
                 },
                 t, &fv,
                 &mut self.file_cells, &mut self.file_up, &mut self.window_lights,
@@ -2186,6 +2209,60 @@ mod blit_tests {
         for (rect, _) in &hits {
             assert!(rect.w > 0 && rect.h > 0, "命中区不能是零面积：{rect:?}");
         }
+    }
+
+    /// §3.9：存储页的「重新统计」必须是**真的可点**，而且统计中不能再点。
+    ///
+    /// 两个断言守两件不同的事：
+    /// 1. 没登记命中 → 点了没用的假控件（与网络页那条同一判据）；
+    /// 2. 统计中还登记命中 → 用户连点会把扫描线程派成一片，
+    ///    而每个线程都要走一遍主目录 —— 这是能被一个手抖触发的真实开销。
+    #[test]
+    fn storage_page_registers_rescan_but_not_while_scanning() {
+        use crate::draw::{draw_settings_content, Rect};
+        let Some(tr) = crate::text::TextRenderer::load() else {
+            eprintln!("无可用字体，跳过");
+            return;
+        };
+        let page = crate::settings::PAGES
+            .iter()
+            .position(|p| p.title == "存储")
+            .expect("应当存在「存储」设置页");
+        // 画布要装得下正文宽度：`draw_settings_content` 末尾会把**完全落在视口外**
+        // 的命中区裁掉（"滚出窗口的控件不该被点到"）。420 宽时「重新统计」行右端
+        // 超出视口、被裁掉，测试就会数到 0 —— 那是测试的画布错了，不是控件没登记。
+        // 这里用真实设置窗口的尺寸（1264×727 窗口的内容区近似）。
+        let w = 900;
+        let h = 640;
+        let r = Rect { x: 0, y: 0, w: w as i32, h: h as i32 };
+
+        let mut buf = vec![0u32; w * h];
+        let mut hits = Vec::new();
+        draw_settings_content(
+            &mut buf, w, h, r, crate::draw::test_ctx(Some(&tr)), page, &mut hits,
+        );
+        // 用 `for … in &hits` 而不是 `iter().filter(|(_, x)| …)`：后者闭包收到的是
+        // `&&(Rect, SettingsHit)`，多一层引用会让 `matches!` 配不上 unit 变体
+        // （这条测试第一版就是这么红的：分支明明 push 了，断言却数到 0）。
+        let mut rescan = 0;
+        for (_, h) in &hits {
+            if matches!(h, crate::settings::SettingsHit::RescanStorage) {
+                rescan += 1;
+            }
+        }
+        assert_eq!(rescan, 1, "闲时必须有且只有一个「重新统计」命中区");
+
+        let mut ctx = crate::draw::test_ctx(Some(&tr));
+        ctx.storage_scanning = true;
+        let mut buf2 = vec![0u32; w * h];
+        let mut hits2 = Vec::new();
+        draw_settings_content(&mut buf2, w, h, r, ctx, page, &mut hits2);
+        assert!(
+            !hits2
+                .iter()
+                .any(|(_, x)| matches!(x, crate::settings::SettingsHit::RescanStorage)),
+            "统计中不该再登记命中：连点会派出多条扫描线程"
+        );
     }
 
     /// §3.4 无障碍：**用 WCAG 对比度客观验证**，而不是靠肉眼说「更清楚了」。

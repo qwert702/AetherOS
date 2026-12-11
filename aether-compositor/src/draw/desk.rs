@@ -419,6 +419,15 @@ pub struct PageCtx<'a> {
     pub removable_pending: Option<&'a str>,
     /// 上一次操作的结果（保留到下一次操作）
     pub removable_message: Option<&'a str>,
+    /// §3.9 存储页：主目录一级子目录占用排行（已排序、已截断）
+    pub storage_items: &'a [(String, u64)],
+    pub storage_root: &'a str,
+    pub storage_loaded: bool,
+    /// 扫描被条数上限截断：数字偏小，界面必须说出来
+    pub storage_truncated: bool,
+    pub storage_error: Option<&'a str>,
+    /// 后台正在统计（按钮变"统计中…"并挡重复点击）
+    pub storage_scanning: bool,
 }
 
 /// 测试用：与 `test_ctx` 相同，但可以注入一个**非空**的商店视图
@@ -469,6 +478,12 @@ pub fn test_ctx(tr: Option<&TextRenderer>) -> PageCtx<'_> {
         removables_loaded: false,
         removable_pending: None,
         removable_message: None,
+        storage_items: &[],
+        storage_root: "",
+        storage_loaded: false,
+        storage_truncated: false,
+        storage_error: None,
+        storage_scanning: false,
     }
 }
 

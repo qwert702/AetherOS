@@ -81,6 +81,35 @@ pub(crate) fn fetch_removables(tx: mpsc::Sender<AiEvent>) {
     });
 }
 
+/// 统计主目录占用（§3.9 存储页）。**后台线程**：`read_dir` 是阻塞 IO，
+/// 主目录里放着一份 40 万文件的构建产物时，同步扫会冻住整帧（连鼠标都不动）。
+///
+/// 两个平台都能跑：只用 `std::fs`，不像其他 `fetch_*` 要连 aetherd。
+/// 不做 IPC 是有意的 —— 这是**只读的元数据**，看一眼大小不需要系统权限，
+/// 也不该为一个只读页面在协议里加一个变体。删除则相反，必须走 aetherd。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn fetch_storage(tx: mpsc::Sender<AiEvent>) {
+    std::thread::spawn(move || {
+        let ev = match crate::storage::scan_home(crate::storage::MAX_ITEMS) {
+            Some(scan) => {
+                AiEvent::StorageScanned {
+                    root: scan.root,
+                    items: scan.items.into_iter().map(|i| (i.name, i.bytes)).collect(),
+                    truncated: scan.truncated,
+                    error: None,
+                }
+            }
+            None => AiEvent::StorageScanned {
+                root: String::new(),
+                items: Vec::new(),
+                truncated: false,
+                error: Some("找不到主目录（HOME / USERPROFILE 都没设）".to_string()),
+            },
+        };
+        let _ = tx.send(ev);
+    });
+}
+
 /// 抓一个网页（浏览器通道）。**后台线程**：网络等待最长 15 秒，
 /// 不能占住合成器的事件循环（否则这 15 秒里连鼠标都是冻的）。
 ///

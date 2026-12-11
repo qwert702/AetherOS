@@ -59,14 +59,26 @@ SHOTS: list[tuple[list[str], str]] = [
     # 设置中心各页（P4.2/P4.3）：此前只有单测、没有视觉基线。
     # 校验方式见提交信息：**必须裁剪到设置窗口的页面区** (815,350)-(1264,644) 比较，
     # 用整图哈希或猜的窗口位置都会得出错误结论。
-    (["--shot", "2", "--settings", "--settings-page", "5", "--theme", "light"], "host-ui-light-settings-net.png"),
-    (["--shot", "2", "--settings", "--settings-page", "6", "--theme", "light"], "host-ui-light-settings-apps.png"),
-    (["--shot", "2", "--settings", "--settings-page", "7", "--theme", "light"], "host-ui-light-settings-privacy.png"),
+    # **按名字选页，不按下标**：下标不是身份。这一行曾经写 `--settings-page 5`，
+    # 中间插过两页之后 5 变成了「AI」、7 变成了「关于」，于是 `host-ui-light-settings-net.png`
+    # 里画的是「关于」页 —— 门禁一直在比它、一直在"过"（比的是错页，当然稳）。
+    # 名字对不上时合成器会打印可用页名并以 2 退出，不会再默不作声拍错页。
+    (["--shot", "2", "--settings", "--settings-page-name", "网络", "--theme", "light"], "host-ui-light-settings-net.png"),
+    (["--shot", "2", "--settings", "--settings-page-name", "应用", "--theme", "light"], "host-ui-light-settings-apps.png"),
+    (["--shot", "2", "--settings", "--settings-page-name", "权限与隐私", "--theme", "light"], "host-ui-light-settings-privacy.png"),
+    # 存储页（§3.9）：容量条 + 主目录排行。夹具固定 6 行（见 app_main 的走查数据），
+    # 真实主机目录各机器不同，拍出来不能当基线。
+    (["--shot", "2", "--settings", "--settings-page-name", "存储", "--theme", "light"], "host-ui-light-settings-storage.png"),
 ]
 
 #: 固定"当前时间"（对应 `text::now_utc_secs` 的 `AETHER_FAKE_UTC` 钩子）。
 #: 顶栏与设置页都有实时时钟，不固定则逐像素回归每分钟都会失败。1780000000 ≈ 2026-05-28 18:26 (+08)。
 FAKE_UTC = "1780000000"
+
+#: 固定"根分区容量"（对应 `app_notify::disk_usage` 的 `AETHER_FAKE_DISK` 钩子）。
+#: Windows 上没有 statvfs，不喂一个数，存储页基线拍到的永远是「不可用」。
+#: 512 GiB 总 / 187 GiB 可用 ≈ 已用 63%，落在正常档（既不橙也不红）。
+FAKE_DISK = f"{512 * 1024**3}:{187 * 1024**3}"
 
 # 非确定区（相对左上角，右边界用图像宽度推）
 CLOCK_TOP = 32
@@ -182,7 +194,7 @@ def run_shot(binary: Path, args: list[str], out_png: Path, bmp2png) -> None:
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         # 固定"当前时间"：顶栏与设置页都有实时时钟，不固定的话逐像素回归每分钟都会失败
-        env={**os.environ, "AETHER_FAKE_UTC": FAKE_UTC},
+        env={**os.environ, "AETHER_FAKE_UTC": FAKE_UTC, "AETHER_FAKE_DISK": FAKE_DISK},
     )
     if proc.returncode != 0 or not bmp.exists():
         raise SystemExit(

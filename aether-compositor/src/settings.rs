@@ -403,6 +403,8 @@ pub enum SettingsHit {
     ToggleRemovable(usize),
     /// 卸载第 `i` 个已安装应用（§5.11）。服务端会**移入回收站**（不是直接删）。
     RemoveApp(usize),
+    /// 重新统计主目录占用（§3.9 存储页）。扫描在后台线程里跑，这里只是发起。
+    RescanStorage,
     /// 立刻对一次时（§3.3）。
     SyncTimeNow,
     /// 切换待写入的时区名候选（§3.3）。
@@ -509,6 +511,10 @@ pub const PAGES: &[PageDef] = &[
     // §5.9：快捷键总览。放在「输入」之后 —— 两者都是"怎么操作"这条线上的。
     PageDef { title: "快捷键", title_en: "Shortcuts", group: "系统", group_en: "System", enabled: true },
     PageDef { title: "AI", title_en: "AI", group: "系统", group_en: "System", enabled: true },
+    // §3.9：存储。放在「关于」之前 —— 「关于」是"这台机器是什么"的落款，
+    // 存储是"这台机器还剩多少地方"，都属于**看一眼就走**的信息类页面。
+    // 新开在「系统」组内（分组必须连续，见 sidebar_groups_are_five_contiguous_sections）。
+    PageDef { title: "存储", title_en: "Storage", group: "系统", group_en: "System", enabled: true },
     PageDef { title: "关于", title_en: "About", group: "系统", group_en: "System", enabled: true },
     PageDef { title: "网络", title_en: "Network", group: "网络与应用", group_en: "Network & Apps", enabled: true },
     PageDef { title: "应用", title_en: "Apps", group: "网络与应用", group_en: "Network & Apps", enabled: true },
@@ -895,6 +901,8 @@ pub fn apply_hit(s: &mut Settings, page: &mut usize, hit: SettingsHit) {
         // §3.7 可移动设备：扫描与挂载/卸载都要发 IPC。
         | SettingsHit::RefreshRemovables
         | SettingsHit::ToggleRemovable(_) => {}
+        // §3.9 存储：扫描要读整个主目录，必须由事件循环派到后台线程。
+        SettingsHit::RescanStorage => {}
         // 壁纸是**状态类**改动：立即写进 settings（调用方随后落盘 + 重建背景缓存）
         SettingsHit::Wallpaper(i) => {
             s.wallpaper = i.min(WALLPAPER_COUNT.saturating_sub(1));
