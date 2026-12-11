@@ -127,13 +127,24 @@ pub fn registry() -> Vec<Tool> {
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "from": {"type": "string", "description": "源路径"},
-                    "to": {"type": "string", "description": "目标路径"}
-                },
-                "required": ["from", "to"]
+                    "from": {"type": "string", "description": "源路径（单组）"},
+                    "to": {"type": "string", "description": "目标路径（单组）"},
+                    "pairs": {
+                        "type": "array",
+                        "description": "一次移动多组（与 from/to 二选一，上限 64 组）。部分失败不中断，回执分别列出",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "from": {"type": "string", "description": "源路径"},
+                                "to": {"type": "string", "description": "目标路径"}
+                            },
+                            "required": ["from", "to"]
+                        }
+                    }
+                }
             }),
             run: tool_file_rename,
-            consequence: "移动或改名；若目标已存在则拒绝（不覆盖）",
+            consequence: "移动或改名；若目标已存在则拒绝（不覆盖）；pairs 超过 64 组整批拒绝",
             echo_field: None,
             sensitive_output: false,
         },
@@ -144,13 +155,24 @@ pub fn registry() -> Vec<Tool> {
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "from": {"type": "string", "description": "源路径"},
-                    "to": {"type": "string", "description": "目标路径（含目标文件名，不是目录）"}
-                },
-                "required": ["from", "to"]
+                    "from": {"type": "string", "description": "源路径（单组）"},
+                    "to": {"type": "string", "description": "目标路径（单组，含目标文件名，不是目录）"},
+                    "pairs": {
+                        "type": "array",
+                        "description": "一次复制多组（与 from/to 二选一，上限 64 组）。条目/字节上限是整批合计",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "from": {"type": "string", "description": "源路径"},
+                                "to": {"type": "string", "description": "目标路径（含目标文件名）"}
+                            },
+                            "required": ["from", "to"]
+                        }
+                    }
+                }
             }),
             run: tool_file_copy,
-            consequence: "在目标位置创建一份副本，源文件不动；目标已存在则拒绝（不覆盖）；超过 4096 个条目或 256 MiB 时整体中止并清理半成品",
+            consequence: "在目标位置创建副本，源文件不动；目标已存在则拒绝（不覆盖）；整批超过 4096 个条目或 256 MiB 时停止后续项并如实报告；pairs 超过 64 组整批拒绝",
             echo_field: None,
             sensitive_output: false,
         },
@@ -540,7 +562,8 @@ pub fn audit_args(_tool: &str, args: &serde_json::Value) -> String {
     /// layout/path/probe/scope/to` 等）—— **不含** `content`/`text`，
     /// 那两个就是这条规则要挡的东西。
     const SAFE_FIELDS: &[&str] = &[
-        "path", "paths", "dir", "from", "to", "id", "name", "tool", "unit", "action", "scope",
+        "path", "paths", "pairs", "dir", "from", "to", "id", "name", "tool", "unit", "action",
+        "scope",
         "disk", "confirm", "entry", "app", "session_id", "approval", "probe", "layout",
     ];
     /// 白名单字段也超过这个长度就脱敏（防止有人把内容塞进 `path` 这种字段）。
@@ -1113,13 +1136,97 @@ fn tool_dir_create(args: &Value, _ctx: &mut ToolCtx) -> Result<String> {
     Ok(format!("已创建文件夹: {}", dir.display()))
 }
 
-fn tool_file_rename(args: &Value, _ctx: &mut ToolCtx) -> Result<String> {
-    let Some(from) = args.get("from").and_then(|v| v.as_str()) else {
-        bail!("缺少 from 参数");
-    };
-    let Some(to) = args.get("to").and_then(|v| v.as_str()) else {
-        bail!("缺少 to 参数");
-    };
+/// 一次批量 move/copy 的上限（与 `MAX_DELETE_BATCH` 同一量级）。
+///
+/// 64 是"屏幕上能一眼扫完"的量级。再大就该用别的工具（rsync/TUI 多选），
+/// 而不是让一张确认卡背着一万个操作 —— 那样的确认等于没确认。
+const MAX_PAIRS_BATCH: usize = 64;
+
+/// 解析「一组还是多组」的操作清单。
+///
+/// 两种入参：老的 `from`/`to`（一组），新的 `pairs: [{from,to}, …]`（多组）。
+/// 三条判据都有具体来源：
+/// - 空字符串直接丢掉：模型偶尔吐出 `""`，那不是"操作一个空路径"；
+/// - 完全相同的 `(from,to)` 去重保序：同一动作做两遍，第二遍必然"目标已存在"，
+///   回执里就会凭空多一条失败；
+/// - 超过上限**整批拒绝**，不是"只做前 64 个"：静默截断等于骗用户
+///   （与 `delete_targets` 同一个理由）。
+fn pair_targets(args: &Value) -> Result<Vec<(String, String)>> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    if let Some(v) = args.get("pairs") {
+        let list = v
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("pairs 必须是数组"))?;
+        if list.len() > MAX_PAIRS_BATCH {
+            bail!(
+                "一批最多 {} 项，收到 {} 项 —— 整批拒绝（不静默截断）",
+                MAX_PAIRS_BATCH,
+                list.len()
+            );
+        }
+        for (i, p) in list.iter().enumerate() {
+            let take = |k: &str| {
+                p.get(k)
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default()
+            };
+            let (from, to) = (take("from"), take("to"));
+            // 指到第几项必须写清楚：64 组里少一个字段，回执只说"缺少 from"，
+            // 用户根本不知道该改哪一条
+            if from.is_empty() || to.is_empty() {
+                bail!("pairs[{i}] 缺少 from 或 to");
+            }
+            if !out.iter().any(|(f, t)| f == &from && t == &to) {
+                out.push((from, to));
+            }
+        }
+    } else {
+        let from = args
+            .get("from")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow::anyhow!("缺少 from 参数"))?;
+        let to = args
+            .get("to")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow::anyhow!("缺少 to 参数"))?;
+        out.push((from.to_string(), to.to_string()));
+    }
+    if out.is_empty() {
+        bail!("缺少 from/to（或 pairs）参数");
+    }
+    Ok(out)
+}
+
+/// 批量回执：成功几项、失败几项、哪几项为什么失败。
+///
+/// 失败项最多列 5 条 —— 64 条全列出来会把回执刷成一屏，用户只会记住"红了"。
+/// 但**条数一定报全**，否则等于隐瞒。
+fn batch_receipt(verb: &str, ok: usize, fails: &[String]) -> Result<String> {
+    if ok == 0 {
+        let mut msg = format!("{}全部失败（{} 项）：", verb, fails.len());
+        for f in fails.iter().take(5) {
+            msg.push_str("\n· ");
+            msg.push_str(f);
+        }
+        bail!(msg);
+    }
+    let mut msg = format!("已{} {ok} 项", verb);
+    if !fails.is_empty() {
+        msg.push_str(&format!("，失败 {} 项", fails.len()));
+        for f in fails.iter().take(5) {
+            msg.push_str("\n· ");
+            msg.push_str(f);
+        }
+        if fails.len() > 5 {
+            msg.push_str(&format!("\n…另有 {} 项失败", fails.len() - 5));
+        }
+    }
+    Ok(msg)
+}
+
+/// 移动一项（单组与批量共用）。错误里带上**基名**，批量的回执才读得懂。
+fn rename_one(from: &str, to: &str) -> Result<()> {
     let src = resolve_writable(from)?;
     let dst = resolve_writable(to)?;
     if !src.exists() {
@@ -1131,7 +1238,35 @@ fn tool_file_rename(args: &Value, _ctx: &mut ToolCtx) -> Result<String> {
     }
     std::fs::rename(&src, &dst)
         .with_context(|| format!("重命名失败: {} → {}", src.display(), dst.display()))?;
-    Ok(format!("已重命名: {} → {}", src.display(), dst.display()))
+    Ok(())
+}
+
+fn tool_file_rename(args: &Value, _ctx: &mut ToolCtx) -> Result<String> {
+    let pairs = pair_targets(args)?;
+    // 单组走老路径：回执文本一字不改（老调用点、文档与单测都按它写）
+    if args.get("pairs").is_none() {
+        let (from, to) = &pairs[0];
+        rename_one(from, to)?;
+        return Ok(format!("已重命名: {from} → {to}"));
+    }
+    let mut ok = 0usize;
+    let mut fails: Vec<String> = Vec::new();
+    for (from, to) in &pairs {
+        match rename_one(from, to) {
+            Ok(()) => ok += 1,
+            Err(e) => fails.push(format!("{}: {e}", base_name(from))),
+        }
+    }
+    batch_receipt("移动", ok, &fails)
+}
+
+/// 路径的最后一段（批量回执里用它当"是哪一项"）。
+fn base_name(p: &str) -> String {
+    p.trim_end_matches(['/', '\\'])
+        .rsplit_once(['/', '\\'])
+        .map(|(_, n)| n.to_string())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| p.to_string())
 }
 
 /// 单次复制的条目上限（文件 + 目录合计）。
@@ -1169,12 +1304,63 @@ struct CopyStat {
 /// ② 目录复制进它自己内部 → 拒绝（`cp -r a a/b` 会无限递归，直到磁盘满）；
 /// ③ 符号链接不跟随 → 只跳过并计数（跟随会把白名单外的内容搬进用户区）。
 fn tool_file_copy(args: &Value, _ctx: &mut ToolCtx) -> Result<String> {
-    let Some(from) = args.get("from").and_then(|v| v.as_str()) else {
-        bail!("缺少 from 参数");
-    };
-    let Some(to) = args.get("to").and_then(|v| v.as_str()) else {
-        bail!("缺少 to 参数");
-    };
+    let pairs = pair_targets(args)?;
+    let batch = args.get("pairs").is_some();
+    if !batch {
+        let (from, to) = &pairs[0];
+        let mut st = CopyStat::default();
+        let (src, dst) = copy_one(from, to, &mut st)?;
+        return Ok(copy_receipt(&st, &src.display().to_string(), &dst.display().to_string()));
+    }
+    // 批量：**共用一个 `CopyStat`** —— 条目数/字节数的上限是"一次操作"的上限，
+    // 不是"每一项"的上限。否则 64 个各 200 MiB 的目录能一口气写出 12 GiB，
+    // 而每一份都"没超限"。
+    let mut st = CopyStat::default();
+    let mut ok = 0usize;
+    let mut fails: Vec<String> = Vec::new();
+    for (from, to) in &pairs {
+        if st.files + st.dirs >= MAX_COPY_ENTRIES || st.bytes >= MAX_COPY_BYTES {
+            fails.push(format!(
+                "{}: 整批已达上限（{} 个条目 / {} MiB），后面的项没有执行",
+                base_name(from),
+                MAX_COPY_ENTRIES,
+                MAX_COPY_BYTES / 1024 / 1024
+            ));
+            continue;
+        }
+        match copy_one(from, to, &mut st) {
+            Ok(_) => ok += 1,
+            Err(e) => fails.push(format!("{}: {e}", base_name(from))),
+        }
+    }
+    let mut msg = batch_receipt("复制", ok, &fails)?;
+    msg.push_str(&format!(
+        "\n共 {} 个文件 / {} 个目录（{} 字节）",
+        st.files, st.dirs, st.bytes
+    ));
+    if st.skipped > 0 {
+        msg.push_str(&format!("；跳过 {} 个符号链接/特殊文件", st.skipped));
+    }
+    Ok(msg)
+}
+
+/// 单组复制的回执文本（与批量之前的措辞逐字一致 —— 文档与单测按它写）。
+fn copy_receipt(st: &CopyStat, from: &str, to: &str) -> String {
+    let mut msg = format!(
+        "已复制 {} 个文件 / {} 个目录（{} 字节）：{} → {}",
+        st.files, st.dirs, st.bytes, from, to
+    );
+    if st.skipped > 0 {
+        msg.push_str(&format!("；跳过 {} 个符号链接/特殊文件", st.skipped));
+    }
+    msg
+}
+
+/// 复制一项：校验 + 复制，统计累加到 `st`（批量时是共享的那一份）。
+///
+/// 返回解析后的 `(src, dst)`：单组回执要按**绝对路径**说话（相对路径回执
+/// 让用户不知道东西到底复制到哪去了），批量则不需要。
+fn copy_one(from: &str, to: &str, st: &mut CopyStat) -> Result<(std::path::PathBuf, std::path::PathBuf)> {
     let src = resolve_writable(from)?;
     let dst = resolve_writable(to)?;
     if !src.exists() {
@@ -1205,25 +1391,19 @@ fn tool_file_copy(args: &Value, _ctx: &mut ToolCtx) -> Result<String> {
             );
         }
     }
-
-    let mut st = CopyStat::default();
-    if let Err(e) = copy_tree(&src, &dst, &mut st, 0) {
+    // 失败要能退回去统计：清理掉的字节不该算进"已复制"，否则整批的上限
+    // 会被一批已经删掉的半成品提前吃掉
+    let (f0, d0, b0, s0) = (st.files, st.dirs, st.bytes, st.skipped);
+    if let Err(e) = copy_tree(&src, &dst, st, 0) {
         // 失败必须清理：留着半棵树的话，用户下次再试会撞上"目标已存在"
         let _ = crate::tools::remove_path_any(&dst);
+        st.files = f0;
+        st.dirs = d0;
+        st.bytes = b0;
+        st.skipped = s0;
         return Err(e);
     }
-    let mut msg = format!(
-        "已复制 {} 个文件 / {} 个目录（{} 字节）：{} → {}",
-        st.files,
-        st.dirs,
-        st.bytes,
-        src.display(),
-        dst.display()
-    );
-    if st.skipped > 0 {
-        msg.push_str(&format!("；跳过 {} 个符号链接/特殊文件", st.skipped));
-    }
-    Ok(msg)
+    Ok((src, dst))
 }
 
 /// 递归复制。**不跟随符号链接**（见 `tool_file_copy` 的第 ③ 条）。
@@ -1544,8 +1724,80 @@ mod tests {
         );
     }
 
+    #[test]
+    fn pair_targets_accepts_the_single_form() {
+        let one = pair_targets(&serde_json::json!({"from": "/a/x", "to": "/b/x"})).unwrap();
+        assert_eq!(one, vec![("/a/x".to_string(), "/b/x".to_string())]);
+        // 缺字段时的错误必须点名是哪个字段（老文案不能变，界面按它写提示）
+        assert!(pair_targets(&serde_json::json!({"to": "/b/x"}))
+            .unwrap_err()
+            .to_string()
+            .contains("from"));
+    }
+
+    #[test]
+    fn pair_targets_dedupes_and_keeps_the_order() {
+        let many = pair_targets(&serde_json::json!({
+            "pairs": [
+                {"from": "/a/2", "to": "/b/2"},
+                {"from": " /a/1 ", "to": " /b/1 "},
+                {"from": "/a/2", "to": "/b/2"},
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            many,
+            vec![
+                ("/a/2".to_string(), "/b/2".to_string()),
+                ("/a/1".to_string(), "/b/1".to_string())
+            ],
+            "完全相同的项去重、两端空白去掉、顺序跟选择集"
+        );
+    }
+
+    #[test]
+    fn pair_targets_rejects_bad_input_instead_of_guessing() {
+        assert!(pair_targets(&serde_json::json!({})).is_err(), "没有参数");
+        assert!(pair_targets(&serde_json::json!({"pairs": []})).is_err(), "空数组");
+        assert!(pair_targets(&serde_json::json!({"pairs": "a"})).is_err(), "不是数组");
+        // 64 组里少一个字段：必须指出是第几项，否则用户不知道改哪条
+        let err = pair_targets(&serde_json::json!({
+            "pairs": [{"from": "/a/1", "to": "/b/1"}, {"from": "/a/2"}]
+        }))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("pairs[1]"), "实得: {err}");
+
+        let too_many: Vec<serde_json::Value> = (0..MAX_PAIRS_BATCH + 1)
+            .map(|i| serde_json::json!({"from": format!("/a/{i}"), "to": format!("/b/{i}")}))
+            .collect();
+        let err = pair_targets(&serde_json::json!({"pairs": too_many}))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("最多"), "超量要整批拒绝: {err}");
+    }
+
+    #[test]
+    fn batch_receipt_never_hides_the_failure_count() {
+        // 全失败不能返回 Ok：界面上会变成一个"✓"配一段失败文本
+        assert!(batch_receipt("复制", 0, &["a: 源不存在".to_string()]).is_err());
+        // 失败超过 5 条：只列 5 条，但**总数一定报全**
+        let fails: Vec<String> = (0..6).map(|i| format!("/a/{i}: 目标已存在")).collect();
+        let msg = batch_receipt("复制", 3, &fails).unwrap();
+        assert!(msg.contains("失败 6 项"), "实得: {msg}");
+        assert!(msg.contains("另有 1 项失败"), "实得: {msg}");
+        assert_eq!(msg.matches("目标已存在").count(), 5, "只列 5 条细节");
+        assert!(batch_receipt("复制", 2, &[]).unwrap().contains("已复制 2 项"));
+    }
+
+    #[test]
+    fn base_name_handles_trailing_slashes() {
+        assert_eq!(base_name("/home/u/a.txt"), "a.txt");
+        assert_eq!(base_name("/home/u/dir/"), "dir");
+        assert_eq!(base_name("plain"), "plain");
+    }
+
     /// 门禁：新增工具必须显式做"是否需要可信通道"分类。
-    ///
     /// 用清单而不是结构体字段，是为了不改 17 处工具字面量；代价是编译器不强制，
     /// 因此由这条测试兜住 —— 新增工具后不登记就会红（H-2 的根因正是"分类不完整"）。
     #[test]

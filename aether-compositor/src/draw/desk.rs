@@ -20,14 +20,24 @@ pub struct FileView<'a> {
 }
 
 /// 文件管理器的"复制/剪切登记"（A5）。
+///
+/// **装的是 N 项**：多选之后 Ctrl+C 圈 5 个、Ctrl+V 粘贴，必须是一次确认的
+/// 一次操作。按项拆成 5 次粘贴 = 5 张确认卡，用户会开始不看内容直接点"允许"。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileClip {
+    /// 被登记的项目（路径 + 名字）。顺序跟选择集（升序），审计才追得回来。
+    pub items: Vec<FileClipItem>,
+    /// true = 剪切（粘贴 = 移动，源消失）；false = 复制（源保留）
+    pub cut: bool,
+}
+
+/// 登记里的一项。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileClipItem {
     /// 完整源路径（粘贴时按它算目标、按它发请求）
     pub path: String,
     /// 源文件名（用于算目标名与 toast 文案，避免每次重新切路径）
     pub name: String,
-    /// true = 剪切（粘贴 = 移动，源消失）；false = 复制（源保留）
-    pub cut: bool,
 }
 
 /// 文件管理器的编辑态（A5 收尾，2026-12-05）：F2 改名 / Ctrl+Shift+N 新建。
