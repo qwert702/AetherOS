@@ -40,6 +40,33 @@ pub struct Mods {
     pub meta: bool,
 }
 
+/// 当前的修饰键状态快照（**给鼠标用**）。
+///
+/// 键盘事件自带 `Ctrl(c, shift)` 这样的组合语义，鼠标没有 —— 点击那一刻
+/// 要判断"按没按 Ctrl/Shift"（多选靠它），所以修饰键状态必须能被**读**。
+/// 状态仍只由 `translate_inner` 维护（唯一写入点），这里只发布一份只读快照，
+/// 免得两处各存一份、某一处忘了更新。
+static MODS_BITS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn publish_mods(m: Mods) {
+    let bits = u8::from(m.ctrl)
+        | (u8::from(m.shift) << 1)
+        | (u8::from(m.alt) << 2)
+        | (u8::from(m.meta) << 3);
+    MODS_BITS.store(bits, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 读取最近一次发布的状态（非 Linux 上从来没有输入线程 → 全 false）。
+pub fn mods() -> Mods {
+    let b = MODS_BITS.load(std::sync::atomic::Ordering::Relaxed);
+    Mods {
+        ctrl: b & 1 != 0,
+        shift: b & 2 != 0,
+        alt: b & 4 != 0,
+        meta: b & 8 != 0,
+    }
+}
+
 /// 导航/功能键（不产生字符的那些）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavKey {
@@ -523,6 +550,7 @@ fn translate_inner(raw: &RawEvent, mods: &mut Mods) -> Vec<UiEvent> {
                     }
                     KEY_LEFTMETA | KEY_RIGHTMETA => {
                         mods.meta = down;
+                        publish_mods(*mods);
                         return vec![];
                     }
                     KEY_LEFTALT | KEY_RIGHTALT => {
@@ -532,6 +560,8 @@ fn translate_inner(raw: &RawEvent, mods: &mut Mods) -> Vec<UiEvent> {
                     _ => false,
                 };
                 if touched {
+                    // 唯一写入点：每次修饰键变化都发布一份，鼠标点击时才读得到
+                    publish_mods(*mods);
                     return vec![];
                 }
             }
@@ -829,6 +859,17 @@ mod tests {
         for (code, ch) in [(3u16, '2'), (4, '3'), (5, '4'), (2, '1')] {
             assert_eq!(t(code, 1), vec![UiEvent::Char(ch)], "键码 {code} 应打出 {ch}");
         }
+    }
+
+    #[test]
+    fn modifier_state_is_published_for_the_pointer() {
+        // 鼠标点击读的就是这份快照：按下 Meta 要能读到，抬起要清零。
+        // 只动 meta —— shift/ctrl 在别的测试里被反复按下抬起，共用全局会互相干扰。
+        let mut m = Mods::default();
+        translate_inner(&ev(EV_KEY, KEY_LEFTMETA, 1), &mut m);
+        assert!(mods().meta, "按下后应能读到");
+        translate_inner(&ev(EV_KEY, KEY_LEFTMETA, 0), &mut m);
+        assert!(!mods().meta, "抬起后必须清零（否则点一次之后永远带着 Meta）");
     }
 
     #[test]

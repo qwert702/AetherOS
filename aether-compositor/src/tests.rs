@@ -395,7 +395,7 @@ mod window_mgmt_tests {
             layout: Layout::TwoCol,
             cwd: "/tmp".into(),
             entries: Vec::new(),
-            selected: None,
+            sel: crate::sel::Selection::default(),
             scroll: 0,
             clipboard: String::new(),
             sidebar: sidebar_targets(),
@@ -562,17 +562,17 @@ mod window_mgmt_tests {
         assert_eq!(g.page_size(), 9);
 
         apply_nav(&mut d, Down);
-        assert_eq!(d.selected, Some(3), "Down 应下移一行（=cols）");
+        assert_eq!(d.sel.cursor(), Some(3), "Down 应下移一行（=cols）");
         apply_nav(&mut d, Up);
-        assert_eq!(d.selected, Some(0));
+        assert_eq!(d.sel.cursor(), Some(0));
         apply_nav(&mut d, Right);
-        assert_eq!(d.selected, Some(1));
+        assert_eq!(d.sel.cursor(), Some(1));
         apply_nav(&mut d, Left);
-        assert_eq!(d.selected, Some(0));
+        assert_eq!(d.sel.cursor(), Some(0));
         apply_nav(&mut d, End);
-        assert_eq!(d.selected, Some(19));
+        assert_eq!(d.sel.cursor(), Some(19));
         apply_nav(&mut d, Home);
-        assert_eq!(d.selected, Some(0));
+        assert_eq!(d.sel.cursor(), Some(0));
     }
 
     #[test]
@@ -580,13 +580,13 @@ mod window_mgmt_tests {
         use input::NavKey::*;
         let mut d = files_desk(20);
         apply_nav(&mut d, PageDown); // 0 → 9
-        assert_eq!(d.selected, Some(9));
+        assert_eq!(d.sel.cursor(), Some(9));
         assert_eq!(d.scroll, 1, "第 9 项要落进可视页（9+1-9=1）");
         apply_nav(&mut d, End);
-        assert_eq!(d.selected, Some(19));
+        assert_eq!(d.sel.cursor(), Some(19));
         assert_eq!(d.scroll, 11);
         apply_nav(&mut d, Home);
-        assert_eq!((d.selected, d.scroll), (Some(0), 0));
+        assert_eq!((d.sel.cursor(), d.scroll), (Some(0), 0));
     }
 
     #[test]
@@ -595,7 +595,7 @@ mod window_mgmt_tests {
         let mut d = desk(1); // 终端窗口
         assert!(active_files_grid(&d).is_none());
         apply_nav(&mut d, Down);
-        assert_eq!(d.selected, None);
+        assert_eq!(d.sel.cursor(), None);
     }
 
     /// `apply_nav` 绝不能自己处理 `Delete`。
@@ -610,7 +610,7 @@ mod window_mgmt_tests {
     #[test]
     fn delete_is_ignored_when_active_window_is_not_files() {
         let mut d = desk(1); // Terminal
-        d.selected = Some(0);
+        d.sel.click(0);
         let (tx, _rx) = std::sync::mpsc::channel();
         assert!(
             request_delete(&d, &tx).is_none(),
@@ -619,7 +619,7 @@ mod window_mgmt_tests {
         // 最小化的文件窗口也不该接收删除
         let mut f = files_desk(2);
         f.wins[0].app = Some(draw::AppId::Builtin(0));
-        f.selected = Some(0);
+        f.sel.click(0);
         minimize_window(&mut f, 0);
         assert!(request_delete(&f, &tx).is_none());
     }
@@ -627,10 +627,10 @@ mod window_mgmt_tests {
     #[test]
     fn apply_nav_must_not_handle_delete_locally() {
         let mut d = files_desk(3);
-        d.selected = Some(1);
+        d.sel.click(1);
         assert!(apply_nav(&mut d, input::NavKey::Delete).is_none());
         assert_eq!(d.entries.len(), 3, "Delete 不得改动任何条目");
-        assert_eq!(d.selected, Some(1));
+        assert_eq!(d.sel.cursor(), Some(1));
     }
 
     /// Dock 的图标区间：内建 5 个 → 已装应用 → 安装向导。
@@ -982,12 +982,12 @@ mod window_mgmt_tests {
     #[test]
     fn navigate_resets_selection_and_scroll() {
         let mut d = files_desk(5);
-        d.selected = Some(3);
+        d.sel.click(3);
         d.scroll = 2;
         let tmp = std::env::temp_dir();
         let msg = navigate_to(&mut d, &tmp.to_string_lossy(), "测试目录", "Test folder");
         assert!(msg.is_none(), "系统临时目录应可读：{msg:?}");
-        assert_eq!(d.selected, None, "换目录后选中项必须重置");
+        assert_eq!(d.sel.cursor(), None, "换目录后选中项必须重置");
         assert_eq!(d.scroll, 0, "换目录后滚动位置必须重置");
     }
 
@@ -1033,7 +1033,7 @@ mod window_mgmt_tests {
     #[test]
     fn clipboard_copies_selected_entry_path() {
         let mut d = files_desk(3);
-        d.selected = Some(1);
+        d.sel.click(1);
         let msg = clipboard_copy(&mut d).expect("应有复制反馈");
         assert!(msg.for_lang(crate::i18n::Lang::Zh).contains("路径"), "{}", msg.text());
         // 复制的是**完整路径**，不是文件名 —— 粘贴出去才有用
@@ -1111,7 +1111,7 @@ mod window_mgmt_tests {
         assert!(crate::app_files::begin_rename(&mut d).is_none());
         assert!(d.files_edit.is_none(), "没有选中项时不应进入编辑态");
 
-        d.selected = Some(1);
+        d.sel.click(1);
         assert!(crate::app_files::begin_rename(&mut d).is_none());
         let e = d.files_edit.as_ref().expect("应进入编辑态");
         assert_eq!(e.text, "e1", "输入框的初始值就是原名（不改就等于没改）");
@@ -1124,7 +1124,7 @@ mod window_mgmt_tests {
     fn invalid_rename_keeps_the_edit_open() {
         let (tx, _rx) = std::sync::mpsc::channel::<AiEvent>();
         let mut d = files_desk(2);
-        d.selected = Some(0);
+        d.sel.click(0);
         crate::app_files::begin_rename(&mut d);
         if let Some(e) = d.files_edit.as_mut() {
             e.text = "a/b".into();
@@ -1139,7 +1139,7 @@ mod window_mgmt_tests {
     fn unchanged_rename_closes_without_a_request() {
         let (tx, rx) = std::sync::mpsc::channel::<AiEvent>();
         let mut d = files_desk(2);
-        d.selected = Some(0);
+        d.sel.click(0);
         crate::app_files::begin_rename(&mut d);
         let msg = crate::app_files::commit_file_edit(&mut d, &tx);
         assert!(msg.is_some(), "应告诉用户名字没有变化");
@@ -1171,7 +1171,7 @@ mod window_mgmt_tests {
     #[test]
     fn file_edit_caret_supports_mid_string_edits() {
         let mut d = files_desk(2);
-        d.selected = Some(0);
+        d.sel.click(0);
         crate::app_files::begin_rename(&mut d);
         let name = d.entries[0].name.clone();
         {
@@ -1212,7 +1212,7 @@ mod window_mgmt_tests {
     #[test]
     fn paste_into_the_name_box_cleans_and_caps() {
         let mut d = files_desk(2);
-        d.selected = Some(0);
+        d.sel.click(0);
         crate::app_files::begin_rename(&mut d);
 
         // 1) 复制来的是一条路径：分隔符被洗掉，其余原样进框（插在光标=末尾处）
@@ -1261,7 +1261,7 @@ mod window_mgmt_tests {
     #[test]
     fn switching_away_drops_the_file_edit() {
         let mut d = files_desk(2);
-        d.selected = Some(0);
+        d.sel.click(0);
         crate::app_files::begin_rename(&mut d);
         assert!(crate::app_files::files_edit_active(&d));
 
@@ -2242,8 +2242,11 @@ mod wayland_sync_tests {
         // 不带 Shift 的 Ctrl+C/V 不是复制粘贴（终端里另有通路）
         assert_eq!(ctrl_intent('c', false), CtrlIntent::Unhandled);
         assert_eq!(ctrl_intent('v', false), CtrlIntent::Unhandled);
+        // §5.12 多选：Ctrl+A 全选（只在文件管理器上执行，判据在事件循环里）
+        assert_eq!(ctrl_intent('a', false), CtrlIntent::SelectAll);
+        assert_eq!(ctrl_intent('a', true), CtrlIntent::Unhandled, "Ctrl+Shift+A 不是全选");
         // 其余一律 Unhandled（**明确的兜底**，不是"忘了处理"）
-        for c in ['a', 'x', 'q', 'z', 'k', '1'] {
+        for c in ['x', 'q', 'z', 'k', '1'] {
             assert_eq!(ctrl_intent(c, false), CtrlIntent::Unhandled, "Ctrl+{c}");
             assert_eq!(ctrl_intent(c, true), CtrlIntent::Unhandled, "Ctrl+Shift+{c}");
         }

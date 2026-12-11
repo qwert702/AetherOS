@@ -233,7 +233,7 @@ pub(crate) fn apply_nav(desktop: &mut Desktop, key: input::NavKey) -> Option<Toa
     if total == 0 {
         return None;
     }
-    let cur = desktop.selected.unwrap_or(0).min(total - 1);
+    let cur = desktop.sel.cursor().unwrap_or(0).min(total - 1);
     let cols = g.cols.max(1);
     let next = match key {
         Down => (cur + cols).min(total - 1),
@@ -246,7 +246,12 @@ pub(crate) fn apply_nav(desktop: &mut Desktop, key: input::NavKey) -> Option<Toa
         End => total - 1,
         _ => cur,
     };
-    desktop.selected = Some(next);
+    // Shift+方向：从锚点扩到新落点（不打开、不丢已有区间）
+    if crate::input::mods().shift {
+        desktop.sel.extend_key(next);
+    } else {
+        desktop.sel.move_to(next);
+    }
     desktop.scroll = draw::scroll_to_show(next, desktop.scroll, per_page);
     None
 }

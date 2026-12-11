@@ -59,7 +59,7 @@ pub(crate) fn clipboard_copy(desktop: &mut Desktop) -> Option<ToastMsg> {
         ));
     }
     // 文件管理器：复制选中项的完整路径（比复制文件名有用得多）
-    if let Some(i) = desktop.selected {
+    if let Some(i) = desktop.sel.cursor() {
         if let Some(e) = desktop.entries.get(i) {
             desktop.clipboard = draw::join_path(&desktop.cwd, &e.name);
             sync_clipboard_to_daemon(desktop.clipboard.clone());

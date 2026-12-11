@@ -120,11 +120,16 @@ pub(crate) fn request_delete(desktop: &Desktop, tx: &mpsc::Sender<AiEvent>) -> O
     {
         return None;
     }
-    let i = desktop.selected?;
-    let e = desktop.entries.get(i)?;
-    let path = draw::join_path(&desktop.cwd, &e.name);
-    let name = e.name.clone();
-    let args = serde_json::json!({ "path": path });
+    // §5.12 多选：一次选中的**全部**走同一次调用 —— 一项一张确认卡的话，
+    // 用户要连点 N 次，"看过并同意"就退化成肌肉记忆，那比不多选更危险。
+    // 服务端 `file_delete` 因此支持 `paths`（上限 64，超过整批拒绝而不是静默截断）。
+    let idxs = desktop.sel.indices(desktop.entries.len());
+    let names: Vec<String> = idxs
+        .iter()
+        .filter_map(|i| desktop.entries.get(*i).map(|e| e.name.clone()))
+        .collect();
+    let (args, n) = delete_args(&desktop.cwd, &names)?;
+    let first = names.first().cloned().unwrap_or_default();
     let tx = tx.clone();
     std::thread::spawn(move || {
         if let Err(err) = send_tool_call("file_delete".into(), args, None, ConfirmOrigin::Ai, &tx) {
@@ -135,7 +140,34 @@ pub(crate) fn request_delete(desktop: &Desktop, tx: &mpsc::Sender<AiEvent>) -> O
             });
         }
     });
-    Some(ToastMsg::new(format!("请求删除「{name}」…"), format!("Requesting deletion of \"{name}\"…")))
+    Some(if n == 1 {
+        ToastMsg::new(
+            format!("请求删除「{first}」…"),
+            format!("Requesting deletion of \"{first}\"…"),
+        )
+    } else {
+        ToastMsg::new(
+            format!("请求删除 {n} 项…"),
+            format!("Requesting deletion of {n} items…"),
+        )
+    })
+}
+
+/// 把"要删哪些"装配成工具参数：一项走 `path`，多项走 `paths`。
+///
+/// 抽成纯函数是为了**能测**：这里决定了"用户圈了 5 个，服务端收到几个"。
+/// 顺序按选择集的升序（界面上的阅读顺序），回执里列出来的也就是这个顺序。
+pub(crate) fn delete_args(cwd: &str, names: &[String]) -> Option<(serde_json::Value, usize)> {
+    let paths: Vec<String> = names
+        .iter()
+        .filter(|n| !n.is_empty())
+        .map(|n| draw::join_path(cwd, n))
+        .collect();
+    match paths.as_slice() {
+        [] => None,
+        [one] => Some((serde_json::json!({ "path": one }), 1)),
+        many => Some((serde_json::json!({ "paths": many }), many.len())),
+    }
 }
 
 /// AI 事件（后台线程 → 渲染主循环）。
@@ -155,5 +187,37 @@ pub(crate) fn form_problem_text(lang: crate::i18n::Lang, p: crate::settings::For
         (F::SameAsOld, Lang::Zh) => "新口令与旧口令相同（等于没改）".to_string(),
         (F::Policy(p), Lang::En) => format!("password rejected: {}", p.code()),
         (F::Policy(p), Lang::Zh) => format!("口令不合规：{}", p.code()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delete_args_uses_path_for_one_and_paths_for_many() {
+        let one = delete_args("/home/u", &["a.txt".to_string()]).unwrap();
+        assert_eq!(one.1, 1);
+        assert_eq!(one.0["path"], "/home/u/a.txt");
+        assert!(one.0.get("paths").is_none(), "单项不该给 paths");
+
+        let many = delete_args(
+            "/home/u",
+            &["a.txt".to_string(), "b".to_string(), "c.png".to_string()],
+        )
+        .unwrap();
+        assert_eq!(many.1, 3);
+        let list = many.0["paths"].as_array().unwrap();
+        assert_eq!(list.len(), 3);
+        // 顺序 = 选择集的升序 = 界面上的阅读顺序（回执按这个顺序列）
+        assert_eq!(list[0], "/home/u/a.txt");
+        assert_eq!(list[2], "/home/u/c.png");
+        assert!(many.0.get("path").is_none(), "多项不该只给一个 path");
+    }
+
+    #[test]
+    fn delete_args_rejects_empty_input() {
+        assert!(delete_args("/home/u", &[]).is_none());
+        assert!(delete_args("/home/u", &[String::new()]).is_none(), "空名字不能变成「删当前目录」");
     }
 }

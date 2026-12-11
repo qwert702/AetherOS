@@ -8,7 +8,7 @@ use super::*;
 pub struct FileView<'a> {
     pub cwd: &'a str,
     pub entries: &'a [FsEntry],
-    pub selected: Option<usize>,
+    pub sel: &'a crate::sel::Selection,
     /// 读目录失败的原因；有值时状态栏优先显示它
     pub error: Option<&'a str>,
     /// 首个可见条目索引（滚动位置）。0 = 从头开始。
@@ -64,8 +64,9 @@ pub struct Desktop {
     pub cwd: String,
     /// 当前目录的条目（`refresh_dir` 之后有效）
     pub entries: Vec<FsEntry>,
-    /// 文件管理器中选中的条目索引
-    pub selected: Option<usize>,
+    /// 文件列表的选择（光标 + 标记）。见 `sel.rs`：光标与标记**分开存**，
+    /// 否则 Esc 清空之后方向键无处可落。
+    pub sel: crate::sel::Selection,
     /// 文件网格的滚动位置（首个可见条目索引）
     pub scroll: usize,
     /// 侧栏"位置"：（显示名, 真实路径）。只含真实存在的目录。

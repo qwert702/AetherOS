@@ -97,6 +97,9 @@ pub enum CtrlIntent {
     /// `Ctrl+W`：关闭当前窗口 —— **唯一会改动窗口数组的那个**，
     /// 所以调用方必须据此清掉拖拽与吸附预览
     CloseWindow,
+    /// `Ctrl+A`：全选文件列表里的条目（2026-12-11 §5.12 多选）。
+    /// 只在活动窗口是文件管理器时执行 —— 别处按 Ctrl+A 不该悄悄选中一堆文件。
+    SelectAll,
     /// 其余：不做任何事
     Unhandled,
 }
@@ -110,6 +113,7 @@ pub fn ctrl_intent(c: char, shift: bool) -> CtrlIntent {
         ('c', true) => CtrlIntent::Copy,
         ('v', true) => CtrlIntent::Paste,
         ('w', false) => CtrlIntent::CloseWindow,
+        ('a', false) => CtrlIntent::SelectAll,
         _ => CtrlIntent::Unhandled,
     }
 }
@@ -134,6 +138,9 @@ pub(crate) enum CtrlOutcome {
 pub(crate) fn apply_ctrl(desktop: &mut Desktop, c: char, shift: bool) -> CtrlOutcome {
     match ctrl_intent(c, shift) {
         // 按 `ctrl_intent` 匹配：**"哪个键做什么"只在这里定义一次**
+        // 全选需要条目数（`desktop.entries.len()`），由事件循环直接处理：
+        // 这个函数拿不到"当前是哪个列表"，硬塞进去只会让它多一个用不上的分支。
+        CtrlIntent::SelectAll => CtrlOutcome::Nothing,
         CtrlIntent::Copy => clipboard_copy(desktop)
             .map(CtrlOutcome::Message)
             .unwrap_or(CtrlOutcome::Nothing),

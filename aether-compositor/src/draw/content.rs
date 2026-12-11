@@ -695,7 +695,7 @@ pub fn draw_files_content(
         color::HIGHLIGHT,
         0.02,
     );
-    let shown = draw_icon_grid(buf, w, h, surface, win, mouse, tr, fv.entries, fv.selected, fv.scroll, cells);
+    let shown = draw_icon_grid(buf, w, h, surface, win, mouse, tr, fv.entries, fv.sel, fv.scroll, cells);
 
     // 状态条 = 路径条：只属于右侧内容面，底部右圆角由窗口形状裁出
     let status = Rect { x: pane_x, y: r.y + r.h - status_h, w: r.w - sidebar_w - 1, h: status_h };
@@ -733,6 +733,17 @@ pub fn draw_files_content(
                     }
                 }
             }
+        };
+        // §5.12：多选时把"选中了多少"写在左边，否则用户按 Delete 之前
+        // 根本不知道会删掉 1 个还是 20 个。单项不写 —— 那一格本来就有描边。
+        let left = if fv.sel.count() > 1 {
+            if crate::i18n::is_en() {
+                format!("{} selected · {left}", fv.sel.count())
+            } else {
+                format!("已选 {} 项 · {left}", fv.sel.count())
+            }
+        } else {
+            left
         };
         let left_rgb = if fv.error.is_some() { color::danger_text() } else { color::text_faint() };
         draw_text(tr, buf, w, h, (status.x + theme::size::px(theme::size::TIGHT)) as f32, tr.vcenter(status.y as f32, status.h as f32, font::LABEL), &left, font::LABEL, left_rgb, 0.9);
@@ -900,7 +911,7 @@ pub fn scroll_to_show(selected: usize, scroll: usize, per_page: usize) -> usize 
 
 /// 文件名网格：图标 + 标签（无卡片外框——"框里再放个块"是廉价感的来源之一）。
 /// 从 `scroll` 开始铺满可视页，返回实际画出的项数。
-pub fn draw_icon_grid(buf: &mut [u32], w: usize, h: usize, area: Rect, win: Rect, mouse: (f32, f32), tr: Option<&TextRenderer>, entries: &[FsEntry], selected: Option<usize>, scroll: usize, cells: &mut Vec<(Rect, usize)>) -> usize {
+pub fn draw_icon_grid(buf: &mut [u32], w: usize, h: usize, area: Rect, win: Rect, mouse: (f32, f32), tr: Option<&TextRenderer>, entries: &[FsEntry], sel: &crate::sel::Selection, scroll: usize, cells: &mut Vec<(Rect, usize)>) -> usize {
     let Some(tr) = tr else { return 0 };
     let g = grid_layout(area);
     let per_page = g.page_size();
@@ -913,14 +924,23 @@ pub fn draw_icon_grid(buf: &mut [u32], w: usize, h: usize, area: Rect, win: Rect
 
     for (slot, i) in (start..end).enumerate() {
         let cell = g.cell(slot);
-        let is_sel = selected == Some(i);
+        let is_sel = sel.is_selected(i);
+        // 光标是"当前这一格"，多选的其余项只是被圈住 —— 两者画得**不一样**：
+        // 光标带描边（键盘下一步落在哪），被圈的只有底色（其中哪些会被批量操作）。
+        // 画成一样的话，按 Delete 之前用户分不清"会删掉 1 个还是 5 个"。
+        let is_cursor = sel.cursor() == Some(i);
         let hovered = cell.contains(mouse.0, mouse.1);
         // 记下命中区：main.rs 的点击处理据此判断"点了哪个条目"
         cells.push((cell, i));
         // 选中比 hover 更"实"：底色 + 描边都用强调色，一眼区分"只是路过"和"已选中"
         if is_sel {
-            fill_clipped(buf, w, h, cell, win, radius::LG, color::accent(), 0.20);
-            rounded_outline(buf, w, h, cell, radius::LG, color::accent(), 0.55);
+            fill_clipped(
+                buf, w, h, cell, win, radius::LG, color::accent(),
+                if is_cursor { 0.20 } else { 0.12 },
+            );
+            if is_cursor {
+                rounded_outline(buf, w, h, cell, radius::LG, color::accent(), 0.55);
+            }
         } else if hovered {
             fill_clipped(buf, w, h, cell, win, radius::LG, color::hairline(), state::hover());
         }

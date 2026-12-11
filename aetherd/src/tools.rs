@@ -107,9 +107,13 @@ pub fn registry() -> Vec<Tool> {
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "要删除的路径"}
-                },
-                "required": ["path"]
+                    "path": {"type": "string", "description": "要删除的路径（单项）"},
+                    "paths": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "要删除的多个路径（文件管理器多选）。与 path 二选一，一次最多 64 项"
+                    }
+                }
             }),
             run: tool_file_delete,
             consequence: "移入回收站，可从回收站恢复；但超过 7 天、或回收站条目/容量超限时会被自动清理",
@@ -536,7 +540,7 @@ pub fn audit_args(_tool: &str, args: &serde_json::Value) -> String {
     /// layout/path/probe/scope/to` 等）—— **不含** `content`/`text`，
     /// 那两个就是这条规则要挡的东西。
     const SAFE_FIELDS: &[&str] = &[
-        "path", "dir", "from", "to", "id", "name", "tool", "unit", "action", "scope",
+        "path", "paths", "dir", "from", "to", "id", "name", "tool", "unit", "action", "scope",
         "disk", "confirm", "entry", "app", "session_id", "approval", "probe", "layout",
     ];
     /// 白名单字段也超过这个长度就脱敏（防止有人把内容塞进 `path` 这种字段）。
@@ -1000,22 +1004,84 @@ fn tool_file_write(args: &Value, _ctx: &mut ToolCtx) -> Result<String> {
     ))
 }
 
-/// 删除文件/目录（L2）—— **移入回收站**，不做永久删除。
-fn tool_file_delete(args: &Value, _ctx: &mut ToolCtx) -> Result<String> {
-    let Some(path) = args.get("path").and_then(|v| v.as_str()) else {
-        bail!("缺少 path 参数");
-    };
-    let canon = resolve_writable(path)?;
-    if !canon.exists() {
-        bail!("路径不存在: {}", canon.display());
+/// 一次删除最多几项。**这是安全阀不是性能阀**：一张确认卡背后删掉 5000 个文件，
+/// 用户点下去的时候不可能真的看过那 5000 行；64 是"能一眼扫完"的量级。
+const MAX_DELETE_BATCH: usize = 64;
+
+/// 从参数里取出要删的路径：`path`（单项）或 `paths`（多选）。
+///
+/// 三条规矩：
+/// - 两个都给也行（取并集），但去重且**保序** —— 回执与审计里的顺序要能对上界面；
+/// - 空串直接忽略（界面上不该出现，但传进来一个空路径只会变成"删当前目录"）；
+/// - 超过上限**整批拒绝**，不做"只删前 64 个"：静默截断等于骗用户。
+fn delete_targets(args: &Value) -> Result<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    if let Some(p) = args.get("path").and_then(|v| v.as_str()) {
+        if !p.is_empty() {
+            out.push(p.to_string());
+        }
     }
+    if let Some(arr) = args.get("paths") {
+        let list = arr.as_array().ok_or_else(|| anyhow::anyhow!("paths 必须是字符串数组"))?;
+        for v in list {
+            let s = v.as_str().ok_or_else(|| anyhow::anyhow!("paths 里每一项都必须是字符串"))?;
+            if !s.is_empty() {
+                out.push(s.to_string());
+            }
+        }
+    }
+    if out.is_empty() {
+        bail!("缺少 path 或 paths 参数");
+    }
+    if out.len() > MAX_DELETE_BATCH {
+        bail!(
+            "一次最多删 {MAX_DELETE_BATCH} 项（收到 {} 项），请分批",
+            out.len()
+        );
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    out.retain(|p| seen.insert(p.clone()));
+    Ok(out)
+}
+
+/// 删除文件/目录（L2）—— **移入回收站**，不做永久删除。
+///
+/// 支持一次多项（`paths`）：一张确认卡 = 一次操作。若按项拆成 N 次调用，
+/// 用户要连点 N 张卡 —— 那不是"更安全"，只是把确认变成了肌肉记忆。
+/// 部分失败不中断：能删的都删掉，最后如实报哪几项失败（第一句就是原因）。
+fn tool_file_delete(args: &Value, _ctx: &mut ToolCtx) -> Result<String> {
+    let targets = delete_targets(args)?;
     let root = crate::trash::default_root();
     // 先按策略清理：回收站自己没上限的话，它只是把"磁盘满"挪了个位置
     let purged = crate::trash::purge(&root, &crate::trash::Policy::default());
-    let name = crate::trash::trash(&root, &canon)?;
-    let mut msg = format!("已移入回收站: {}（条目 {name}，可恢复）", canon.display());
+    let mut ok: Vec<String> = Vec::new();
+    let mut failed: Vec<String> = Vec::new();
+    for path in targets {
+        match resolve_writable(&path).and_then(|canon| {
+            if !canon.exists() {
+                bail!("路径不存在: {}", canon.display());
+            }
+            let name = crate::trash::trash(&root, &canon)?;
+            Ok(format!("{}（条目 {name}）", canon.display()))
+        }) {
+            Ok(line) => ok.push(line),
+            Err(e) => failed.push(format!("{path}: {e}")),
+        }
+    }
+    if ok.is_empty() {
+        // 一项都没成功：把第一条原因原样报出去（调用方/界面只需要一句话）
+        bail!("{}", failed.join("；"));
+    }
+    let mut msg = if ok.len() == 1 {
+        format!("已移入回收站: {}，可恢复", ok[0])
+    } else {
+        format!("已移入回收站 {} 项，可恢复: {}", ok.len(), ok.join("、"))
+    };
     if purged > 0 {
         msg.push_str(&format!("；顺带清理了 {purged} 个过期条目"));
+    }
+    if !failed.is_empty() {
+        msg.push_str(&format!("；{} 项失败: {}", failed.len(), failed.join("；")));
     }
     Ok(msg)
 }
@@ -1431,6 +1497,51 @@ mod tests {
 
     fn gate() -> Gate {
         Gate::for_test()
+    }
+
+    /// 批量删除的参数解析：这是"用户圈了 5 个，服务端到底收到几个"的唯一判据。
+    #[test]
+    fn delete_targets_accepts_path_or_paths_and_dedupes() {
+        let one = delete_targets(&serde_json::json!({"path": "/home/u/a.txt"})).unwrap();
+        assert_eq!(one, vec!["/home/u/a.txt"]);
+
+        let many = delete_targets(&serde_json::json!({
+            "paths": ["/home/u/a.txt", "/home/u/b.txt", "/home/u/a.txt"]
+        }))
+        .unwrap();
+        assert_eq!(many, vec!["/home/u/a.txt", "/home/u/b.txt"], "重复项要去掉且保持顺序");
+
+        // 两个都给：取并集（不报错 —— 界面将来可能同时带"光标项"与"圈选项"）
+        let both = delete_targets(&serde_json::json!({
+            "path": "/home/u/c.txt",
+            "paths": ["/home/u/a.txt"]
+        }))
+        .unwrap();
+        assert_eq!(both, vec!["/home/u/c.txt", "/home/u/a.txt"]);
+    }
+
+    #[test]
+    fn delete_targets_rejects_bad_input_instead_of_guessing() {
+        // 空参、空串、类型不对、超量：一律报错。静默截断/猜一个路径都是更坏的结果。
+        assert!(delete_targets(&serde_json::json!({})).is_err(), "没有参数");
+        assert!(delete_targets(&serde_json::json!({"paths": []})).is_err(), "空数组");
+        assert!(delete_targets(&serde_json::json!({"path": ""})).is_err(), "空串");
+        assert!(delete_targets(&serde_json::json!({"paths": "a"})).is_err(), "不是数组");
+        assert!(delete_targets(&serde_json::json!({"paths": [1]})).is_err(), "元素不是字符串");
+        let too_many: Vec<String> = (0..MAX_DELETE_BATCH + 1).map(|i| format!("/tmp/{i}")).collect();
+        let err = delete_targets(&serde_json::json!({"paths": too_many})).unwrap_err();
+        assert!(err.to_string().contains("最多"), "实得: {err}");
+    }
+
+    /// 一批里"删掉"的路径数与收到的项数一致（成功路径用 /tmp 下的真实目录跑）。
+    #[test]
+    fn delete_targets_keeps_the_input_order() {
+        let args = serde_json::json!({"paths": ["/tmp/x/2", "/tmp/x/1", "/tmp/x/3"]});
+        assert_eq!(
+            delete_targets(&args).unwrap(),
+            vec!["/tmp/x/2", "/tmp/x/1", "/tmp/x/3"],
+            "顺序必须与界面（选择集升序）一致，审计才追得回来"
+        );
     }
 
     /// 门禁：新增工具必须显式做"是否需要可信通道"分类。

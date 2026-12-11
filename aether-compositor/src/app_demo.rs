@@ -19,7 +19,7 @@ pub(crate) fn demo_desktop_sized(w: usize, h: usize) -> Desktop {
             (cwd, entries, dir_error)
         }
     };
-    let mut d = Desktop { wins, active: 0, layout: Layout::TwoCol, cwd, entries, selected: None, scroll: 0, clipboard: String::new(), file_clip: None, files_edit: None, sidebar: sidebar_targets(), dir_error, screen: (w as i32, h as i32) };
+    let mut d = Desktop { wins, active: 0, layout: Layout::TwoCol, cwd, entries, sel: crate::sel::Selection::default(), scroll: 0, clipboard: String::new(), file_clip: None, files_edit: None, sidebar: sidebar_targets(), dir_error, screen: (w as i32, h as i32) };
     sync_files_title(&mut d);
     d
 }
@@ -78,7 +78,7 @@ pub(crate) fn demo_desktop() -> Desktop {
             (cwd, entries, dir_error)
         }
     };
-    let mut d = Desktop { wins, active, layout: Layout::TwoCol, cwd, entries, selected: None, scroll: 0, clipboard: String::new(), file_clip: None, files_edit: None, sidebar: sidebar_targets(), dir_error, screen: (1280, 760) };
+    let mut d = Desktop { wins, active, layout: Layout::TwoCol, cwd, entries, sel: crate::sel::Selection::default(), scroll: 0, clipboard: String::new(), file_clip: None, files_edit: None, sidebar: sidebar_targets(), dir_error, screen: (1280, 760) };
     // 文件窗口的标题要跟随当前目录，而不是写死的"文件"
     sync_files_title(&mut d);
     d

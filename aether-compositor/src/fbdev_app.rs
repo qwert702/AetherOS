@@ -781,6 +781,10 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                         push_toast(&mut toast, &mut renderer.notifs, toast_msg_1("已拒绝「{}」", "Denied 「{}」", req.tool), notifications::Kind::Err);
                     } else if installer.open && !installer.running {
                         installer.open = false;
+                    } else if desktop.sel.count() > 1 {
+                        // §5.12：多选时 Esc 取消选择。放在确认卡**之后** ——
+                        // 卡片是模态的，Esc 在它上面必须先是"拒绝"。
+                        desktop.sel.clear();
                     }
                     }
                 }
@@ -812,6 +816,23 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                     // 否则终端里的 Ctrl+C（中断）会被抢走。
                     if let Some(msg) = crate::app_clip::file_clip_key(&mut desktop, c, shift, &ai_tx) {
                         push_toast(&mut toast, &mut renderer.notifs, msg, notifications::Kind::Info);
+                        continue;
+                    }
+                    // §5.12 多选：`Ctrl+A` 全选当前目录。**只在文件管理器上生效** ——
+                    // 在 AI 指令条或终端里按 Ctrl+A 不该悄悄选中一堆文件。
+                    if matches!(ctrl_intent(c, shift), CtrlIntent::SelectAll) {
+                        if files_active(&desktop) {
+                            desktop.sel.select_all(desktop.entries.len());
+                            let n = desktop.sel.count();
+                            if n > 0 {
+                                push_toast(
+                                    &mut toast,
+                                    &mut renderer.notifs,
+                                    toast_msg_1("已选 {} 项", "Selected {} items", n),
+                                    notifications::Kind::Info,
+                                );
+                            }
+                        }
                         continue;
                     }
                     // §5.1 撤销：`Ctrl+Z` 在这里直接处理（不进 `apply_ctrl` ——
@@ -2329,12 +2350,23 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                 // 这个分支同时负责"吃掉命中"，所以按住时仍进入，但不重复触发动作。
                 open_menu = None;
                 if click_pending {
-                    if desktop.selected == Some(idx) {
+                    // §5.12 多选：修饰键在**点击那一刻**读（键盘事件里没有鼠标的修饰键）。
+                    // Shift 调区间、Ctrl 加减一项，两者都**不打开** —— 调整选择时顺手
+                    // 开一堆窗口，是这个交互最容易被骂的地方。
+                    let m = input::mods();
+                    if m.shift {
+                        desktop.sel.shift_click(idx);
+                    } else if m.ctrl {
+                        desktop.sel.ctrl_click(idx);
+                    } else if desktop.sel.count() == 1 && desktop.sel.cursor() == Some(idx) {
+                        // 单选状态下再点同一格 = 打开（既定的"点两次打开"）
                         if let Some(msg) = open_entry(&mut desktop, idx) {
                             push_toast(&mut toast, &mut renderer.notifs, msg, notifications::Kind::Info);
                         }
                     } else {
-                        desktop.selected = Some(idx);
+                        // 多选时无修饰键点某一格：收回成单选（与主流一致，
+                        // 也比"打开其中一个"安全 —— 用户此刻多半是想清掉选择）
+                        desktop.sel.click(idx);
                     }
                 }
             } else if click_pending && app_browser::click(&mut desktop, mouse.0, mouse.1, &ai_tx) {

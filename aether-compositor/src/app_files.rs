@@ -294,7 +294,7 @@ pub(crate) fn navigate_to(desktop: &mut Desktop, path: &str, label_zh: &str, lab
     desktop.cwd = path.to_string();
     desktop.entries = entries;
     // 换目录必须重置选中与滚动，否则会指向上一个目录的第 N 项
-    desktop.selected = None;
+    desktop.sel.clear();
     desktop.scroll = 0;
     desktop.dir_error = None;
     sync_files_title(desktop);
@@ -315,12 +315,11 @@ pub(crate) fn refresh_current_dir(desktop: &mut Desktop) {
     }
     desktop.entries = entries;
     desktop.dir_error = None;
-    // 条目数可能变少（剪切走一项）：越界的选中必须清掉，否则下一次
-    // Delete 会指向一个不存在的项 —— 而 `entries.get()` 返回 None 之后，
-    // 用户看到的是"按了删除什么都没发生"
-    if desktop.selected.is_some_and(|i| i >= desktop.entries.len()) {
-        desktop.selected = None;
-    }
+    // 条目数可能变少（剪切/删除走一项）：选择必须跟着裁，否则下一次 Delete
+    // 会指向一个不存在的项 —— 而 `entries.get()` 返回 None 之后，用户看到的是
+    // "按了删除什么都没发生"。`prune` 只裁越界、不挪光标：删掉第 3 项之后，
+    // 光标该仍停在那一格（停的是"位置"不是"某个文件"）。
+    desktop.sel.prune(desktop.entries.len());
     sync_files_title(desktop);
 }
 
@@ -388,7 +387,7 @@ pub(crate) fn valid_name(name: &str) -> Result<(), &'static str> {
 /// F2：进入"重命名选中项"的编辑态。
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn begin_rename(desktop: &mut Desktop) -> Option<ToastMsg> {
-    let i = desktop.selected?;
+    let i = desktop.sel.cursor()?;
     let e = desktop.entries.get(i)?.clone();
     // 光标放末尾：用户多半是在原名后面补一个字（`.txt` 之前），
     // 全选/置首都需要用户再按一次 End，而置尾少一次按键
@@ -578,7 +577,7 @@ pub(crate) fn open_entry(desktop: &mut Desktop, idx: usize) -> Option<ToastMsg> 
         }
         desktop.cwd = next;
         desktop.entries = entries;
-        desktop.selected = None;
+        desktop.sel.clear();
         // 换目录必须把滚动位置归零：否则从滚动到第 10 项的目录点进一个只有
         // 两三个条目的子目录，会落在旧 scroll 的空白页，看起来像“目录是空的”。
         // `navigate_to` 已经做这件事；这条路径是文件格双击/回车专用，必须同步。

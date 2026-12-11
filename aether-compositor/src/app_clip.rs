@@ -36,7 +36,7 @@ pub(crate) fn file_clip_key(
     }
     match c {
         'c' | 'x' => {
-            let i = desktop.selected?;
+            let i = desktop.sel.cursor()?;
             let e = desktop.entries.get(i)?.clone();
             let cut = c == 'x';
             let path = draw::join_path(&desktop.cwd, &e.name);

@@ -97,7 +97,8 @@ pub(crate) fn run_palette_target(
         }
         Target::OpenFile(i) => {
             if i < desktop.entries.len() {
-                desktop.selected = Some(i);
+                // 从命令面板跳进来的动作是"打开这一项"，不是"圈选"，所以走单选
+                desktop.sel.click(i);
                 if let Some(msg) = open_entry(desktop, i) {
                     push_toast(toast, &mut renderer.notifs, msg, notifications::Kind::Info);
                 }

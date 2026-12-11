@@ -1384,12 +1384,18 @@ pub(crate) fn preview_main() -> anyhow::Result<()> {
                 open_menu = None;
                 // 只在按下边沿触发；按住期间 `down` 持续为真，不能拿它当点击。
                 if clicked {
-                    if desktop.selected == Some(idx) {
+                    // 与 fbdev 同一条语义（修饰键在点击那一刻读）
+                    let m = input::mods();
+                    if m.shift {
+                        desktop.sel.shift_click(idx);
+                    } else if m.ctrl {
+                        desktop.sel.ctrl_click(idx);
+                    } else if desktop.sel.count() == 1 && desktop.sel.cursor() == Some(idx) {
                         if let Some(msg) = open_entry(&mut desktop, idx) {
                             push_toast(&mut toast, &mut renderer.notifs, msg, notifications::Kind::Info);
                         }
                     } else {
-                        desktop.selected = Some(idx);
+                        desktop.sel.click(idx);
                     }
                 }
             }

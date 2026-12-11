@@ -509,7 +509,7 @@ impl Renderer {
         let fv = FileView {
             cwd: &desktop.cwd,
             entries: &desktop.entries,
-            selected: desktop.selected,
+            sel: &desktop.sel,
             error: desktop.dir_error.as_deref(),
             scroll: desktop.scroll,
             sidebar: &desktop.sidebar,
