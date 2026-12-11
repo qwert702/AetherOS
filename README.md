@@ -14,8 +14,8 @@
 
 | | |
 |---|---|
-| **规模** | 合计 65,459 行 Rust / 114 个源文件 / 7 个 crate（2026-11-13 实测） |
-| **验证** | 961 项单元测试全绿（含 1 项真实网络探针，需 `AETHER_LIVE_TESTS=1` 才真跑）· Windows 侧 0 编译警告、musl 侧 6/7 crate 0 警告（`aetherd` 受 ring 交叉编译限制查不了）· 连续 **12 小时 43 分**不崩 · 权限链路端到端实证 |
+| **规模** | 合计 65,696 行 Rust / 115 个源文件 / 7 个 crate（2026-11-13 实测） |
+| **验证** | 962 项单元测试全绿（含 1 项真实网络探针，需 `AETHER_LIVE_TESTS=1` 才真跑）· Windows 侧 0 编译警告、musl 侧 6/7 crate 0 警告（`aetherd` 受 ring 交叉编译限制查不了）· 连续 **12 小时 43 分**不崩 · 权限链路端到端实证 |
 | **产物** | 可引导 ISO 约 26.0 MB，QEMU / VirtualBox / VMware 三个平台都实测开机过 |
 
 ![桌面（明亮主题）](assets/ui-archive/host-ui-light-desktop.png)
@@ -39,8 +39,9 @@
   每帧按版本号增量同步（空闲时不重拷贝像素）。`wl_seat` 同时提供**指针**与**键盘**：
   进入/离开、移动、左右键、滚轮都转给窗口（标题栏仍归合成器，否则窗口拖不动）；
   点击窗口内容区把键盘焦点交给它，`wl_keyboard` 送 key（evdev+8）、modifiers（Shift/Ctrl/Alt/Super 位）与
-  焦点切换。**keymap 走 `format=0`（no_keymap）** —— 键位表由客户端自己的 xkb 数据编译，
-  不是服务端下发的；标准做法（memfd + `SCM_RIGHTS` 送 xkb 文本）需要 socket 层能传 fd，这一步还没做。
+  焦点切换。**keymap 走 `format=1`（XKB_V1）** —— 2026-12-11 起服务端把一份自包含的
+  键位表（约 49 KB，`us pc105 + inet(evdev)` 展开后由 libxkbcommon 重新序列化）放进 memfd，
+  随消息用 `SCM_RIGHTS` 送过去；fd 建不出来时退回 `format=0`，不让一条键位表断掉整条连接。
 - **权限模型是设计得最细的一块。** L0–L3 分级 + 确认令牌（绑定工具与参数、5 分钟过期、用后即废）
   + 6 种审计裁决值 + 拒绝冷却。其中 **「敏感输出强制本地」** 尤其关键：`read_file` /
   `clipboard_read` 的结果一旦进入上下文，后续轮次就被钉在本地、不再上云。这条链不是推断 ——
@@ -110,13 +111,13 @@ Windows 开发机请显式用 GNU 工具链：本仓库的 `.cargo/config.toml` 
 - **实机交互待补验**：文件管理器 `Delete`、终端拖选复制、终端内中文输入目前到编译与源码确认为止
   （`Delete` 的 L2 确认链路代码完整）；`--shot` 只能出静态帧，测不了按键与拖拽
 - **没有 GPU 加速**：全部软件光栅化。这是刻意取舍，代价是大面积重绘余量有限
-- **Wayland：能点也能打字，但 keymap 是"客户端自带"**：2026-12-04 起合成器在
+- **Wayland：能点也能打字，键盘有键位表了；差的是多显示器与输入法**：2026-12-04 起合成器在
   `<XDG_RUNTIME_DIR>/wayland-0` 监听（`/init` 里 export 了 `XDG_RUNTIME_DIR` 与
   `WAYLAND_DISPLAY`，子进程继承），客户端能连上、`wl_shm` 窗口进桌面。
   `wl_seat` 声明 **POINTER + KEYBOARD**：指针（enter/leave/motion/button/axis）与
-  键盘（keymap/enter/leave/key/modifiers）都已通。**keymap 发的是 `format=0`
-  （no_keymap）**，键位表由客户端自己的 xkb 数据编译 —— 协议内合法，但依赖客户端
-  带 xkb 数据；服务端下发 xkb 文本要 memfd + socket 传 fd，还没做。
+  键盘（keymap/enter/leave/key/modifiers）都已通。**keymap 发的是 `format=1`
+  （XKB_V1）+ memfd/`SCM_RIGHTS`**：键位表自包含（约 49 KB 内嵌在二进制里），客户端
+  不用再去 `/usr/share/X11/xkb` 找数据；但布局固定 `us`，没有多布局切换与 compose 序列。
   `wl_output`（多显示器）、decoration、popup、输入法（`text_input`）也没有，
   所以中文输入要走客户端自己的组合键逻辑，**真机未验证**
 - **「AI 能看到屏幕」需要视觉模型**：图文消息按 OpenAI 的 `image_url` 格式发，
@@ -171,7 +172,7 @@ aetherd app remove hello          # 卸载（进回收站，不是直接删）
 | 静态链接（Go / Rust **musl** / `gcc -static`） | ✅ 直接能跑 |
 | 动态链接、依赖的库镜像里已有 | ✅ 能跑（镜像已补 ncurses+terminfo / zlib / openssl / libffi / expat） |
 | 动态链接、依赖别的东西（libnl / libstdc++…） | ✅ **带上就行** —— `scripts/mkapp.py` 自动把缺的库收进包里 |
-| GUI 程序（Wayland / `wl_shm` 系） | ⚠️ **能连、能点、能打字** —— 合成器在 `wayland-0` 监听，`wl_seat` 提供指针与键盘（2026-12-05），镜像 defconfig 已编入 `libwayland` 的客户端库。**keymap 走 no_keymap**：键位由客户端自己的 xkb 数据编译（客户端不带 xkb 数据时只有修饰位可用）。X11 完全没有；跑 GTK/Qt 还差 gem 级的一整套 GUI 依赖 |
+| GUI 程序（Wayland / `wl_shm` 系） | ⚠️ **能连、能点、能打字** —— 合成器在 `wayland-0` 监听，`wl_seat` 提供指针与键盘（2026-12-05），镜像 defconfig 已编入 `libwayland` 的客户端库。**keymap 走 `format=1`**：键位表自包含、经 memfd/`SCM_RIGHTS` 下发，客户端不带 xkb 数据也能按出字符。X11 完全没有；跑 GTK/Qt 还差 gem 级的一整套 GUI 依赖 |
 | 解释型（`.py` / `.pl` / npm 包） | ❌ 镜像里没有解释器，也**不打算**塞（会让 ISO 涨到 100 MB+） |
 
 拿到一个市面上的程序，打包 + 装进系统三步：
@@ -240,7 +241,7 @@ aether-ops 巡检 ─▶ init 服务状态 + /var/log/aether ─▶ 自愈重启
 
 | 目录 | 行数 | 说明 | 里程碑 |
 |---|---|---|---|
-| `aether-compositor/` | 42,663 | 合成器 + 桌面 Shell 职责（渲染 / 布局 / 终端 / IME / Wayland spike） | M1–M2 |
+| `aether-compositor/` | 42,900 | 合成器 + 桌面 Shell 职责（渲染 / 布局 / 终端 / IME / Wayland spike） | M1–M2 |
 | `aetherd/` | 15,442 | AI 中枢守护进程（agent / 工具 / 权限 / 路由 / 模型配置 / 回收站 / 应用安装） | M4 |
 | `aether-init/` | 3,493 | PID 1 与服务管理 | M3 |
 | `aether-ops/` | 1,250 | AI 运维与自修复 | M5 |
@@ -293,7 +294,7 @@ AI 能操作真实的机器，所以权限这块是系统里设计得最细的�
 
 | 手段 | 现状 |
 |---|---|
-| 单元测试 | Windows 961 项全绿（含 1 项真实网络探针，设 `AETHER_LIVE_TESTS=1` 才真跑；2026-12-04 实测，`cargo test --workspace`）；Linux 侧**未实测**（本机跑不了 Linux 二进制，需在构建机复核） |
+| 单元测试 | Windows 962 项全绿（含 1 项真实网络探针，设 `AETHER_LIVE_TESTS=1` 才真跑；2026-12-04 实测，`cargo test --workspace`）；Linux 侧**未实测**（本机跑不了 Linux 二进制，需在构建机复核） |
 | 编译警告 | Windows 侧 0 条；musl 侧 0 条但**只覆盖 6/7 crate**（`aetherd` 受 ring 交叉编译限制查不了，见上） |
 | 视觉回归 | **57 档 `--shot` 逐字节比对**（基线 `docs/证据/shot-baseline.json`），当前 57/57 零差异 |
 | 代码审查 | 四轮全量 / 增量审查，问题全部修复（未修项归零）；结论总集见 [`docs/归档/代码审查总集（CODE-REVIEW）-2026-09-29.md`](docs/归档/代码审查总集（CODE-REVIEW）-2026-09-29.md) |

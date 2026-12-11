@@ -21,8 +21,8 @@ The kernel is deliberately the one piece that is *not* rewritten — Android and
 
 | | |
 |---|---|
-| **Scale** | 65,459 lines of Rust / 114 source files / 7 crates (measured 2026-12-04) |
-| **Verification** | 961 unit tests green (incl. 1 live-network probe, which only runs with `AETHER_LIVE_TESTS=1`) · 0 compiler warnings on Windows and on 6/7 crates for musl (`aetherd` cannot be cross-checked because of ring) · 12 h 43 m of continuous uptime without a crash · permission chain proven end to end |
+| **Scale** | 65,696 lines of Rust / 115 source files / 7 crates (measured 2026-12-04) |
+| **Verification** | 962 unit tests green (incl. 1 live-network probe, which only runs with `AETHER_LIVE_TESTS=1`) · 0 compiler warnings on Windows and on 6/7 crates for musl (`aetherd` cannot be cross-checked because of ring) · 12 h 43 m of continuous uptime without a crash · permission chain proven end to end |
 | **Artifact** | bootable ISO ≈ 26.0 MB, tested booting in QEMU, VirtualBox and VMware |
 
 ## What makes it unusual
@@ -35,11 +35,12 @@ The kernel is deliberately the one piece that is *not* rewritten — Android and
   `wl_seat` advertises **pointer and keyboard**: enter/leave, motion, buttons and wheel are forwarded
   to the window (its title bar stays ours, otherwise windows could not be dragged); clicking a
   window's content area hands it keyboard focus, and `wl_keyboard` delivers key (evdev+8), modifiers
-  and focus changes. **The keymap is `format=0` (no_keymap)** — the client compiles keys from its own
-  xkb data; shipping an xkb keymap from the server needs memfd + `SCM_RIGHTS`, which the socket layer
-  does not do yet.
+  and focus changes. **The keymap is `format=1` (XKB_V1)**: since 2026-12-11 the server ships a
+  self-contained keymap (~49 KB, `us pc105 + inet(evdev)` expanded and re-serialized by libxkbcommon)
+  in a memfd over `SCM_RIGHTS` with the event; if the memfd cannot be created it falls back to
+  `format=0` instead of dropping the connection.
 - **The permission model is the most carefully designed part of the system.** Four authorization levels (L0–L3), one-time confirmation tokens bound to both the tool and its arguments (5-minute expiry, single use), six distinct audit verdicts, and a rejection cooldown. The key invariant is **sensitive output is pinned local**: once `read_file` or `clipboard_read` results enter the context, every later round of that conversation stays on-device and never goes to the cloud. This was not inferred — the exfiltration path was demonstrated end to end with **two fake LLM endpoints and a canary file** (a 13-character input and two file reads, with the canary indeed arriving at the cloud endpoint), and the fixed behavior is pinned by two `router` unit tests.
-- **Verifiable, not "looks fine to me".** Beyond the 961 unit tests there is a **per-pixel regression gate over 19 archived walkthrough images** (fails on more than 0.02% difference), a 12 h 43 m stability soak (3,053 patrol rounds: 0 service exits, 0 restarts, 0 panics, no memory leak trend), and four full code-review rounds with **zero unresolved findings**.
+- **Verifiable, not "looks fine to me".** Beyond the 962 unit tests there is a **per-pixel regression gate over 19 archived walkthrough images** (fails on more than 0.02% difference), a 12 h 43 m stability soak (3,053 patrol rounds: 0 service exits, 0 restarts, 0 panics, no memory leak trend), and four full code-review rounds with **zero unresolved findings**.
 - **It really installs applications.** On a system with no package manager at all, it ships its own application package format (manifest + dependency preflight). Installed programs are immediately callable from `/usr/local/bin`, **an icon appears in the Dock**, and clicking it opens a terminal and runs the program.
 
 ## Quick start
@@ -104,8 +105,8 @@ Written down so nobody misuses it — not self-deprecation. The full list lives 
 - **Wayland is a wire-protocol subset, not a stack**: the desktop goes `DRM → fbdev`, and the
   home-grown `wl_display` subset is on the production path (wired into `run_fbdev` since
   2026-12-04): `wl_compositor`/`wl_shm`/`xdg_shell`, plus pointer and keyboard through `wl_seat`.
-  Missing: `wl_output` (multi-monitor), xdg-decoration, popups, `text_input`/IME — and the
-  keyboard keymap is `no_keymap`, so keys come from the client's own xkb data. Running GTK/Qt
+  Missing: `wl_output` (multi-monitor), xdg-decoration, popups, `text_input`/IME — and the keymap
+  is one fixed `us` layout (self-contained, shipped over memfd), no layout switching. Running GTK/Qt
   would additionally need glib/cairo/pango/freetype/harfbuzz, which is a separate size decision.
 - **AI is not wired to a real model**: the protocol layer is verified against two fake
   endpoints (21 assertions); a real model is still to come.
