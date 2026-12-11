@@ -556,6 +556,8 @@ impl Renderer {
                     backdrop: Some(&self.shadow_layer),
                     settings_scroll: self.settings_scroll,
                     tr,
+                    ime: ui.ime,
+                    text_focus: ui.text_focus,
                     settings: self.settings,
                     dns: &self.dns,
                     pass: &self.pass_form,
@@ -1207,8 +1209,10 @@ impl Renderer {
     // 输入光标：x 由"光标前那一段"的宽度决定
     let caret_x = text_x + tr.measure(prefix, font::BODY) + 4.0;
 
-    // 输入法候选框（2.3）：画在指令条**上方** —— 贴着输入位置，视线不用来回跳
-    if ui.ime.show_candidates() {
+    // 输入法候选框（2.3）：画在指令条**上方** —— 贴着输入位置，视线不用来回跳。
+    // 只有指令条在吃键盘时才画：文件名框 / 审计搜索框会画在自己正下方，
+    // 两处同时画就是同一个拼音串在屏幕上出现两次。
+    if ui.ime.show_candidates() && ui.text_focus == crate::app_input::TextField::Ai {
         draw_ime_candidates(buf, w, h, bar, ui.ime, tr);
     }
     if ui.ai_thinking {

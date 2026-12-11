@@ -670,6 +670,14 @@ pub fn check_form(old: &str, new: &str, confirm: &str) -> Result<(), FormProblem
 }
 
 impl PassForm {
+    /// 是否有一个口令框正在编辑（决定字符该不该进指令条）。
+    ///
+    /// 收成一处：这条判断原先在事件循环里抄了三遍，是三份"任何一个框在编辑"
+    /// 的与或链 —— 加第四个框时漏掉一处，字符就会从口令框漏进 AI 指令条。
+    pub fn editing(&self) -> bool {
+        self.old.editing || self.new.editing || self.confirm.editing
+    }
+
     /// 当前聚焦的字段。
     pub fn focused(&mut self) -> &mut PassField {
         match self.focus {

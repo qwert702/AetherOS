@@ -45,7 +45,7 @@ pub fn draw_window(
     let mut settings_content_h = 0i32;
     // 这里只解构窗口自身要用的两个：其余字段（设置/四个视图）是**原样转发**给
     // `draw_settings_content` 的，解出来只会得到五个"未使用变量"警告。
-    let PageCtx { mouse, tr, backdrop, .. } = ctx;
+    let PageCtx { mouse, tr, backdrop, ime, text_focus, .. } = ctx;
     let r = win.rect;
     let title = win.title.as_str();
     let kind = win.kind;
@@ -104,6 +104,9 @@ pub fn draw_window(
         // Preview 暂时复用文件管理器的纸面底，真正的预览渲染在后续阶段接入
         WinKind::Files => draw_files_content(
             buf, w, h, r, r, mouse, tr, fv, cells, up, sidebar_hits, crumb_hits, backdrop,
+            // 只有文件编辑框在吃键盘时才把 IME 传下去：候选框只能画一次，
+            // 传成 Option 而不是"传进去再判断"，让"谁该画"只在一处决定
+            (text_focus == crate::app_input::TextField::FileEdit).then_some(ime),
         ),
         WinKind::Preview => draw_preview_content(buf, w, h, content, win.preview.as_ref(), win.browser.as_ref(), tr),
         WinKind::Wayland => draw_wayland_content(buf, w, h, content, win.wayland.as_ref()),
@@ -529,6 +532,8 @@ pub fn draw_files_content(
     sidebar_hits: &mut Vec<(Rect, usize)>,
     crumb_hits: &mut Vec<(Rect, String)>,
     backdrop: Option<&[u32]>,
+    // 输入法状态 —— **仅当**文件名编辑框正在吃键盘时为 `Some`（候选框只画一次）
+    ime: Option<&crate::ime::Ime>,
 ) {
     // §3.5：本函数的文案双语
     let lang = crate::i18n::lang();
@@ -612,6 +617,23 @@ pub fn draw_files_content(
             tr.vcenter(toolbar.y as f32, toolbar.h as f32, font::BODY),
             &title_text, font::BODY, title_color, 0.92,
         );
+
+        // 输入法候选框：贴在标题栏正下方。
+        // 中文文件名是常态，而"候选画在屏幕最底下的指令条上方"意味着改个名
+        // 眼睛要在屏幕上下两端来回跳 —— 所以它跟着**正在编辑的那一格**走。
+        if let Some(ime) = ime {
+            if fv.edit.is_some() && ime.show_candidates() {
+                crate::draw::draw_ime_strip(
+                    buf,
+                    w,
+                    h,
+                    title_x as i32,
+                    toolbar.y + toolbar.h + 4,
+                    ime,
+                    tr,
+                );
+            }
+        }
 
         // 搜索框：Finder 工具栏右端。没有输入逻辑时只做视觉锚点，不抢内容区。
         let sw = 160.min((toolbar.w / 3).max(0));

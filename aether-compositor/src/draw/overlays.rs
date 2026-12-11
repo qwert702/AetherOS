@@ -391,40 +391,78 @@ pub fn draw_ime_candidates(
     ime: &crate::ime::Ime,
     tr: &TextRenderer,
 ) {
+    let box_h = 36i32;
+    draw_ime_strip(
+        buf,
+        w,
+        h,
+        bar.x + theme::size::px(58), // 与指令条里的文字左对齐
+        bar.y - box_h - 8,
+        ime,
+        tr,
+    );
+}
+
+/// 候选框的通用坐标版本：`(x, y)` 是条带左上角，横竖都夹进屏幕内。
+///
+/// 为什么要有它：文件名框在窗口标题栏、审计搜索框在设置正文里，它们的候选
+/// 必须画在自己**正下方**。把候选框钉死在指令条上方会让用户在用 F2 改名时
+/// 眼睛要在屏幕上下两端来回跳 —— 而看不到候选的输入法等于没有输入法。
+///
+/// 拼音串画在条带内部（而不是条带上方一行）：条带是要贴到任意控件下面的，
+/// 往上长就会压住正在编辑的那一行。
+pub fn draw_ime_strip(
+    buf: &mut [u32],
+    w: usize,
+    h: usize,
+    x: i32,
+    y: i32,
+    ime: &crate::ime::Ime,
+    tr: &TextRenderer,
+) {
     let cands = ime.candidates();
     if cands.is_empty() {
         return;
     }
     let pad = 10i32;
     let gap = 6i32;
+    let box_h = 36i32;
     let widths: Vec<f32> = cands.iter().map(|c| tr.measure(c, font::BODY)).collect();
-    let content: f32 = widths.iter().sum::<f32>()
+    // 拼音串占一格：用户要知道自己打了什么（打错时才看得出来）
+    let py_w = tr.measure(ime.buffer(), font::LABEL) + pad as f32 * 2.0;
+    let content: f32 = py_w
+        + gap as f32
+        + widths.iter().sum::<f32>()
         + (pad * 2 * cands.len() as i32) as f32
         + (gap * (cands.len() as i32 - 1)).max(0) as f32;
-    let box_h = 36i32;
+    let box_w = (content.ceil() as i32).min(w as i32 - 16);
+    // 夹进屏幕：贴右下角的输入框（例如窗口靠边时）不该把候选框画到屏幕外
     let rect = Rect {
-        x: bar.x + theme::size::px(58), // 与指令条里的文字左对齐
-        y: bar.y - box_h - 8,
-        w: content.ceil() as i32,
+        x: x.clamp(8, (w as i32 - box_w - 8).max(8)),
+        y: y.clamp(8, (h as i32 - box_h - 8).max(8)),
+        w: box_w,
         h: box_h,
     };
     shadow(buf, w, h, rect, radius::MD, elevation::elev_2());
     rounded_rect(buf, w, h, rect, radius::MD, color::surface_1(), 0.98);
     rounded_outline(buf, w, h, rect, radius::MD, color::hairline(), 0.20);
 
-    // 拼音串：用户要知道自己打了什么（打错时才看得出来）
+    // 拼音串：条带内部最左边一格（打错时才看得出来自己打了什么）
     draw_text(
         tr, buf, w, h,
-        rect.x as f32,
-        (rect.y - 18) as f32,
+        (rect.x + pad) as f32,
+        tr.vcenter(rect.y as f32, box_h as f32, font::LABEL),
         ime.buffer(),
         font::LABEL,
         color::text_faint(),
         0.9,
     );
+    // 拼音与候选之间一条发丝线：不然「zhong中文」会被读成一个词
+    let sep_x = rect.x + pad + py_w as i32 - pad;
+    fill_rect(buf, w, h, Rect { x: sep_x, y: rect.y + 10, w: 1, h: box_h - 20 }, color::hairline(), 0.16);
 
     let ty = tr.vcenter(rect.y as f32, box_h as f32, font::BODY);
-    let mut x = rect.x + pad;
+    let mut x = sep_x + gap;
     for (i, c) in cands.iter().enumerate() {
         let cw = widths[i];
         if i == ime.selected() {

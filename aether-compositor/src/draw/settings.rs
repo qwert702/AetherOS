@@ -15,6 +15,8 @@ pub fn draw_settings_content(
         backdrop,
         settings_scroll,
         tr,
+        ime,
+        text_focus,
         settings: s,
         dns: dns_field,
         pass: pass_form,
@@ -372,6 +374,10 @@ pub fn draw_settings_content(
                 widgets::States::at(qrow, mouse), Some(tr),
             );
             hits.push((qrow, crate::settings::SettingsHit::AuditQuery));
+            // 输入法候选框：贴在搜索框正下方（只有它真在吃键盘时才画）
+            if text_focus == crate::app_input::TextField::Audit && ime.show_candidates() {
+                crate::draw::draw_ime_strip(buf, w, h, qrow.x, qrow.y + qrow.h + 4, ime, tr);
+            }
             ry += theme::size::px(42);
             if !info.exists {
                 tr.draw(buf, w, h, (content.x + theme::size::px(theme::size::CONTENT_PAD)) as f32, ry as f32,

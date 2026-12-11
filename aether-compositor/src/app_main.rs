@@ -252,6 +252,7 @@ pub(crate) fn main() -> anyhow::Result<()> {
             toast: None,
             ai_input: sample_input,
             ime: &shot_ime,
+            text_focus: TextField::Ai,
             ai_cursor: sample_input.chars().count(),
             ai_focused: true,
             ai_thinking: args.iter().any(|a| a == "--thinking"),
@@ -399,6 +400,7 @@ pub(crate) fn main() -> anyhow::Result<()> {
             toast: None,
             ai_input: "把窗口排成两列",
             ime: &shot_ime,
+            text_focus: TextField::Ai,
             ai_cursor: "把窗口排成两列".chars().count(),
             ai_focused: true,
             ai_thinking: false,
@@ -705,22 +707,9 @@ pub(crate) fn preview_main() -> anyhow::Result<()> {
                 continue;
             }
             if let Some(ch) = key_to_char(k) {
-                // 与真机同款 IME 分流
-                let mut committed: Option<String> = None;
-                if ime.composing() {
-                    if let Some(d) = ch.to_digit(10).filter(|d| *d >= 1) {
-                        committed = ime.select_index(d as usize - 1);
-                    } else if ch == ' ' {
-                        committed = ime.commit();
-                    }
-                }
-                match committed {
-                    Some(text) => push_str(&mut ai_input, &mut ai_cursor, &text),
-                    None => {
-                        if let Some(text) = ime.push(ch) {
-                            push_str(&mut ai_input, &mut ai_cursor, &text);
-                        }
-                    }
+                // 与真机同款 IME 分流：走同一个漏斗（`ime_char`），不再各写一份
+                if let Some(text) = ime_char(&mut ime, ch) {
+                    push_str(&mut ai_input, &mut ai_cursor, &text);
                 }
             }
         }
@@ -1497,6 +1486,9 @@ pub(crate) fn preview_main() -> anyhow::Result<()> {
             ai_input: &ai_input,
             ai_cursor: ai_cursor.pos(),
             ime: &ime,
+            // 预览循环没有文件名框/口令框/审计搜索框的编辑态（它们只在真机路径接线），
+            // 所以这里恒为指令条 —— 如实写死，不假装支持。
+            text_focus: TextField::Ai,
             ai_focused: confirm.is_none(),
             ai_thinking: thinking,
             ai_status,

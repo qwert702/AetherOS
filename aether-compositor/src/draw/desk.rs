@@ -285,6 +285,9 @@ pub struct UiState<'a> {
     pub ai_cursor: usize,
     /// 中文输入法状态（2.3）：候选框据此渲染
     pub ime: &'a crate::ime::Ime,
+    /// 谁在吃键盘（只有它画候选框）。同一时刻只允许一处，否则同一串拼音
+    /// 会在屏幕上方和下方各画一个候选框。
+    pub text_focus: crate::app_input::TextField,
     /// 指令条是否处于焦点（画青紫渐变环）
     pub ai_focused: bool,
     /// 是否在等待 AI 回复（呼吸动效）
@@ -392,6 +395,11 @@ pub struct PageCtx<'a> {
     /// 设置页纵向滚动偏移（Apple 设置正文可滚动；左栏固定）
     pub settings_scroll: i32,
     pub tr: Option<&'a TextRenderer>,
+    /// §2.3 输入法状态：文件名框与审计搜索框要在自己**正下方**画候选框，
+    /// 所以窗口绘制这一层就得看得到它（以前只有指令条拿得到）
+    pub ime: &'a crate::ime::Ime,
+    /// 谁在吃键盘：候选框只在该输入框那里画一次
+    pub text_focus: crate::app_input::TextField,
     pub settings: crate::settings::Settings,
     pub dns: &'a crate::settings::DnsField,
     /// §2.3 改口令表单（绘制只读；编辑态由事件循环维护）
@@ -454,11 +462,14 @@ pub fn test_ctx(tr: Option<&TextRenderer>) -> PageCtx<'_> {
     static TIME: OnceLock<crate::timeview::TimeView> = OnceLock::new();
     static SNAPS: OnceLock<crate::snapview::SnapView> = OnceLock::new();
     static UPD: OnceLock<crate::updateview::UpdateView> = OnceLock::new();
+    static IME: OnceLock<crate::ime::Ime> = OnceLock::new();
     PageCtx {
         mouse: (0.0, 0.0),
         backdrop: None,
         settings_scroll: 0,
         tr,
+        ime: IME.get_or_init(Default::default),
+        text_focus: crate::app_input::TextField::Ai,
         settings: crate::settings::Settings::default(),
         audit_query: "",
             dns: DNS.get_or_init(Default::default),

@@ -626,6 +626,9 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                         // F2：重命名选中项
                         2 => {
                             if files_active(&desktop) {
+                                // 进编辑框前把指令条留下的半截拼音丢掉 ——
+                                // 否则用户一按 F2 就看见标题后面挂着一串不是自己刚打的字母
+                                ime.cancel();
                                 if let Some(msg) = begin_rename(&mut desktop) {
                                     push_toast(&mut toast, &mut renderer.notifs, msg, notifications::Kind::Info);
                                 }
@@ -653,12 +656,23 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                     tidy_file_edit(&mut desktop);
                     if files_edit_active(&desktop) {
                         if !c.is_control() {
-                            if let Some(edit) = desktop.files_edit.as_mut() {
-                                // 120 是屏幕上一行放得下的量级；再长也读不出来了
-                                if edit.text.chars().count() < NAME_MAX {
-                                    // 在**光标处**插入（不是追加）：F2 之后用户
-                                    // 常要在原名的中间改一个错字
-                                    edit.caret.insert(&mut edit.text, c);
+                            // 中文文件名是常态：这一格必须走 IME（以前字母会原样
+                            // 进名字框、候选框也不出现，等于中文名根本打不出来）。
+                            if let Some(text) = ime_char(&mut ime, c) {
+                                if let Some(edit) = desktop.files_edit.as_mut() {
+                                    // 120 是屏幕上一行放得下的量级；一次上屏可能
+                                    // 是整词，所以按剩余额度逐字截，不是"能塞就全塞"
+                                    let mut room =
+                                        NAME_MAX.saturating_sub(edit.text.chars().count());
+                                    for ch in text.chars() {
+                                        if room == 0 {
+                                            break;
+                                        }
+                                        // 在**光标处**插入（不是追加）：F2 之后用户
+                                        // 常要在原名的中间改一个错字
+                                        edit.caret.insert(&mut edit.text, ch);
+                                        room -= 1;
+                                    }
                                 }
                             }
                         }
@@ -675,41 +689,36 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                         if req.echo_required.is_some() {
                             echo.push(c);
                         }
-                    } else if renderer.pass_form.old.editing
-                        || renderer.pass_form.new.editing
-                        || renderer.pass_form.confirm.editing
-                    {
+                    } else if renderer.pass_form.editing() {
                         // §2.3：口令框正在编辑 —— 字符进**当前聚焦的框**，不进 AI 指令条。
-                        // 已知限制：不做 IME 拼字（口令是 ASCII 场景），与审计搜索框同一条取舍。
-                        if renderer.pass_form.focused().insert(c) {
+                        // 吃不吃 IME 由 `TextField::Pass.takes_ime()` 一处决定（现在为假：
+                        // 拼字会把口令变成屏幕上的拼音串与候选词）。写成判断而不是注释，
+                        // 是为了让"改成吃 IME"只需要改那一个谓词，而不是满事件循环找分支。
+                        if TextField::Pass.takes_ime() {
+                            if let Some(text) = ime_char(&mut ime, c) {
+                                for ch in text.chars() {
+                                    renderer.pass_form.focused().insert(ch);
+                                }
+                                renderer.pass_form.feedback = None;
+                            }
+                        } else if renderer.pass_form.focused().insert(c) {
                             renderer.pass_form.feedback = None;
                         }
                     } else if renderer.audit_editing {
                         // §5.2：搜索框正在编辑 —— 字符进搜索词，**不进 AI 指令条**
                         //（以前的后果会是：想搜一条审计记录，结果把词发给了 AI）。
-                        //
-                        // 已知限制：这里不做 IME 拼字（搜索目标是工具名/结论，都是 ASCII），
-                        // 中文输入法在搜索框里不生效 —— 如实记在这里，不假装支持。
-                        renderer.audit_query.push(c);
+                        // 2026-12-11 接通 IME：工具名是 ASCII，但参数与结论里有中文，
+                        // 想按中文搜就得能打出中文。
+                        if let Some(text) = ime_char(&mut ime, c) {
+                            let room = 200usize.saturating_sub(renderer.audit_query.chars().count());
+                            renderer.audit_query.extend(text.chars().take(room));
+                        }
                     } else if !installer.open {
                         // 向导打开时键盘让位给向导，字符不进指令条。
-                        // IME 拼字中：数字 1-6 选候选、空格提交首个；其余走正常流程。
-                        let mut committed: Option<String> = None;
-                        if ime.composing() {
-                            if let Some(d) = c.to_digit(10).filter(|d| *d >= 1) {
-                                committed = ime.select_index(d as usize - 1);
-                            } else if c == ' ' {
-                                committed = ime.commit();
-                            }
-                        }
-                        match committed {
-                            Some(text) => push_str(&mut ai_input, &mut ai_cursor, &text),
-                            // 未被 IME 吃掉的字符直接进正文
-                            None => {
-                                if let Some(text) = ime.push(c) {
-                                    push_str(&mut ai_input, &mut ai_cursor, &text);
-                                }
-                            }
+                        // IME 拼字中：数字 1-6 选候选、空格提交首个、标点先上屏拼音；
+                        // 其余走正常流程。三处输入框共用同一个漏斗（`ime_char`）。
+                        if let Some(text) = ime_char(&mut ime, c) {
+                            push_str(&mut ai_input, &mut ai_cursor, &text);
                         }
                     }
                 }
@@ -717,16 +726,17 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                     // A5 收尾：编辑框优先吃掉退格（与口令框同一条规矩）
                     tidy_file_edit(&mut desktop);
                     if files_edit_active(&desktop) {
+                        // 拼字中先删拼音串（否则删的是名字里的字，拼音还在）
+                        if ime.backspace() {
+                            continue;
+                        }
                         if let Some(edit) = desktop.files_edit.as_mut() {
                             edit.caret.backspace(&mut edit.text);
                         }
                         continue;
                     }
                     // §2.3：口令框优先吃掉退格（`continue` 回到事件循环，不再落到下面的分支）
-                    if renderer.pass_form.old.editing
-                        || renderer.pass_form.new.editing
-                        || renderer.pass_form.confirm.editing
-                    {
+                    if renderer.pass_form.editing() {
                         renderer.pass_form.focused().backspace();
                         renderer.pass_form.feedback = None;
                         continue;
@@ -738,7 +748,9 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                         None => {
                             if renderer.audit_editing {
                                 // §5.2：搜索框编辑时，退格删搜索词（不是 AI 指令条）
-                                renderer.audit_query.pop();
+                                if !ime.backspace() {
+                                    renderer.audit_query.pop();
+                                }
                             } else if !ime.backspace() {
                                 // IME 正在拼字时，退格删拼音串而不是正文
                                 ai_cursor.backspace(&mut ai_input);
@@ -751,13 +763,21 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                     // 正在改名时按 Esc，用户要取消的是改名，不是顺手把确认卡片拒了。
                     tidy_file_edit(&mut desktop);
                     if files_edit_active(&desktop) {
+                        // 拼字中：Esc 先撤销这一串拼音（与主流输入法一致），
+                        // 别顺手把整个改名框关掉、刚改的字一起丢
+                        if ime.composing() {
+                            ime.cancel();
+                            continue;
+                        }
                         cancel_file_edit(&mut desktop);
                         continue;
                     }
                     // §5.2：搜索框编辑时，Esc **先清搜索词**；已经是空的才退出编辑态
                     //（与主流搜索框一致：一次 Esc 清词、再一次退出）
                     if renderer.audit_editing {
-                        if renderer.audit_query.is_empty() {
+                        if ime.composing() {
+                            ime.cancel();
+                        } else if renderer.audit_query.is_empty() {
                             renderer.audit_editing = false;
                         } else {
                             renderer.audit_query.clear();
@@ -808,6 +828,8 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                     // A5 收尾：`Ctrl+Shift+N` 新建文件夹。放在最前面，且只在
                     // 文件管理器的活动窗口上生效（终端里的 Ctrl+N 是"下一个历史"）。
                     if c == 'n' && shift && files_active(&desktop) {
+                        // 与 F2 同理：别把指令条里没上屏的拼音带进新名字
+                        ime.cancel();
                         begin_new_folder(&mut desktop);
                         continue;
                     }
@@ -928,6 +950,21 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                     // 用户以为自己在移动光标。没列出来的 Nav（Tab/上下）一并吞掉。
                     tidy_file_edit(&mut desktop);
                     if files_edit_active(&desktop) {
+                        // 拼字中：上下键选候选（与指令条同一条规矩），
+                        // 不能拿去移动名字框里的光标 —— 那两件事同时动会很怪
+                        if ime.composing() {
+                            match n {
+                                input::NavKey::Up => {
+                                    ime.move_selection(-1);
+                                    continue;
+                                }
+                                input::NavKey::Down => {
+                                    ime.move_selection(1);
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                        }
                         if let Some(edit) = desktop.files_edit.as_mut() {
                             let len = edit.text.chars().count();
                             match n {
@@ -954,6 +991,24 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                     // 否则改名会变成"把新名字发给 AI"。
                     tidy_file_edit(&mut desktop);
                     if files_edit_active(&desktop) {
+                        // 拼字中回车 = 把当前候选上屏，**不是**提交名字：
+                        // 提交会把还没上屏的拼音整串丢掉（用户看到的是"名字少了几个字"）
+                        if ime.composing() {
+                            if let Some(text) = ime.commit() {
+                                if let Some(edit) = desktop.files_edit.as_mut() {
+                                    let mut room =
+                                        NAME_MAX.saturating_sub(edit.text.chars().count());
+                                    for ch in text.chars() {
+                                        if room == 0 {
+                                            break;
+                                        }
+                                        edit.caret.insert(&mut edit.text, ch);
+                                        room -= 1;
+                                    }
+                                }
+                            }
+                            continue;
+                        }
                         if let Some(msg) = commit_file_edit(&mut desktop, &ai_tx) {
                             push_toast(&mut toast, &mut renderer.notifs, msg, notifications::Kind::Info);
                         }
@@ -961,15 +1016,22 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                     }
                     // §2.3：口令框编辑中 —— 回车是"下一个框"，到最后一个框才提交。
                     // （`UiEvent` 里本来没有 Tab 变体，用回车走完三个框最省事。）
-                    if renderer.pass_form.old.editing
-                        || renderer.pass_form.new.editing
-                        || renderer.pass_form.confirm.editing
-                    {
+                    if renderer.pass_form.editing() {
                         if renderer.pass_form.focus < 2 {
                             renderer.pass_form.focus_next();
                             renderer.pass_form.focused().begin();
                         } else {
                             submit_password(&mut renderer, &mut toast, ai_tx.clone());
+                        }
+                        continue;
+                    }
+                    // §5.2：搜索框里拼字中的回车 = 上屏候选。既不是"结束搜索"，
+                    // 更不是"把拼音发给 AI" —— 后面那条路在搜索框编辑态下更荒唐。
+                    if renderer.audit_editing && ime.composing() {
+                        if let Some(text) = ime.commit() {
+                            let room =
+                                200usize.saturating_sub(renderer.audit_query.chars().count());
+                            renderer.audit_query.extend(text.chars().take(room));
                         }
                         continue;
                     }
@@ -1682,6 +1744,8 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                     // §5.2：搜索框的编辑态在 Renderer 上（`apply_hit` 拿不到它），
                     // 所以在调用点处理 —— 与下面「动作类命中」同一做法。
                     if let settings::SettingsHit::AuditQuery = hit {
+                        // 换输入地之前先丢掉指令条留下的半截拼音（否则会跟着进搜索框）
+                        ime.cancel();
                         renderer.audit_editing = true;
                     }
                     // 动作类命中：打开内建应用（「应用」页的行）
@@ -2097,6 +2161,9 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                     // §2.3：点口令框 → 焦点移过去并进入编辑态。
                     // 口令框**从空白开始**（旧口令的"当前值"在 shadow 里是哈希，拿不到明文）。
                     if let settings::SettingsHit::FocusPassField(i) = hit {
+                        // 口令框不吃 IME（见 `TextField::Pass`），先把拼音串丢掉，
+                        // 免得它一直挂在屏幕上、看着像"打进去的字丢了"
+                        ime.cancel();
                         renderer.pass_form.focus = i.min(2);
                         renderer.pass_form.focused().begin();
                         renderer.pass_form.feedback = None;
@@ -2459,6 +2526,14 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
             ai_input: &ai_input,
             ai_cursor: ai_cursor.pos(),
             ime: &ime,
+            // 谁在吃键盘：候选框只在该输入框那里画一次。顺序与 Char 事件的分流
+            // **一致**（文件名框 → 口令框 → 审计搜索框 → 指令条），两处顺序不同
+            // 就会出现"字进了搜索框、候选框画在指令条上方"这种错位。
+            text_focus: text_focus(
+                files_edit_active(&desktop),
+                renderer.pass_form.editing(),
+                renderer.audit_editing,
+            ),
             // 确认弹窗打开时指令条同时失焦：键盘已经归弹窗
             ai_focused: confirm.is_none(),
             ai_thinking: thinking,
