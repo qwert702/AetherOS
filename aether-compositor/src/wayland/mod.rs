@@ -14,8 +14,9 @@
 //! | `wl_compositor` / `wl_surface` / `wl_region` | `wl_output`（多显示器） |
 //! | `wl_shm` / `wl_shm_pool` / `wl_buffer` | `wl_subsurface`、多缓冲协议扩展 |
 //! | `xdg_wm_base` / `xdg_surface` / `xdg_toplevel` | 装饰、popup、layer-shell |
-//! | `wl_seat` / `wl_pointer`（2026-12-04：进/离开/移动/按键/滚轮） | 输入法（`text_input`） |
-//! | `wl_keyboard`（2026-12-05：keymap/enter/leave/key/modifiers；2026-12-11：真键位表） | 输入法（`text_input`） |
+//! | `wl_seat` / `wl_pointer`（2026-12-04：进/离开/移动/按键/滚轮） | `zwp_input_method_v2`（外部输入法进程） |
+//! | `wl_keyboard`（2026-12-05：keymap/enter/leave/key/modifiers；2026-12-11：真键位表） | 输入法候选框跟随光标（只上屏与拼音，不管摆位） |
+//! | `zwp_text_input_manager_v3` / `zwp_text_input_v3`（2026-12-12：拼音串/上屏/删字/密码框） | `zwp_text_input_v1/v2`（老 toolkit 才用） |
 //!
 //! spike 的验收只有一条：**一个 `wl_shm` 客户端能画出一块矩形并 map 成顶层窗口。**
 //! 输入分两步补：2026-12-04 指针（`wl_seat` 声明 `POINTER`，客户端收到
@@ -23,6 +24,8 @@
 //! （声明 `POINTER | KEYBOARD`，之后 enter/leave/key/modifiers —— 「能点」变成「能打字」）；
 //! 2026-12-11 `keymap` 从 `format=0` 换成 `format=1 + memfd`（内嵌自包含键位表，
 //! 见 [`keymap`]）—— 客户端不必自带 xkb 数据也能把键码翻成字符。
+//! 2026-12-12 `zwp_text_input_v3`：中文可以打进第三方客户端（拼音串走
+//! `preedit_string`、上屏走 `commit_string`，密码框按 `content_type` 不回显拼音）。
 //!
 //! 分层：
 //!

@@ -202,7 +202,6 @@ const KEY_DELETE: u16 = 111;
 const KEY_F2: u16 = 60;
 const KEY_F5: u16 = 63;
 
-/// 启动输入采集线程：持续打开 /dev/input/event* 并把事件送上通道。
 /// `Super+键` 的意图。**纯数据**，由 [`super_intent`] 产出、由主循环执行。
 ///
 /// 把它独立出来的理由见批次 AQ-1：这个分支历史上出过三次问题
@@ -297,7 +296,25 @@ pub fn enter_intent(
     EnterIntent::Nothing
 }
 
+/// 这个键位在"输入法接管"时算打字键（字母 / 数字 / 标点）。
+///
+/// 判断必须在 **`Key` 事件**上做，不能等到 `Char` —— 一次物理按键先产出
+/// `Key`、再产出 `Char`，而 `Key` 已经转发给客户端了。先发后判断，客户端
+/// 的 xkb 已经把字打上屏，我们再上屏一遍，用户看到的是"每个字两个"。
+///
+/// Enter / Backspace / Esc **不在此列**：它们只在拼字中归输入法（见
+/// [`IME_EDIT_KEYS`]），不拼字时必须原样转给客户端。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn ime_typing_key(code: u16) -> bool {
+    key_char(code).is_some()
+}
+
+/// 拼字中要归输入法的三个编辑键：Enter 上屏、Backspace 删拼音、Esc 撤拼音。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub const IME_EDIT_KEYS: [u16; 3] = [KEY_ENTER, KEY_BACKSPACE, KEY_ESC];
+
 #[cfg(target_os = "linux")]
+/// 启动输入采集线程：持续打开 /dev/input/event* 并把事件送上通道。
 pub fn spawn(tx: Sender<UiEvent>) {
     // 无条件日志：先确认"采集线程到底有没有被启动"，再看它走到哪一步
     eprintln!("[input] 采集线程已启动（即将打开 /dev/input/event*）");

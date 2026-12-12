@@ -253,9 +253,69 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
             // `Key` 已经转发给客户端了；若 `Char` 继续往下走，在客户端里打
             // "l" 会同时打到后面终端的输入行里 —— 用户看到的是"字打进了两个地方"。
             if let (Some(srv), Some((conn, _))) = (wayland_srv.as_ref(), wayland_kbd) {
+                // 输入法接管（2026-12-12）：焦点在客户端窗口里、本机输入法开着、
+                // 且**这个客户端确实 enable 了** `zwp_text_input_v3` —— 这时字母
+                // 交给输入法，不再发给客户端。
+                //
+                // 为什么要先确认客户端开了：没有 text_input 对象时我们发出去的
+                // 拼音与上屏文本会被静默丢进 `push` 的空槽，而字母又被吞掉了 ——
+                // 用户看到的是"在客户端里打字，字全丢了"。宁可退回"字母直接给
+                // 客户端"（英文字符照样打得出来，只是没有中文）。
+                let ti = ime.enabled() && srv.text_input_enabled(conn);
+                let m = input::mods();
+                // 带 Ctrl/Alt/Super 的是快捷键，不能当字符收走（Ctrl+C 必须到客户端）
+                let plain = !m.ctrl && !m.alt && !m.meta;
                 match &ev {
                     input::UiEvent::Key { code, pressed } => {
-                        srv.keyboard_key(conn, *code, *pressed);
+                        let composing = ime.composing();
+                        let take = ti
+                            && plain
+                            && (input::ime_typing_key(*code)
+                                || (composing && input::IME_EDIT_KEYS.contains(code)));
+                        // 吞就按下和抬起一起吞：只吞按下会让客户端收到一个
+                        // 没有配对按下的 key-up（GTK 会把它当成丢键状态）
+                        if !take {
+                            srv.keyboard_key(conn, *code, *pressed);
+                        }
+                        continue;
+                    }
+                    // Ctrl+Space 在 evdev 侧落成 NUL —— 中英切换。焦点在客户端
+                    // 窗口里**也必须能切**：否则想在客户端里打中文，得先把焦点
+                    // 挪回桌面切一下再点回来（把客户端当只会打英文的窗口）。
+                    input::UiEvent::Char('\0') => {
+                        ime.toggle();
+                        push_toast(&mut toast, &mut renderer.notifs, if ime.enabled() { toast_msg("中文输入：开", "Chinese IME: on") } else { toast_msg("中文输入：关", "Chinese IME: off") }, notifications::Kind::Info);
+                        continue;
+                    }
+                    // 字符：唯一漏斗（`ime_char`）—— 拼字 → preedit，上屏 → commit
+                    input::UiEvent::Char(c) if ti => {
+                        if let Some(text) = ime_char(&mut ime, *c) {
+                            srv.text_input_commit(conn, &text);
+                        } else {
+                            let buf = ime.buffer().to_string();
+                            srv.text_input_preedit(conn, &buf, buf.len() as u32);
+                        }
+                        continue;
+                    }
+                    // 拼字中按回车 = 选当前候选上屏（与桌面输入框同语义）。
+                    // 不拼字时回车**必须回到下面的正常流程**（客户端要回车键）。
+                    input::UiEvent::Enter if ti && ime.composing() => {
+                        if let Some(text) = ime.commit() {
+                            srv.text_input_commit(conn, &text);
+                        }
+                        continue;
+                    }
+                    // 拼字中退格 = 删一个拼音字母（客户端不该看到删除）
+                    input::UiEvent::Backspace if ti && ime.composing() => {
+                        ime.backspace();
+                        let buf = ime.buffer().to_string();
+                        srv.text_input_preedit(conn, &buf, buf.len() as u32);
+                        continue;
+                    }
+                    // 拼字中 Esc = 撤掉这半截拼音（**不上屏**，也不发 key）
+                    input::UiEvent::Escape if ti && ime.composing() => {
+                        ime.cancel();
+                        srv.text_input_preedit(conn, "", 0);
                         continue;
                     }
                     // Super / 布局键是**合成器自己的全局快捷键**，不吞：虚拟桌面
@@ -2520,6 +2580,12 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
             echo_required: req.echo_required.as_deref(),
             echo_input: echo,
         });
+        // 拼音串归谁画：焦点在客户端窗口、且那边开了 `zwp_text_input_v3` 时，
+        // 客户端自己画在它的光标处；合成器再画一条就是屏幕上两个拼音串。
+        let ime_in_client = match (wayland_srv.as_ref(), wayland_kbd) {
+            (Some(srv), Some((conn, _))) => ime.enabled() && srv.text_input_enabled(conn),
+            _ => false,
+        };
         let ui = draw::UiState {
             snap: snap_preview,
             toast: toast_now.as_ref().map(|(m, a)| (m.text(), *a)),
@@ -2534,6 +2600,7 @@ pub(crate) fn run_fbdev() -> anyhow::Result<()> {
                 renderer.pass_form.editing(),
                 renderer.audit_editing,
             ),
+            ime_owned_by_client: ime_in_client,
             // 确认弹窗打开时指令条同时失焦：键盘已经归弹窗
             ai_focused: confirm.is_none(),
             ai_thinking: thinking,

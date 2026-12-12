@@ -253,6 +253,7 @@ pub(crate) fn main() -> anyhow::Result<()> {
             ai_input: sample_input,
             ime: &shot_ime,
             text_focus: TextField::Ai,
+            ime_owned_by_client: false,
             ai_cursor: sample_input.chars().count(),
             ai_focused: true,
             ai_thinking: args.iter().any(|a| a == "--thinking"),
@@ -401,6 +402,7 @@ pub(crate) fn main() -> anyhow::Result<()> {
             ai_input: "把窗口排成两列",
             ime: &shot_ime,
             text_focus: TextField::Ai,
+            ime_owned_by_client: false,
             ai_cursor: "把窗口排成两列".chars().count(),
             ai_focused: true,
             ai_thinking: false,
@@ -1489,6 +1491,7 @@ pub(crate) fn preview_main() -> anyhow::Result<()> {
             // 预览循环没有文件名框/口令框/审计搜索框的编辑态（它们只在真机路径接线），
             // 所以这里恒为指令条 —— 如实写死，不假装支持。
             text_focus: TextField::Ai,
+            ime_owned_by_client: false,
             ai_focused: confirm.is_none(),
             ai_thinking: thinking,
             ai_status,

@@ -209,13 +209,17 @@ pub const WL_POINTER: Interface = Interface {
 /// 服务端要 advertise 给客户端的全局对象：`(接口定义, 全局名, 版本)`。
 ///
 /// **没有 `wl_output`** —— 多显示器仍不做（见 mod 头注释）。
-/// `wl_seat` 从 2026-12-04 起提供，但 capabilities 只报 `POINTER`：
-/// 键盘还没实现（没有 keymap 通道），报 KEYBOARD 等于骗客户端。
+/// `wl_seat` 从 2026-12-04 起提供，capabilities 报 `POINTER | KEYBOARD`。
+///
+/// **新全局只能往后加**：global name 由下标决定（`Session::new` 里 `i + 1`），
+/// 插在中间会让已有客户端的 name 全部漂移 —— 而 name 是用来 bind 的，
+/// 漂了就是"bind 了别的接口"。所以 `zwp_text_input_manager_v3` 排在最后。
 pub const GLOBALS: &[(&Interface, &str, u32)] = &[
     (&WL_COMPOSITOR, "wl_compositor", 4),
     (&WL_SHM, "wl_shm", 1),
     (&XDG_WM_BASE, "xdg_wm_base", 1),
     (&WL_SEAT, "wl_seat", 4),
+    (&ZWP_TEXT_INPUT_MANAGER_V3, "zwp_text_input_manager_v3", 1),
 ];
 
 /// `wl_keyboard` v4 —— **只定义、不 advertise**。
@@ -243,6 +247,66 @@ pub mod seat_cap {
     pub const POINTER: u32 = 1;
     pub const KEYBOARD: u32 = 2;
     pub const TOUCH: u32 = 4;
+}
+
+// ---- 输入法：zwp_text_input_v3（2026-12-12）----
+//
+// 为什么是 v3 而不是 v1：v1 的 IME 模型是"服务端替客户端上屏"（`commit_string`
+// 之外还有按键重定向等一套），v3 才是现在各家 toolkit 通用的一套 ——
+// "客户端告诉服务端光标周围有什么，服务端告诉客户端拼音串与上屏文本，
+// 客户端自己决定怎么插进自己的文本里"。GTK/Qt/Chromium 都实现 v3。
+//
+// **两种角色要分清**：我们这个合成器既是"服务端"（对第三方客户端），
+// 又内置了输入法引擎（`ime.rs`，拼音 → 候选词）。协议只是通道，
+// 引擎仍是自己的 —— 没有 `zwp_input_method_v2` / 外部 fcitx 那一层。
+
+/// `zwp_text_input_manager_v3`：一个全局，客户端 bind 后按 seat 取一个对象。
+pub const ZWP_TEXT_INPUT_MANAGER_V3: Interface = Interface {
+    name: "zwp_text_input_manager_v3",
+    version: 1,
+    requests: &[("destroy", ""), ("get_text_input", "no")],
+    events: &[],
+};
+
+/// 一个客户端连接上某个 `wl_seat` 的文本输入通道。
+///
+/// **请求里的 `commit` 不是"提交文本"**，而是"把上面这一串设置生效"——
+/// 协议用一次 commit 把 `set_surrounding_text` / `set_content_type` 等
+/// 攒成一批，服务端在此之前不该读它们。把 commit 当成"上屏"是最容易
+/// 写错的语义（上屏是**事件** `commit_string`）。
+pub const ZWP_TEXT_INPUT_V3: Interface = Interface {
+    name: "zwp_text_input_v3",
+    version: 1,
+    requests: &[
+        ("destroy", ""),
+        ("enable", ""),
+        ("disable", ""),
+        ("set_surrounding_text", "suu"),
+        ("set_text_change_cause", "u"),
+        ("set_content_type", "uu"),
+        ("set_cursor_rectangle", "iiii"),
+        ("commit", ""),
+    ],
+    events: &[
+        ("enter", "o"),
+        ("leave", "o"),
+        ("preedit_string", "suu"),
+        ("commit_string", "s"),
+        ("delete_surrounding_text", "uu"),
+        ("done", "u"),
+    ],
+};
+
+/// `zwp_text_input_v3.set_content_type` 的 hint 位（ISO/IEC 9995 风格）。
+pub mod ti_hint {
+    /// 密码框：客户端在提示"这里的内容不要进输入法的学习/联想"。
+    pub const SENSITIVE: u32 = 1 << 6;
+}
+
+/// `zwp_text_input_v3.set_content_type` 的 purpose 值。
+pub mod ti_purpose {
+    pub const NORMAL: u32 = 0;
+    pub const PASSWORD: u32 = 8;
 }
 
 /// `wl_pointer.button` 的按键号：Linux input 事件的 `BTN_LEFT/MIDDLE/RIGHT`。
@@ -324,10 +388,11 @@ mod tests {
             &WL_DISPLAY, &WL_REGISTRY, &WL_CALLBACK, &WL_COMPOSITOR, &WL_SURFACE,
             &WL_SHM, &WL_SHM_POOL, &WL_BUFFER, &WL_REGION,
             &XDG_WM_BASE, &XDG_SURFACE, &XDG_TOPLEVEL,
-            &WL_SEAT, &WL_POINTER,
+            &WL_SEAT, &WL_POINTER, &WL_KEYBOARD,
+            &ZWP_TEXT_INPUT_MANAGER_V3, &ZWP_TEXT_INPUT_V3,
         ];
         for iface in all {
-            for (name, sig) in iface.requests {
+            for (name, sig) in iface.requests.iter().chain(iface.events) {
                 for c in sig.chars() {
                     assert!(
                         "iufsonah".contains(c),
@@ -343,11 +408,53 @@ mod tests {
     /// 全局按顺序 advertise；`wl_seat` 排在最后是刻意的 ——
     /// global name 由下标决定，插在中间会让已有 name 全部漂移。
     #[test]
-    fn globals_are_the_expected_four() {
+    fn globals_are_the_expected_five() {
         let names: Vec<&str> = GLOBALS.iter().map(|(_, n, _)| *n).collect();
-        assert_eq!(names, ["wl_compositor", "wl_shm", "xdg_wm_base", "wl_seat"]);
+        assert_eq!(
+            names,
+            [
+                "wl_compositor",
+                "wl_shm",
+                "xdg_wm_base",
+                "wl_seat",
+                "zwp_text_input_manager_v3"
+            ],
+            "新全局只能往后加：global name 是下标"
+        );
         // 多显示器仍不做：要 wl_output 的客户端拿到"全局不存在"
         assert!(!names.contains(&"wl_output"));
+    }
+
+    /// 输入法协议的 opcode 与签名：**逐条对照官方 XML**。
+    ///
+    /// `set_surrounding_text` 的两个游标是 `uint`（不是 int）——
+    /// 写成 `sii` 会在 wire 层被当成 int 解析，负数游标能通过校验，
+    /// 之后按字节切片就会 panic。
+    #[test]
+    fn text_input_v3_matches_the_official_protocol() {
+        assert_eq!(ZWP_TEXT_INPUT_MANAGER_V3.request_of(0), Some("destroy"));
+        assert_eq!(ZWP_TEXT_INPUT_MANAGER_V3.request_of(1), Some("get_text_input"));
+        assert_eq!(ZWP_TEXT_INPUT_MANAGER_V3.signature_of(1), Some("no"), "new_id + seat");
+
+        assert_eq!(ZWP_TEXT_INPUT_V3.request_of(1), Some("enable"));
+        assert_eq!(ZWP_TEXT_INPUT_V3.request_of(2), Some("disable"));
+        assert_eq!(ZWP_TEXT_INPUT_V3.request_of(3), Some("set_surrounding_text"));
+        assert_eq!(ZWP_TEXT_INPUT_V3.signature_of(3), Some("suu"), "文本 + 两个 uint 游标");
+        assert_eq!(ZWP_TEXT_INPUT_V3.request_of(4), Some("set_text_change_cause"));
+        assert_eq!(ZWP_TEXT_INPUT_V3.request_of(5), Some("set_content_type"));
+        assert_eq!(ZWP_TEXT_INPUT_V3.request_of(6), Some("set_cursor_rectangle"));
+        assert_eq!(ZWP_TEXT_INPUT_V3.signature_of(6), Some("iiii"));
+        assert_eq!(ZWP_TEXT_INPUT_V3.request_of(7), Some("commit"));
+        assert_eq!(ZWP_TEXT_INPUT_V3.request_of(8), None, "v3 只有 8 个请求");
+
+        assert_eq!(ZWP_TEXT_INPUT_V3.event_of(0), Some("enter"));
+        assert_eq!(ZWP_TEXT_INPUT_V3.event_of(1), Some("leave"));
+        assert_eq!(ZWP_TEXT_INPUT_V3.event_of(2), Some("preedit_string"));
+        assert_eq!(ZWP_TEXT_INPUT_V3.event_signature_of(2), Some("suu"));
+        assert_eq!(ZWP_TEXT_INPUT_V3.event_signature_of(3), Some("s"));
+        assert_eq!(ZWP_TEXT_INPUT_V3.event_signature_of(4), Some("uu"));
+        assert_eq!(ZWP_TEXT_INPUT_V3.event_of(5), Some("done"));
+        assert_eq!(ZWP_TEXT_INPUT_V3.event_of(6), None);
     }
 
     /// 输入相关的 opcode 同样不能漂。`set_cursor` 必须是 0、

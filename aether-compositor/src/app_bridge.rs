@@ -76,6 +76,7 @@ pub(crate) fn inj_render_once(
         ime,
         // 注入渲染的是一句话的指令条：键盘归它
         text_focus: TextField::Ai,
+        ime_owned_by_client: false,
         ai_cursor: 0,
         ai_focused: false,
         ai_thinking: false,

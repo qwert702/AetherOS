@@ -59,6 +59,48 @@ pub struct ProtocolError {
     pub message: String,
 }
 
+/// 一个 `zwp_text_input_v3` 对象的协议状态（2026-12-12）。
+///
+/// **请求与生效之间隔着一个 `commit`**：`set_surrounding_text` /
+/// `set_content_type` / `set_cursor_rectangle` 只是"攒着"，客户端发
+/// `commit` 之后才算数。这不是形式主义 —— 客户端会连着改三次再 commit 一次，
+/// 服务端在 commit 之前就按中间态去算候选，界面会看到"拼音还没打完就换词"。
+/// 所以每个设置都有 pending 与 applied 两份。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TextInputState {
+    /// 绑定的 `wl_seat` 对象 id
+    pub seat: u32,
+    /// 客户端是否 enable（enable 之前、disable 之后都不该收到任何事件）
+    pub enabled: bool,
+    // ---- 待提交的一批（commit 前的暂存）----
+    pending_surrounding: Option<(String, u32, u32)>,
+    pending_content_type: Option<(u32, u32)>,
+    pending_cursor_rect: Option<[i32; 4]>,
+    // ---- 已生效的一批 ----
+    /// 光标前后的文本、以及光标在其中的字节偏移
+    pub surrounding: Option<(String, u32, u32)>,
+    /// `(hint, purpose)` —— purpose=8 是密码框
+    pub content_type: Option<(u32, u32)>,
+    /// 光标矩形（surface 本地坐标），用于把候选框摆到光标附近
+    pub cursor_rect: Option<[i32; 4]>,
+    /// 收到过多少次 commit（诊断用：客户端一直不 commit 说明它在等焦点）
+    pub commits: u32,
+}
+
+impl TextInputState {
+    /// 这个框是不是密码框 / 敏感输入。命中时**不要**把拼音串发给它 ——
+    /// 拼字会把口令变成屏幕上的拼音与候选词（与设置页口令框同一条理由）。
+    pub fn is_sensitive(&self) -> bool {
+        match self.content_type {
+            Some((hint, purpose)) => {
+                hint & crate::wayland::protocol::ti_hint::SENSITIVE != 0
+                    || purpose == crate::wayland::protocol::ti_purpose::PASSWORD
+            }
+            None => false,
+        }
+    }
+}
+
 /// 一个客户端连接。
 ///
 /// `Clone` 是给 socket 层用的：连接线程持有自己的会话，每处理完一批消息
@@ -96,6 +138,10 @@ pub struct Session {
     /// 当前按下的键（evdev keycode）—— `enter` 要把它们一起发给客户端，
     /// 否则客户端不知道"进来的时候 Shift 是按住还是松开"
     pressed_keys: Vec<u32>,
+    /// bind 过的 `zwp_text_input_manager_v3` 对象 id
+    pub text_input_manager: Option<u32>,
+    /// `get_text_input` 创建的对象：id → 协议状态（一般一个连接只有一个）
+    pub text_inputs: HashMap<u32, TextInputState>,
 }
 
 impl Default for Session {
@@ -132,6 +178,8 @@ impl Session {
             mods_depressed: 0,
             mods_locked: 0,
             pressed_keys: Vec::new(),
+            text_input_manager: None,
+            text_inputs: HashMap::new(),
         }
     }
 
@@ -263,6 +311,8 @@ impl Session {
             "wl_buffer" => self.handle_buffer(msg),
             "wl_seat" => self.handle_seat(msg),
             "wl_pointer" => self.handle_pointer(msg),
+            "zwp_text_input_manager_v3" => self.handle_text_input_manager(msg),
+            "zwp_text_input_v3" => self.handle_text_input(msg),
             // wl_callback / wl_region：无需要响应的请求
             _ => Ok(vec![]),
         }
@@ -749,6 +799,234 @@ impl Session {
         )]
     }
 
+    // ---- 输入法（zwp_text_input_v3，2026-12-12）----
+    //
+    // 分工：**协议只是通道**。客户端告诉我们"光标周围有什么、是不是密码框"，
+    // 我们告诉客户端"拼音串长这样、这几个字上屏、删几个字符"。拼音转汉字
+    // 仍由内置引擎（`ime.rs`）做 —— 没有外部输入法进程这一层。
+
+    fn handle_text_input_manager(&mut self, msg: &Message) -> Result<Vec<Message>, ProtocolError> {
+        match msg.opcode {
+            0 => {
+                if self.text_input_manager == Some(msg.object_id) {
+                    self.text_input_manager = None;
+                }
+                Ok(vec![])
+            }
+            1 => {
+                let id = arg_newid(msg, 0)?;
+                let seat = arg_object(msg, 1)?;
+                // 只认自己 advertise 出去的那张椅子。放行一个不存在的 seat id
+                // 等于让客户端拿到一个永远不会有焦点事件的输入法对象。
+                if self.seat != Some(seat) {
+                    return Err(ProtocolError {
+                        object_id: msg.object_id,
+                        code: 0,
+                        message: format!("get_text_input 的 seat {seat} 不是已 bind 的 wl_seat"),
+                    });
+                }
+                self.insert_object(id, "zwp_text_input_v3", 1)?;
+                self.text_inputs.insert(
+                    id,
+                    TextInputState {
+                        seat,
+                        ..Default::default()
+                    },
+                );
+                self.text_input_manager = Some(msg.object_id);
+                Ok(vec![])
+            }
+            _ => Err(bad_opcode(msg, "zwp_text_input_manager_v3")),
+        }
+    }
+
+    fn text_input_mut(&mut self, id: u32, what: &str) -> Result<&mut TextInputState, ProtocolError> {
+        self.text_inputs.get_mut(&id).ok_or_else(|| ProtocolError {
+            object_id: id,
+            code: 0,
+            message: format!("{what} 打在一个不存在的 text_input 上"),
+        })
+    }
+
+    fn handle_text_input(&mut self, msg: &Message) -> Result<Vec<Message>, ProtocolError> {
+        let id = msg.object_id;
+        match msg.opcode {
+            0 => {
+                self.text_inputs.remove(&id);
+                Ok(vec![])
+            }
+            // enable：客户端说"我要输入了"。焦点**已经**在这块 surface 上时，
+            // 协议要求补一次 enter —— 否则客户端永远等不到 enter，界面上的
+            // 光标不会变成输入态（这是最常见的"接了但打不出字"）。
+            1 => {
+                let already = self.text_input_mut(id, "enable")?.enabled;
+                if already {
+                    return Ok(vec![]);
+                }
+                self.text_input_mut(id, "enable")?.enabled = true;
+                Ok(self.ti_notify_enter(id))
+            }
+            2 => {
+                let was = self.text_input_mut(id, "disable")?.enabled;
+                self.text_input_mut(id, "disable")?.enabled = false;
+                if !was {
+                    return Ok(vec![]);
+                }
+                let target = self.keyboard_focus;
+                Ok(self.ti_notify_leave(id, target))
+            }
+            3 => {
+                let text = arg_str(msg, 0)?;
+                let mut begin = arg_uint(msg, 1)?;
+                let mut end = arg_uint(msg, 2)?;
+                // 游标是**字节**偏移。越界就夹回来：客户端算错一次，
+                // 之后按它切片会 panic（字符串边界还会炸在 char 中间）。
+                begin = begin.min(text.len() as u32);
+                end = end.min(text.len() as u32);
+                let st = self.text_input_mut(id, "set_surrounding_text")?;
+                st.pending_surrounding = Some((text, begin, end));
+                Ok(vec![])
+            }
+            // set_text_change_cause：客户端解释"为什么变了"（打字/删字/换行）。
+            // 我们不做输入法学习，收到即丢 —— 但必须**接住 opcode**，否则会
+            // 被当成非法请求断开连接。
+            4 => {
+                self.text_input_mut(id, "set_text_change_cause")?;
+                Ok(vec![])
+            }
+            5 => {
+                let hint = arg_uint(msg, 0)?;
+                let purpose = arg_uint(msg, 1)?;
+                let st = self.text_input_mut(id, "set_content_type")?;
+                st.pending_content_type = Some((hint, purpose));
+                Ok(vec![])
+            }
+            6 => {
+                let x = arg_int(msg, 0)?;
+                let y = arg_int(msg, 1)?;
+                let w = arg_int(msg, 2)?.max(0);
+                let h = arg_int(msg, 3)?.max(0);
+                let st = self.text_input_mut(id, "set_cursor_rectangle")?;
+                st.pending_cursor_rect = Some([x, y, w, h]);
+                Ok(vec![])
+            }
+            7 => {
+                let st = self.text_input_mut(id, "commit")?;
+                if let Some(v) = st.pending_surrounding.take() {
+                    st.surrounding = Some(v);
+                }
+                if let Some(v) = st.pending_content_type.take() {
+                    st.content_type = Some(v);
+                }
+                if let Some(v) = st.pending_cursor_rect.take() {
+                    st.cursor_rect = Some(v);
+                }
+                st.commits += 1;
+                Ok(vec![])
+            }
+            _ => Err(bad_opcode(msg, "zwp_text_input_v3")),
+        }
+    }
+
+    /// 有没有一个"正在等输入"的 text_input（桌面据此决定要不要把字母交给输入法）。
+    pub fn text_input_enabled(&self) -> bool {
+        self.ti_target().is_some()
+    }
+
+    /// 焦点 surface 上那个 enabled 的 text_input。多个时取 id 最小的 ——
+    /// `HashMap` 的遍历顺序随机，取"随便一个"会让同一帧的两次事件发到
+    /// 不同对象上（客户端看到拼音串闪一下又空）。
+    fn ti_target(&self) -> Option<u32> {
+        self.keyboard_focus?;
+        self.text_inputs
+            .iter()
+            .filter(|(_, s)| s.enabled)
+            .map(|(id, _)| *id)
+            .min()
+    }
+
+    /// enable 之后补 enter（焦点已在时）。
+    fn ti_notify_enter(&mut self, id: u32) -> Vec<Message> {
+        let Some(surface) = self.keyboard_focus else {
+            return vec![];
+        };
+        let serial = self.next_serial();
+        vec![
+            event(id, 0, vec![Arg::Object(surface)]),
+            event(id, 5, vec![Arg::Uint(serial)]),
+        ]
+    }
+
+    /// 收回焦点 / disable 时发 leave。`surface` 由调用方给 —— 焦点此时
+    /// 已经清掉了，`self.keyboard_focus` 里查不到"离开的是谁"。
+    fn ti_notify_leave(&mut self, id: u32, surface: Option<u32>) -> Vec<Message> {
+        let Some(surface) = surface else {
+            return vec![];
+        };
+        let serial = self.next_serial();
+        vec![
+            event(id, 1, vec![Arg::Object(surface)]),
+            event(id, 5, vec![Arg::Uint(serial)]),
+        ]
+    }
+
+    /// 拼音串（未上屏的拼字）。`cursor` 是拼字里的光标字节位置。
+    ///
+    /// 敏感输入（密码框）**不发** —— 拼字会把口令变成屏幕上的拼音与候选词。
+    pub fn text_input_preedit(&mut self, text: &str, cursor: u32) -> Vec<Message> {
+        let Some(id) = self.ti_target() else {
+            return vec![];
+        };
+        if self.text_inputs.get(&id).is_some_and(|s| s.is_sensitive()) {
+            return vec![];
+        }
+        let n = text.len() as u32;
+        let cursor = cursor.min(n);
+        let serial = self.next_serial();
+        vec![
+            event(
+                id,
+                2,
+                vec![Arg::Str(text.to_string()), Arg::Uint(cursor), Arg::Uint(cursor)],
+            ),
+            event(id, 5, vec![Arg::Uint(serial)]),
+        ]
+    }
+
+    /// 上屏：先清 preedit 再 commit_string，最后 done —— **一次 done 收一整批**。
+    /// 分成两次 done 的话，客户端会把"清拼音"和"插字"当成两个独立操作，
+    /// 中间那一帧能看到光标跳一下。
+    pub fn text_input_commit(&mut self, text: &str) -> Vec<Message> {
+        let Some(id) = self.ti_target() else {
+            return vec![];
+        };
+        if text.is_empty() {
+            return vec![];
+        }
+        let serial = self.next_serial();
+        vec![
+            event(id, 2, vec![Arg::Str(String::new()), Arg::Uint(0), Arg::Uint(0)]),
+            event(id, 3, vec![Arg::Str(text.to_string())]),
+            event(id, 5, vec![Arg::Uint(serial)]),
+        ]
+    }
+
+    /// 让客户端自己删掉光标前后各若干字符（退格交给输入法处理时用）。
+    pub fn text_input_delete(&mut self, before: u32, after: u32) -> Vec<Message> {
+        let Some(id) = self.ti_target() else {
+            return vec![];
+        };
+        if before == 0 && after == 0 {
+            return vec![];
+        }
+        let serial = self.next_serial();
+        vec![
+            event(id, 4, vec![Arg::Uint(before), Arg::Uint(after)]),
+            event(id, 5, vec![Arg::Uint(serial)]),
+        ]
+    }
+
+
     // ---- 键盘事件生成（2026-12-05）----
     //
     // 与指针一样：没有 `wl_keyboard` 对象就静默返回空。多一条约束 ——
@@ -756,34 +1034,62 @@ impl Session {
     // `get_keyboard` 那一刻就发出去的（见 `handle_seat`）。
 
     /// 把键盘焦点移交给 `surface`（桌面点击窗口内容区时调用）。
+    ///
+    /// 2026-12-12：输入法的 `enter` **也挂在这里**。协议规定 text_input 的
+    /// enter/leave 跟随键盘焦点；两处各发一次必然出现"焦点在 B、输入法
+    /// 以为在 A"。所以只留这一个入口，谁也别在别处发 enter。
     pub fn keyboard_enter(&mut self, surface: u32) -> Vec<Message> {
-        let Some(kb) = self.keyboard else { return Vec::new() };
         if !self.surfaces.contains_key(&surface) || self.keyboard_focus == Some(surface) {
             return Vec::new();
         }
         let mut out = self.keyboard_leave();
         self.keyboard_focus = Some(surface);
-        let serial = self.next_serial();
-        // `keys` 是"进入时还按着的键"：不带它，客户端不知道 Shift 现在是按住的
-        let mut keys = Vec::with_capacity(self.pressed_keys.len() * 4);
-        for k in &self.pressed_keys {
-            keys.extend_from_slice(&(*k + 8).to_le_bytes());
+        if let Some(kb) = self.keyboard {
+            let serial = self.next_serial();
+            // `keys` 是"进入时还按着的键"：不带它，客户端不知道 Shift 现在是按住的
+            let mut keys = Vec::with_capacity(self.pressed_keys.len() * 4);
+            for k in &self.pressed_keys {
+                keys.extend_from_slice(&(*k + 8).to_le_bytes());
+            }
+            out.push(event(
+                kb,
+                1,
+                vec![Arg::Uint(serial), Arg::Object(surface), Arg::Array(keys)],
+            ));
         }
-        out.push(event(
-            kb,
-            1,
-            vec![Arg::Uint(serial), Arg::Object(surface), Arg::Array(keys)],
-        ));
+        let ids: Vec<u32> = self
+            .text_inputs
+            .iter()
+            .filter(|(_, s)| s.enabled)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            out.extend(self.ti_notify_enter(id));
+        }
         out
     }
 
     /// 收回键盘焦点（点到非 Wayland 区域、或窗口销毁时）。
     pub fn keyboard_leave(&mut self) -> Vec<Message> {
-        let Some(kb) = self.keyboard else { return Vec::new() };
-        let Some(target) = self.keyboard_focus else { return Vec::new() };
+        let Some(target) = self.keyboard_focus else {
+            return Vec::new();
+        };
         self.keyboard_focus = None;
-        let serial = self.next_serial();
-        vec![event(kb, 2, vec![Arg::Uint(serial), Arg::Object(target)])]
+        let mut out = Vec::new();
+        if let Some(kb) = self.keyboard {
+            let serial = self.next_serial();
+            out.push(event(kb, 2, vec![Arg::Uint(serial), Arg::Object(target)]));
+        }
+        let ids: Vec<u32> = self
+            .text_inputs
+            .iter()
+            .filter(|(_, s)| s.enabled)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            out.extend(self.ti_notify_leave(id, Some(target)));
+        }
+        out
     }
 
     /// 一个按键。`code` 是 evdev 原值，发出去时 **+8**（Wayland 的 keycode
@@ -1100,6 +1406,8 @@ pub(crate) fn iface_by_name(name: &str) -> Option<&'static Interface> {
         "wl_seat" => &WL_SEAT,
         "wl_pointer" => &WL_POINTER,
         "wl_keyboard" => &WL_KEYBOARD,
+        "zwp_text_input_manager_v3" => &ZWP_TEXT_INPUT_MANAGER_V3,
+        "zwp_text_input_v3" => &ZWP_TEXT_INPUT_V3,
         _ => return None,
     })
 }
@@ -2116,5 +2424,284 @@ mod tests {
         let mut s = setup_keyboard();
         assert_eq!(s.keyboard_enter(SURFACE).len(), 1);
         assert!(s.keyboard_enter(SURFACE).is_empty());
+    }
+
+    // ---- 输入法：zwp_text_input_v3（2026-12-12）----
+
+    const MANAGER: u32 = 900;
+    const TI: u32 = 901;
+
+    /// 建一个"bind 了输入法管理器、取到一个 text_input"的会话。
+    fn setup_text_input() -> (Session, u32) {
+        let mut s = setup_keyboard();
+        let g = s.global_name_of("zwp_text_input_manager_v3");
+        s.handle(
+            &Message {
+                object_id: REGISTRY,
+                opcode: 0,
+                args: vec![
+                    Arg::Uint(g),
+                    Arg::Str("zwp_text_input_manager_v3".into()),
+                    Arg::Uint(1),
+                    Arg::NewId(MANAGER),
+                ],
+            }
+            .encode("usun"),
+        )
+        .unwrap();
+        s.handle(
+            &Message {
+                object_id: MANAGER,
+                opcode: 1,
+                args: vec![Arg::NewId(TI), Arg::Object(SEAT)],
+            }
+            .encode("no"),
+        )
+        .unwrap();
+        (s, TI)
+    }
+
+    /// `get_text_input` 只认已 bind 的 `wl_seat`：别的 id 一律拒绝。
+    /// 放行的话客户端会拿到一个永远等不到焦点事件的输入法对象。
+    #[test]
+    fn get_text_input_rejects_a_foreign_seat() {
+        let mut s = setup_keyboard();
+        let g = s.global_name_of("zwp_text_input_manager_v3");
+        s.handle(
+            &Message {
+                object_id: REGISTRY,
+                opcode: 0,
+                args: vec![
+                    Arg::Uint(g),
+                    Arg::Str("zwp_text_input_manager_v3".into()),
+                    Arg::Uint(1),
+                    Arg::NewId(MANAGER),
+                ],
+            }
+            .encode("usun"),
+        )
+        .unwrap();
+        let err = s
+            .handle(
+                &Message {
+                    object_id: MANAGER,
+                    opcode: 1,
+                    args: vec![Arg::NewId(TI), Arg::Object(SEAT + 99)],
+                }
+                .encode("no"),
+            )
+            .expect_err("seat 不对必须报错");
+        assert!(err.message.contains("seat"), "要说清是 seat 问题：{}", err.message);
+        assert!(s.text_inputs.is_empty(), "报错时不许留下半截状态");
+    }
+
+    /// 先 enable、后有焦点：协议要求焦点到达时补 enter —— 不补的话客户端
+    /// 永远等不到 enter，输入框不会进入输入态（最常见的"接了却打不出字"）。
+    #[test]
+    fn enable_then_focus_sends_enter_with_a_done() {
+        let (mut s, _ti) = setup_text_input();
+        let out = s
+            .handle(&Message { object_id: TI, opcode: 1, args: vec![] }.encode(""))
+            .unwrap();
+        assert!(out.is_empty(), "还没焦点，不该有任何事件");
+
+        let out = s.keyboard_enter(SURFACE);
+        let ti: Vec<_> = out.iter().filter(|m| m.object_id == TI).collect();
+        assert_eq!(ti.len(), 2, "enter + done：{out:?}");
+        assert_eq!(ti[0].opcode, 0, "enter");
+        assert_eq!(ti[0].args[0], Arg::Object(SURFACE));
+        assert_eq!(ti[1].opcode, 5, "done");
+        assert!(s.text_input_enabled());
+    }
+
+    /// 焦点已经在、客户端才 enable：立刻补 enter（客户端晚于焦点 bind 很常见）。
+    #[test]
+    fn enable_after_focus_gets_enter_immediately() {
+        let (mut s, _ti) = setup_text_input();
+        s.keyboard_enter(SURFACE);
+        let out = s
+            .handle(&Message { object_id: TI, opcode: 1, args: vec![] }.encode(""))
+            .unwrap();
+        assert_eq!(out[0].opcode, 0, "enter");
+        assert_eq!(out[0].args[0], Arg::Object(SURFACE));
+        assert_eq!(out.last().unwrap().opcode, 5, "done 收尾");
+    }
+
+    /// 没焦点 / 没 enable 时，preedit 与 commit 都不能发 —— 发了客户端会
+    /// 往一个它已经不管的 surface 里插字。
+    #[test]
+    fn preedit_and_commit_need_focus_and_enable() {
+        let (mut s, _ti) = setup_text_input();
+        assert!(s.text_input_preedit("ni", 2).is_empty(), "没 enable 不该发");
+        s.handle(&Message { object_id: TI, opcode: 1, args: vec![] }.encode(""))
+            .unwrap();
+        assert!(s.text_input_commit("你").is_empty(), "没焦点不该发");
+        s.keyboard_enter(SURFACE);
+        let out = s.text_input_preedit("ni", 2);
+        assert_eq!(out[0].opcode, 2, "preedit_string");
+        assert_eq!(out[0].args[0], Arg::Str("ni".into()));
+        assert_eq!(out[0].args[1], Arg::Uint(2), "光标在末尾");
+        assert_eq!(out.last().unwrap().opcode, 5, "done");
+    }
+
+    /// 上屏是**一批**：清 preedit + commit_string + 一次 done。
+    /// 两次 done 会让客户端把"清拼音"和"插字"当成两个操作，光标中间跳一帧。
+    #[test]
+    fn commit_clears_preedit_and_string_in_one_done() {
+        let (mut s, _ti) = setup_text_input();
+        s.handle(&Message { object_id: TI, opcode: 1, args: vec![] }.encode(""))
+            .unwrap();
+        s.keyboard_enter(SURFACE);
+        let out = s.text_input_commit("你好");
+        let ops: Vec<u16> = out.iter().map(|m| m.opcode).collect();
+        assert_eq!(ops, vec![2, 3, 5], "preedit 清零 → commit_string → done");
+        assert_eq!(out[0].args[0], Arg::Str(String::new()), "先清掉拼音串");
+        assert_eq!(out[1].args[0], Arg::Str("你好".into()));
+        assert_eq!(out.iter().filter(|m| m.opcode == 5).count(), 1, "只能一次 done");
+    }
+
+    /// 密码框：拼音串**不发**（拼字会把口令变成屏幕上的拼音），
+    /// 但上屏照发 —— 否则口令框根本打不进字。
+    #[test]
+    fn sensitive_content_type_suppresses_preedit_only() {
+        let (mut s, _ti) = setup_text_input();
+        s.handle(&Message { object_id: TI, opcode: 1, args: vec![] }.encode(""))
+            .unwrap();
+        s.keyboard_enter(SURFACE);
+        s.handle(
+            &Message {
+                object_id: TI,
+                opcode: 5,
+                args: vec![Arg::Uint(ti_hint::SENSITIVE), Arg::Uint(0)],
+            }
+            .encode("uu"),
+        )
+        .unwrap();
+        s.handle(&Message { object_id: TI, opcode: 7, args: vec![] }.encode(""))
+            .unwrap();
+        assert!(s.text_input_preedit("mima", 4).is_empty(), "敏感框不发拼字");
+        assert_eq!(s.text_input_commit("密码").len(), 3, "上屏仍要发");
+        assert!(s.text_inputs[&TI].is_sensitive());
+    }
+
+    /// 设置项要等 `commit` 才生效：客户端会连改三次再 commit 一次，
+    /// 服务端按中间态算候选会看到"拼音没打完就换词"。
+    #[test]
+    fn settings_take_effect_only_on_commit_and_cursors_are_clamped() {
+        let (mut s, _ti) = setup_text_input();
+        s.handle(
+            &Message {
+                object_id: TI,
+                opcode: 3,
+                // 游标故意越界：按它切字符串会 panic，必须夹回来
+                args: vec![Arg::Str("abc".into()), Arg::Uint(0), Arg::Uint(999)],
+            }
+            .encode("suu"),
+        )
+        .unwrap();
+        assert_eq!(s.text_inputs[&TI].surrounding, None, "commit 前不生效");
+        assert!(s.text_inputs[&TI].pending_surrounding.is_some());
+
+        s.handle(&Message { object_id: TI, opcode: 7, args: vec![] }.encode(""))
+            .unwrap();
+        let (text, begin, end) = s.text_inputs[&TI].surrounding.clone().unwrap();
+        assert_eq!((text.as_str(), begin, end), ("abc", 0, 3), "越界游标夹到长度");
+        assert_eq!(s.text_inputs[&TI].commits, 1);
+
+        // 光标矩形：负宽高是协议禁止的，夹到 0
+        s.handle(
+            &Message {
+                object_id: TI,
+                opcode: 6,
+                args: vec![Arg::Int(10), Arg::Int(20), Arg::Int(-5), Arg::Int(-1)],
+            }
+            .encode("iiii"),
+        )
+        .unwrap();
+        s.handle(&Message { object_id: TI, opcode: 7, args: vec![] }.encode(""))
+            .unwrap();
+        assert_eq!(s.text_inputs[&TI].cursor_rect, Some([10, 20, 0, 0]));
+    }
+
+    /// `disable` 要发 leave 并停止后续事件；再 enable 时重新 enter。
+    #[test]
+    fn disable_sends_leave_and_stops_events() {
+        let (mut s, _ti) = setup_text_input();
+        s.handle(&Message { object_id: TI, opcode: 1, args: vec![] }.encode(""))
+            .unwrap();
+        s.keyboard_enter(SURFACE);
+        let out = s
+            .handle(&Message { object_id: TI, opcode: 2, args: vec![] }.encode(""))
+            .unwrap();
+        assert_eq!(out[0].opcode, 1, "leave");
+        assert_eq!(out[0].args[0], Arg::Object(SURFACE));
+        assert!(!s.text_input_enabled());
+        assert!(s.text_input_commit("x").is_empty(), "disable 后不许上屏");
+    }
+
+    /// 焦点换到别的 surface：旧对象收 leave、新焦点进 enter —— 两件事都做，
+    /// 只做一半会让输入法对着看不见的窗口上屏。
+    #[test]
+    fn switching_focus_moves_the_text_input_too() {
+        let (mut s, _ti) = setup_text_input();
+        s.handle(&Message { object_id: TI, opcode: 1, args: vec![] }.encode(""))
+            .unwrap();
+        s.handle(
+            &Message { object_id: COMPOSITOR, opcode: 0, args: vec![Arg::NewId(SURFACE2)] }
+                .encode("n"),
+        )
+        .unwrap();
+        s.keyboard_enter(SURFACE);
+        let out = s.keyboard_enter(SURFACE2);
+        let ti: Vec<_> = out.iter().filter(|m| m.object_id == TI).collect();
+        let ops: Vec<u16> = ti.iter().map(|m| m.opcode).collect();
+        assert_eq!(ops, vec![1, 5, 0, 5], "leave+done, enter+done：{ti:?}");
+        assert_eq!(ti[0].args[0], Arg::Object(SURFACE), "离开的是旧的");
+        assert_eq!(ti[2].args[0], Arg::Object(SURFACE2), "进入的是新的");
+    }
+
+    /// 退格交给输入法时，删字要**让客户端自己做**（它才知道自己的文本模型）。
+    #[test]
+    fn delete_surrounding_text_reaches_the_client() {
+        let (mut s, _ti) = setup_text_input();
+        s.handle(&Message { object_id: TI, opcode: 1, args: vec![] }.encode(""))
+            .unwrap();
+        s.keyboard_enter(SURFACE);
+        let out = s.text_input_delete(1, 0);
+        assert_eq!(out[0].opcode, 4, "delete_surrounding_text");
+        assert_eq!(out[0].args, vec![Arg::Uint(1), Arg::Uint(0)]);
+        assert_eq!(out[1].opcode, 5, "done");
+        assert!(s.text_input_delete(0, 0).is_empty(), "删 0 个不发空事件");
+    }
+
+    /// `set_text_change_cause` 必须被接住：不接就成了非法 opcode，
+    /// 客户端一打字就被断开（GTK 每次输入变化都发它）。
+    #[test]
+    fn set_text_change_cause_is_accepted() {
+        let (mut s, _ti) = setup_text_input();
+        let out = s
+            .handle(
+                &Message { object_id: TI, opcode: 4, args: vec![Arg::Uint(2)] }.encode("u"),
+            )
+            .unwrap();
+        assert!(out.is_empty());
+        // 非法 opcode 仍然要报错，别把校验整段删掉
+        assert!(s
+            .handle(&Message { object_id: TI, opcode: 8, args: vec![] }.encode(""))
+            .is_err());
+    }
+
+    /// 对象销毁后不再有任何事件（客户端已经把它删了）。
+    #[test]
+    fn destroying_the_text_input_clears_its_state() {
+        let (mut s, _ti) = setup_text_input();
+        s.handle(&Message { object_id: TI, opcode: 1, args: vec![] }.encode(""))
+            .unwrap();
+        s.keyboard_enter(SURFACE);
+        s.handle(&Message { object_id: TI, opcode: 0, args: vec![] }.encode(""))
+            .unwrap();
+        assert!(s.text_inputs.is_empty());
+        assert!(!s.text_input_enabled());
+        assert!(s.text_input_commit("x").is_empty());
     }
 }

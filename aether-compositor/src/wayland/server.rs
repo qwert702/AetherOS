@@ -69,7 +69,11 @@ mod imp {
     /// `Session` 才知道客户端有没有 `wl_pointer` 对象、指针停在哪个 surface。
     /// 所以队列里放"意图"，由连接线程在自己的会话上生成事件 —— 这样协议状态
     /// 始终只有一个所有者，不需要跨线程加锁。
-    #[derive(Debug, Clone, Copy, PartialEq)]
+    ///
+    /// 2026-12-12：输入法的 `TiPreedit`/`TiCommit` 带 `String`，所以这里
+    /// **不能再 `Copy`** —— 从"全是定长标量"变成"有堆数据"，拷贝一次就是
+    /// 一次分配。克隆的成本落在"每次上屏一次"上，可忽略。
+    #[derive(Debug, Clone, PartialEq)]
     pub enum Input {
         Enter { surface: u32, x: f32, y: f32 },
         Leave,
@@ -82,6 +86,12 @@ mod imp {
         KbdLeave,
         /// 一个按键（evdev 原值；+8 由 `Session` 做）
         Key { code: u16, pressed: bool },
+        /// 拼音串（未上屏的拼字），`cursor` 是字节位置
+        TiPreedit { text: String, cursor: u32 },
+        /// 上屏文本
+        TiCommit { text: String },
+        /// 让客户端删光标前后各若干字符
+        TiDelete { before: u32, after: u32 },
     }
 
     /// 输入通道表：连接号 → 该连接线程的收件箱。
@@ -209,6 +219,22 @@ mod imp {
                 .unwrap_or(false)
         }
 
+        /// 这个连接上有没有"正在等输入"的 text_input（焦点在其 surface 上）。
+        ///
+        /// 桌面侧按一个字母前要先问这一句：**没有它就不能拦字母** ——
+        /// 拦下来又发不出去（客户端没 enable text_input），用户看到的是
+        /// "在客户端窗口里打字，字全丢了"。
+        pub fn text_input_enabled(&self, conn: u32) -> bool {
+            self.slots
+                .lock()
+                .map(|g| {
+                    g.iter()
+                        .flatten()
+                        .any(|s| s.conn == conn && s.session.text_input_enabled())
+                })
+                .unwrap_or(false)
+        }
+
         /// 把输入意图投给某个连接。
         ///
         /// 找不到连接（已断开）就丢弃：合成器不该因为"刚才那个客户端关了"
@@ -260,6 +286,32 @@ mod imp {
         /// 一个按键。`code` 是 evdev 原值，`pressed=false` 表示松开。
         pub fn keyboard_key(&self, conn: u32, code: u16, pressed: bool) {
             self.push(conn, Input::Key { code, pressed });
+        }
+
+        /// 拼字串（输入法候选还没上屏的那一段）。
+        pub fn text_input_preedit(&self, conn: u32, text: &str, cursor: u32) {
+            self.push(
+                conn,
+                Input::TiPreedit {
+                    text: text.to_string(),
+                    cursor,
+                },
+            );
+        }
+
+        /// 上屏：客户端把这段文本插进它自己的输入框。
+        pub fn text_input_commit(&self, conn: u32, text: &str) {
+            self.push(
+                conn,
+                Input::TiCommit {
+                    text: text.to_string(),
+                },
+            );
+        }
+
+        /// 退格（焦点在客户端里时，删字由客户端自己做）。
+        pub fn text_input_delete(&self, conn: u32, before: u32, after: u32) {
+            self.push(conn, Input::TiDelete { before, after });
         }
     }
 
@@ -377,6 +429,11 @@ mod imp {
                     Input::KbdEnter { surface } => session.keyboard_enter(surface),
                     Input::KbdLeave => session.keyboard_leave(),
                     Input::Key { code, pressed } => session.keyboard_key(code, pressed, ms),
+                    Input::TiPreedit { text, cursor } => {
+                        session.text_input_preedit(&text, cursor)
+                    }
+                    Input::TiCommit { text } => session.text_input_commit(&text),
+                    Input::TiDelete { before, after } => session.text_input_delete(before, after),
                 };
                 for ev in &events {
                     if send_event(&mut stream, &session, ev).is_err() {
@@ -652,10 +709,10 @@ mod imp {
             let mut s = UnixStream::connect(&path).expect("客户端应能连上");
             s.set_read_timeout(Some(std::time::Duration::from_secs(3))).expect("读超时");
 
-            // 1) registry → 4 个 global（compositor / shm / xdg_wm_base / seat）
+            // 1) registry → 5 个 global（compositor / shm / xdg_wm_base / seat / text_input_manager）
             send_req(&mut s, DISPLAY_ID, 1, vec![Arg::NewId(2)], "n");
-            let globals = recv_heads(&mut s, 4);
-            assert!(globals.len() >= 4, "应有 4 个 global，实得 {globals:?}");
+            let globals = recv_heads(&mut s, 5);
+            assert!(globals.len() >= 5, "应有 5 个 global，实得 {globals:?}");
 
             // 2) bind wl_compositor（name=1）→ create_surface(5)；两者都无回包
             send_req(
@@ -716,10 +773,10 @@ mod imp {
             let mut s = UnixStream::connect(&path).expect("客户端应能连上");
             s.set_read_timeout(Some(std::time::Duration::from_secs(3))).expect("读超时");
 
-            // 1) registry → 4 个 global
+            // 1) registry → 5 个 global
             send_req(&mut s, DISPLAY_ID, 1, vec![Arg::NewId(2)], "n");
-            let globals = recv_heads(&mut s, 4);
-            assert!(globals.len() >= 4, "应有 4 个 global：{globals:?}");
+            let globals = recv_heads(&mut s, 5);
+            assert!(globals.len() >= 5, "应有 5 个 global：{globals:?}");
 
             // 2) compositor + surface（都在同一次批处理里，无回包）
             send_req(
@@ -763,6 +820,85 @@ mod imp {
             srv.keyboard_leave(1);
             let ev = recv_heads(&mut s, 1);
             assert_eq!(ev.first(), Some(&(6, 2)), "应收到 wl_keyboard.leave：{ev:?}");
+
+            drop(srv);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// 输入法端到端：bind 管理器 → `get_text_input` → enable → 焦点到达 →
+        /// 拼音 / 上屏真的走过 socket。
+        ///
+        /// **注意这条不 bind `wl_keyboard`**：客户端只要有 text_input 就能进入
+        /// 输入态（enter/leave 跟随键盘焦点，而不是"必须先有 wl_keyboard"）。
+        /// 这正是真实 toolkit 的顺序（先建窗口、再 enable 输入法）。
+        #[test]
+        fn text_input_events_reach_a_real_client() {
+            let (dir, path) = path_for("text-input");
+            let srv = WaylandServer::bind(&path).expect("bind 应成功");
+            let mut s = UnixStream::connect(&path).expect("客户端应能连上");
+            s.set_read_timeout(Some(std::time::Duration::from_secs(3))).expect("读超时");
+
+            // 1) registry → 5 个 global
+            send_req(&mut s, DISPLAY_ID, 1, vec![Arg::NewId(2)], "n");
+            let globals = recv_heads(&mut s, 5);
+            assert!(globals.len() >= 5, "应有 5 个 global：{globals:?}");
+
+            // 2) compositor + surface
+            send_req(
+                &mut s,
+                2,
+                0,
+                vec![Arg::Uint(1), Arg::Str("wl_compositor".into()), Arg::Uint(4), Arg::NewId(3)],
+                "usun",
+            );
+            send_req(&mut s, 3, 0, vec![Arg::NewId(5)], "n");
+
+            // 3) seat（capabilities + name）
+            send_req(
+                &mut s,
+                2,
+                0,
+                vec![Arg::Uint(4), Arg::Str("wl_seat".into()), Arg::Uint(4), Arg::NewId(4)],
+                "usun",
+            );
+            let seat = recv_heads(&mut s, 2);
+            assert_eq!(seat.first(), Some(&(4, 0)), "应收到 capabilities：{seat:?}");
+
+            // 4) bind 管理器（name=5）→ get_text_input(9) → enable → sync
+            send_req(
+                &mut s,
+                2,
+                0,
+                vec![
+                    Arg::Uint(5),
+                    Arg::Str("zwp_text_input_manager_v3".into()),
+                    Arg::Uint(1),
+                    Arg::NewId(8),
+                ],
+                "usun",
+            );
+            send_req(&mut s, 8, 1, vec![Arg::NewId(9), Arg::Object(4)], "no");
+            send_req(&mut s, 9, 1, vec![], "");
+            send_req(&mut s, DISPLAY_ID, 0, vec![Arg::NewId(10)], "n");
+            let done = recv_heads(&mut s, 1);
+            assert!(done.contains(&(10, 0)), "sync 应回 done：{done:?}");
+
+            // 5) 焦点到达：enable 时没焦点，enter 必须在这里补上（+ done）
+            srv.keyboard_enter(1, 5);
+            let ev = recv_heads(&mut s, 2);
+            assert_eq!(ev.first(), Some(&(9, 0)), "应收到 text_input.enter：{ev:?}");
+            assert_eq!(ev.get(1), Some(&(9, 5)), "enter 之后必须跟 done：{ev:?}");
+
+            // 6) 拼音串
+            srv.text_input_preedit(1, "ni", 2);
+            let ev = recv_heads(&mut s, 2);
+            assert_eq!(ev.first(), Some(&(9, 2)), "应收到 preedit_string：{ev:?}");
+
+            // 7) 上屏：清拼音 + commit_string + done 三条一起到
+            srv.text_input_commit(1, "你好");
+            let ev = recv_heads(&mut s, 3);
+            let ops: Vec<u16> = ev.iter().map(|(_, op)| *op).collect();
+            assert_eq!(ops, vec![2, 3, 5], "preedit 清零 → commit_string → done：{ev:?}");
 
             drop(srv);
             let _ = std::fs::remove_dir_all(&dir);

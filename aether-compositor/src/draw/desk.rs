@@ -298,6 +298,12 @@ pub struct UiState<'a> {
     /// 谁在吃键盘（只有它画候选框）。同一时刻只允许一处，否则同一串拼音
     /// 会在屏幕上方和下方各画一个候选框。
     pub text_focus: crate::app_input::TextField,
+    /// 键盘焦点在第三方客户端窗口里、且那边开着 `zwp_text_input_v3`。
+    ///
+    /// 此时拼音串由**客户端自己**画在它的输入框里（我们发的是 `preedit_string`），
+    /// 合成器再画一条候选条就是同一个拼音在屏幕上出现两次 —— 而且那条还贴在
+    /// 指令条上方，离用户正在打字的地方一整个屏幕。
+    pub ime_owned_by_client: bool,
     /// 指令条是否处于焦点（画青紫渐变环）
     pub ai_focused: bool,
     /// 是否在等待 AI 回复（呼吸动效）

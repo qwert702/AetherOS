@@ -1211,8 +1211,12 @@ impl Renderer {
 
     // 输入法候选框（2.3）：画在指令条**上方** —— 贴着输入位置，视线不用来回跳。
     // 只有指令条在吃键盘时才画：文件名框 / 审计搜索框会画在自己正下方，
-    // 两处同时画就是同一个拼音串在屏幕上出现两次。
-    if ui.ime.show_candidates() && ui.text_focus == crate::app_input::TextField::Ai {
+    // 两处同时画就是同一个拼音串在屏幕上出现两次。焦点在第三方客户端窗口里
+    // 且那边开着 text_input 时由**客户端自己**画（见 `UiState::ime_owned_by_client`）。
+    if ui.ime.show_candidates()
+        && !ui.ime_owned_by_client
+        && ui.text_focus == crate::app_input::TextField::Ai
+    {
         draw_ime_candidates(buf, w, h, bar, ui.ime, tr);
     }
     if ui.ai_thinking {
