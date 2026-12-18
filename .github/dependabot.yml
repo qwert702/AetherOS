@@ -10,6 +10,14 @@ updates:
       rust-dependencies:
         patterns:
           - "*"
+    ignore:
+      # ureq 3.6.0 起默认 TLS 后端从 ring 换成 aws-lc-rs（ureq 的 rustls feature
+      # 硬绑 _aws-lc-rs，退不掉），而 aws-lc-sys 在 *-pc-windows-gnu 下链接失败：
+      #   undefined symbol: nanosleep64（thread_pthread.o）
+      # Windows CI 因此必红（PR #15）。迁到 rustls-no-provider + 自装 ring provider
+      # 之前先按住 3.6.0 及以上（3.5.x 的补丁更新仍放行）。
+      - dependency-name: "ureq"
+        versions: [">=3.6.0"]
 
   - package-ecosystem: "github-actions"
     directory: "/"
