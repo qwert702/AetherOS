@@ -13,4 +13,4 @@
 paramiko==5.1.0
 cryptography==50.0.2
 Pillow==13.0.0
-fonttools==4.68.0
+fonttools==4.69.1
