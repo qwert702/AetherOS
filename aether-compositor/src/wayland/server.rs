@@ -880,7 +880,11 @@ mod imp {
             send_req(&mut s, 8, 1, vec![Arg::NewId(9), Arg::Object(4)], "no");
             send_req(&mut s, 9, 1, vec![], "");
             send_req(&mut s, DISPLAY_ID, 0, vec![Arg::NewId(10)], "n");
-            let done = recv_heads(&mut s, 1);
+            // **要读 2 条**：sync 回的是 `done` + `wl_display.delete_id` 两条。
+            // 原来写 `recv_heads(1)`，在"两条恰好同一读到达"时侥幸没事（内层循环把
+            // 一个 read 里的消息全收下），Linux CI 上两条被拆成两读时 delete_id 就
+            // 留在流里，下一步把 (1, 1) 当成了第一条事件（PR #15 后 CI 红在这）。
+            let done = recv_heads(&mut s, 2);
             assert!(done.contains(&(10, 0)), "sync 应回 done：{done:?}");
 
             // 5) 焦点到达：enable 时没焦点，enter 必须在这里补上（+ done）
